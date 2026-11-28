@@ -118,7 +118,7 @@ struct HomeView: View {
         .toolbar { toolbarContent }
     }
 
-    /// Grid columns: fixed 2 on iPhone portrait, adaptive everywhere else
+    /// Grid columns: fixed 2 on portrait compact size classes, adaptive everywhere else
     private var gridColumns: [GridItem] {
         #if os(iOS)
         if horizontalSizeClass == .compact && verticalSizeClass == .regular {
@@ -130,7 +130,7 @@ struct HomeView: View {
 
     // MARK: - Toolbar Content
 
-    /// The system search field is positioned explicitly: left of the "+" button in the trailing toolbar on macOS and iPad, and in the bottom bar on iPhone (compact width).
+    /// The system search field is positioned explicitly: left of the "+" button in the trailing toolbar on macOS and iPad, and in the bottom bar on a compact size class.
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
         #if os(iOS)

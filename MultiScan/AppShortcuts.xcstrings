@@ -14,9 +14,11 @@
           }
         },
         "es-419" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "Abrir ${target} en ${applicationName}"
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Abrir ${target} en ${applicationName}"
+            ]
           }
         }
       }
@@ -44,9 +46,11 @@
           }
         },
         "es-419" : {
-          "stringUnit" : {
-            "state" : "needs_review",
-            "value" : "Buscar en ${applicationName}"
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Buscar en ${applicationName}"
+            ]
           }
         }
       }
@@ -82,9 +86,17 @@
               "Start a new ${applicationName} project"
             ]
           }
+        },
+        "es-419" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Empezar un proyecto nuevo en ${applicationName}"
+            ]
+          }
         }
       }
     }
   },
-  "version" : "1.0"
+  "version" : "1.3"
 }

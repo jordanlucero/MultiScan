@@ -39,13 +39,11 @@ struct PreferencesTests {
     @Test func navigationSettingsDefaultToFilterAwareAndPersist() {
         let defaults = Fixtures.defaults("navigation")
         let settings = NavigationSettings(defaults: defaults)
-        #expect(settings.sequentialUsesFilteredNavigation)
-        #expect(settings.shuffledUsesFilteredNavigation)
+        #expect(settings.usesFilteredNavigation)
 
-        settings.sequentialUsesFilteredNavigation = false
+        settings.usesFilteredNavigation = false
         let reloaded = NavigationSettings(defaults: defaults)
-        #expect(!reloaded.sequentialUsesFilteredNavigation)
-        #expect(reloaded.shuffledUsesFilteredNavigation)
+        #expect(!reloaded.usesFilteredNavigation)
     }
 
     @Test func separatorStyleRawValuesAreStable() {

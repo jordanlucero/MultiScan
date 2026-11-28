@@ -279,9 +279,7 @@ struct DraftReminderNotice: View {
         if !reminders.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 Label(
-                    reminders.count == 1
-                        ? String(localized: "1 illustration is still a draft", comment: "Export panel notice")
-                        : String(localized: "\(reminders.count) illustrations are still drafts", comment: "Export panel notice"),
+                    String(localized: "\(reminders.count) illustrations are still drafts", comment: "Export panel notice"),
                     systemImage: "flag.fill"
                 )
                 .font(.subheadline.weight(.semibold))

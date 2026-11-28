@@ -111,6 +111,11 @@ final class NavigationState {
         }
     }
 
+    /// Whether previous/next should only visit pages matching the filter (one setting for both orders)
+    private var isFilteredNavigationActive: Bool {
+        navigationSettings.usesFilteredNavigation && isFilterActive
+    }
+
     // MARK: - Navigation Availability
 
     var hasNext: Bool {
@@ -118,13 +123,10 @@ final class NavigationState {
 
         if isRandomized {
             // Shuffled mode: check for undone pages, respecting filter if enabled
-            if navigationSettings.shuffledUsesFilteredNavigation && isFilterActive {
-                return findNextUndoneInFilteredShuffledOrder(from: currentPageNumber, in: document) != nil
-            }
             return findNextUndoneInShuffledOrder(from: currentPageNumber, in: document) != nil
         } else {
             // Sequential mode: check if we can advance, respecting filter if enabled
-            if navigationSettings.sequentialUsesFilteredNavigation && isFilterActive {
+            if isFilteredNavigationActive {
                 return findNextInFilteredSequentialOrder() != nil
             }
             return sequentialIndex < originalOrder.count - 1
@@ -135,11 +137,11 @@ final class NavigationState {
         guard selectedDocument != nil else { return false }
 
         if isRandomized {
-            // Shuffled mode: can go back if there's history behind us (unchanged)
+            // Shuffled mode: can go back if there's history behind us
             return historyIndex > 0
         } else {
             // Sequential mode: check if we can go back, respecting filter if enabled
-            if navigationSettings.sequentialUsesFilteredNavigation && isFilterActive {
+            if isFilteredNavigationActive {
                 return findPreviousInFilteredSequentialOrder() != nil
             }
             return sequentialIndex > 0
@@ -175,13 +177,9 @@ final class NavigationState {
         guard selectedDocument != nil else { return }
 
         if isRandomized {
-            if navigationSettings.shuffledUsesFilteredNavigation && isFilterActive {
-                nextPageShuffledFiltered()
-            } else {
-                nextPageShuffled()
-            }
+            nextPageShuffled()
         } else {
-            if navigationSettings.sequentialUsesFilteredNavigation && isFilterActive {
+            if isFilteredNavigationActive {
                 nextPageSequentialFiltered()
             } else {
                 nextPageSequential()
@@ -193,10 +191,10 @@ final class NavigationState {
         guard selectedDocument != nil else { return }
 
         if isRandomized {
-            // Shuffled mode: history-based, unchanged
+            // Shuffled mode: history-based
             previousPageShuffled()
         } else {
-            if navigationSettings.sequentialUsesFilteredNavigation && isFilterActive {
+            if isFilteredNavigationActive {
                 previousPageSequentialFiltered()
             } else {
                 previousPageSequential()
@@ -219,8 +217,11 @@ final class NavigationState {
     private func nextPageShuffled() {
         guard let document = selectedDocument, !shuffledOrder.isEmpty else { return }
 
-        // Find the next undone page in shuffled order
+        // Find the next undone page in shuffled order (matching the filter, if filtered navigation is on)
         guard let nextPN = findNextUndoneInShuffledOrder(from: currentPageNumber, in: document) else {
+            if isFilteredNavigationActive {
+                announceFilterBoundary(direction: .next)
+            }
             return // No undone pages left
         }
 
@@ -240,8 +241,10 @@ final class NavigationState {
         updateCurrentPageNumber()
     }
 
-    /// Finds the next undone page in shuffled order, starting after the given page
+    /// Finds the next undone page in shuffled order, starting after the given page.
+    /// With filtered navigation active, only pages matching the filter qualify.
     private func findNextUndoneInShuffledOrder(from pageNumber: Int?, in document: Document) -> Int? {
+        let filtered: Set<Int>? = isFilteredNavigationActive ? Set(filteredPageNumbers) : nil
         let startIndex: Int
         if let pn = pageNumber, let idx = shuffledOrder.firstIndex(of: pn) {
             startIndex = idx
@@ -254,13 +257,15 @@ final class NavigationState {
             let checkIndex = (startIndex + offset) % shuffledOrder.count
             let checkPageNumber = shuffledOrder[checkIndex]
 
+            if let filtered, !filtered.contains(checkPageNumber) { continue }
+
             if let page = document.unwrappedPages.first(where: { $0.pageNumber == checkPageNumber }),
                !page.isDone {
                 return checkPageNumber
             }
         }
 
-        return nil // All pages are done
+        return nil // All (matching) pages are done
     }
 
     // MARK: - Filtered Sequential Navigation
@@ -313,50 +318,6 @@ final class NavigationState {
         }
         let prevIndex = currentFilteredIndex - 1
         return prevIndex >= 0 ? filtered[prevIndex] : nil
-    }
-
-    // MARK: - Filtered Shuffled Navigation
-
-    private func nextPageShuffledFiltered() {
-        guard let document = selectedDocument else { return }
-
-        guard let nextPN = findNextUndoneInFilteredShuffledOrder(from: currentPageNumber, in: document) else {
-            announceFilterBoundary(direction: .next)
-            return
-        }
-
-        // Truncate forward history if we went back
-        if historyIndex < visitHistory.count - 1 {
-            visitHistory = Array(visitHistory.prefix(historyIndex + 1))
-        }
-
-        visitHistory.append(nextPN)
-        historyIndex = visitHistory.count - 1
-        updateCurrentPageNumber()
-    }
-
-    private func findNextUndoneInFilteredShuffledOrder(from pageNumber: Int?, in document: Document) -> Int? {
-        let filtered = Set(filteredPageNumbers)
-        let startIndex: Int
-        if let pn = pageNumber, let idx = shuffledOrder.firstIndex(of: pn) {
-            startIndex = idx
-        } else {
-            startIndex = shuffledOrder.count - 1
-        }
-
-        for offset in 1..<shuffledOrder.count {
-            let checkIndex = (startIndex + offset) % shuffledOrder.count
-            let checkPageNumber = shuffledOrder[checkIndex]
-
-            // Must be in filtered set AND undone
-            guard filtered.contains(checkPageNumber) else { continue }
-
-            if let page = document.unwrappedPages.first(where: { $0.pageNumber == checkPageNumber }),
-               !page.isDone {
-                return checkPageNumber
-            }
-        }
-        return nil
     }
 
     // MARK: - Filter Boundary Announcement

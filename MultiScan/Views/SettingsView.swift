@@ -28,30 +28,33 @@ struct ImportAndStorageSettingsView: View {
 
     var body: some View {
         Form {
-            Section("Import") {
+            Section {
                 Toggle("Optimize images on import", isOn: $optimizeImagesOnImport)
-                Text("MultiScan will optimize images it stores to save storage.")
-                    .font(.caption)
-                    .foregroundStyle(Color.secondary)
+            } header: {
+                Text("Import")
+            } footer: {
+                Text("MultiScan can optimize project images to save storage.")
+            }
 
+            Section {
                 Toggle("Smart Separate", isOn: Bindable(ocrSettings).smartSeparateEnabled)
-                Text("When a scan shows two facing pages, MultiScan makes it two pages along the gutter, using the recognized text's layout. Both pages keep sharing the original scan, so they can be rejoined later. You can also separate scans after import, from a page's menu or for a whole project.")
-                    .font(.caption)
-                    .foregroundStyle(Color.secondary)
+            } footer: {
+                Text("MultiScan can contextually separate and crop scans that contain several pages.")
             }
 
-            Section("Intelligence") {
-                Toggle("Suggest project titles", isOn: $autoTitleProjects)
+            Section {
+                Toggle("Automatically title projects", isOn: $autoTitleProjects)
+            } header: {
+                Text("Intelligence")
+            } footer: {
                 Text(ProjectTitleSuggester.isModelAvailable
-                     ? "After a new import, the on-device model proposes a title from the document's title page and running headers. You can always rename the project."
-                     : "Requires Apple Intelligence. The on-device model isn't available on this device right now, so new projects keep their date-based names.")
-                    .font(.caption)
-                    .foregroundStyle(Color.secondary)
-
-                // "Detect chapters" lived here. Automatic chapter detection is on hold (see ChapterDetector.swift); chapters are marked by hand from a page's context menu.
+                     ? "Apple Intelligence can automatically title new projects based on detected titles or content."
+                     : "Apple Intelligence isn't available on this device.")
             }
 
-            Section("iCloud") {
+            // "Detect chapters" lived in the Intelligence section. Automatic chapter detection is on hold (see ChapterDetector.swift); chapters are marked by hand from a page's context menu.
+
+            Section {
                 Toggle("Sync projects with iCloud", isOn: $iCloudSyncEnabled)
                     .onChange(of: iCloudSyncEnabled) { oldValue, newValue in
                         // Don't process if alert is already showing (means we're reverting the toggle)
@@ -61,10 +64,10 @@ struct ImportAndStorageSettingsView: View {
                         // Revert the toggle until user confirms
                         iCloudSyncEnabled = oldValue
                     }
-
-                Text("Sync your MultiScan projects in iCloud to work with them across your devices. Image data in larger projects may use significant iCloud storage.")
-                    .font(.caption)
-                    .foregroundStyle(Color.secondary)
+            } header: {
+                Text("iCloud")
+            } footer: {
+                Text("Image data in larger projects may use significant iCloud storage.")
             }
 
             #if DEBUG
@@ -90,15 +93,15 @@ struct ImportAndStorageSettingsView: View {
         } message: {
             #if os(macOS)
             if pendingSyncValue == true {
-                Text("Your projects will begin syncing to and from iCloud after you quit and reopen MultiScan.")
+                Text("Your projects will begin syncing after you quit and reopen MultiScan.")
             } else {
-                Text("Quit and reopen MultiScan to disable iCloud sync. Your projects will remain on this device but will no longer sync with other devices.")
+                Text("Quit and reopen MultiScan to disable iCloud sync.")
             }
             #else
             if pendingSyncValue == true {
-                Text("Your projects will begin syncing to and from iCloud after you close and reopen MultiScan.")
+                Text("Your projects will begin syncing after you close and reopen MultiScan.")
             } else {
-                Text("Close and reopen MultiScan to disable iCloud sync. Your projects will remain on this device but will no longer sync with other devices.")
+                Text("Close and reopen MultiScan to disable iCloud sync.")
             }
             #endif
         }
@@ -124,16 +127,12 @@ struct ViewerSettingsView: View {
                 }
             }
 
-            Section("Project Navigation") {
-                Toggle("Navigate only between filtered pages (Sequential)", isOn: Bindable(navigationSettings).sequentialUsesFilteredNavigation)
+            Section {
+                Toggle("Navigate only between filtered pages", isOn: Bindable(navigationSettings).usesFilteredNavigation)
+            } header: {
+                Text("Project Navigation")
+            } footer: {
                 Text("When a filter is active, the previous and next page buttons will skip pages that don't match the filter.")
-                    .font(.caption)
-                    .foregroundStyle(Color.secondary)
-
-                Toggle("Navigate only between filtered pages (Shuffled)", isOn: Bindable(navigationSettings).shuffledUsesFilteredNavigation)
-                Text("When shuffle is on and a filter is active, the previous and next page buttons will only visit matching pages.")
-                    .font(.caption)
-                    .foregroundStyle(Color.secondary)
             }
         }
         .formStyle(.grouped)
@@ -162,35 +161,34 @@ struct OCREngineSettingsView: View {
                         Text(kind.label).tag(kind)
                     }
                 }
-                Text("Apple Vision always runs to capture the page layout. With a model engine selected, the model's Markdown transcription becomes the page text and Vision's transcript is kept alongside it — a page's context menu can put it back, or read the page again with the engine chosen here.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             } header: {
                 Text("OCR Engine (Debug)")
             }
 
             if settings.kind == .coreAI {
-                Section("On-device model") {
+                Section {
                     LabeledContent("Model folder") {
                         Text(settings.coreAIModelURL?.lastPathComponent ?? String(localized: "None"))
                             .foregroundStyle(settings.coreAIModelURL == nil ? .secondary : .primary)
                             .lineLimit(1)
                     }
                     Button("Choose Exported Model Folder…") { showModelFolderPicker = true }
-                    Text("An export from the coreai-models tooling: a folder with the .aimodel and its tokenizer. The model must accept an image and produce text. Loading happens on the first page of an import and can take a while unless the model was compiled ahead of time.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    #if !canImport(CoreAILanguageModels)
-                    Label("The CoreAILanguageModels module isn't linked yet; imports will fall back to Vision. Add the apple/coreai-models package to the MultiScan target.", systemImage: "exclamationmark.triangle")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                    #endif
+                } header: {
+                    Text("On-device model")
+                } footer: {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("An export from the coreai-models tooling: a folder with the .aimodel and its tokenizer. The model must accept an image and produce text. Loading happens on the first page of an import and can take a while unless the model was compiled ahead of time.")
+                        #if !canImport(CoreAILanguageModels)
+                        Label("The CoreAILanguageModels module isn't linked yet; imports will fall back to Vision. Add the apple/coreai-models package to the MultiScan target.", systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.orange)
+                        #endif
+                    }
                 }
             }
 
             #if os(macOS)
             if settings.kind == .modelServer {
-                Section("Model server") {
+                Section {
                     Picker("Server", selection: $settings.serverPreset) {
                         ForEach(ModelServerPreset.allCases, id: \.self) { preset in
                             Text(preset.label).tag(preset)
@@ -202,9 +200,6 @@ struct OCREngineSettingsView: View {
                     ))
                     .textFieldStyle(.roundedBorder)
                     .autocorrectionDisabled()
-                    Text("Any server with an OpenAI-compatible chat API works: LM Studio (start its local server), Ollama, llama.cpp, mlx-lm, or a machine on your network. Load a vision-capable model — one that accepts images — first.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
 
                     if availableModels.isEmpty {
                         TextField("Model identifier (optional)", text: $settings.serverModelID)
@@ -223,17 +218,16 @@ struct OCREngineSettingsView: View {
 
                     SecureField("API key (optional)", text: $settings.serverAPIKey)
                         .textFieldStyle(.roundedBorder)
-                    Text("Sent as a bearer token. Most local servers don't need one. Stored in your keychain.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
 
-                    HStack {
-                        Button(isTestingConnection ? "Testing…" : "Test Connection") { testConnection() }
-                            .disabled(isTestingConnection)
+                    Button(isTestingConnection ? "Testing…" : "Test Connection") { testConnection() }
+                        .disabled(isTestingConnection)
+                } header: {
+                    Text("Model server")
+                } footer: {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Any server with an OpenAI-style chat API works. Make sure you are using a vision-capable model.")
                         if let connectionStatus {
                             Text(connectionStatus)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
                                 .lineLimit(3)
                         }
                     }
@@ -328,7 +322,7 @@ private struct CloudKitDebugSection: View {
     private static let containerIdentifier = "iCloud.co.jservices.MultiScan"
 
     var body: some View {
-        Section("Debug: CloudKit Status") {
+        Section {
             LabeledContent("Setting Enabled") {
                 Text(iCloudSyncEnabled ? "Yes" : "No")
                     .foregroundStyle(iCloudSyncEnabled ? .green : .secondary)
@@ -356,12 +350,6 @@ private struct CloudKitDebugSection: View {
                 }
             }
 
-            if !syncStatusMessage.isEmpty {
-                Text(syncStatusMessage)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
             Button("Attempt Force Sync") {
                 forceSyncNow()
             }
@@ -373,6 +361,12 @@ private struct CloudKitDebugSection: View {
 
             Button("Refresh Status") {
                 Task { await checkICloudStatus() }
+            }
+        } header: {
+            Text("Debug: CloudKit Status")
+        } footer: {
+            if !syncStatusMessage.isEmpty {
+                Text(syncStatusMessage)
             }
         }
         .task {
@@ -536,7 +530,6 @@ struct OpenSettingsCommand: View {
 #else
 // MARK: - iOS / iPadOS Settings sheet
 
-/// Presented from the Home screen's gear button. Mirrors the panes of the macOS Settings window.
 struct SettingsSheetView: View {
     @Environment(\.dismiss) private var dismiss
 

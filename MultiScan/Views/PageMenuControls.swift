@@ -269,7 +269,7 @@ extension View {
 
 // MARK: - Page Context Menu
 
-/// The one per-page context menu, shared by the thumbnail sidebar (macOS + iPad) and the iPhone page grid: info header, export/copy, capture, chapter, scan actions (separate / rejoin / read again), rotation, adjustments, move up/down, insert (iOS), delete — with its confirmation dialog and the chapter editor.
+/// The one per-page context menu, shared by the thumbnail sidebar (macOS + iPad + iPhone Duo unfolded) and the compact size class page grid: info header, export/copy, capture, chapter, scan actions (separate / rejoin / read again), rotation, adjustments, move up/down, insert (iOS), delete — with its confirmation dialog and the chapter editor.
 struct PageContextMenu: ViewModifier {
     let page: Page
     let document: Document

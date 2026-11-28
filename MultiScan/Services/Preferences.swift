@@ -175,25 +175,18 @@ final class NavigationSettings {
     /// The one instance the app and every `NavigationState` share (see the file comment for why copies would diverge).
     static let shared = NavigationSettings(defaults: .standard)
 
-    private static let sequentialFilterAwareKey = "navigationSequentialFilterAware"
-    private static let shuffledFilterAwareKey = "navigationShuffledFilterAware"
+    private static let filterAwareKey = "navigationFilterAware"
 
     private let defaults: UserDefaults
 
-    /// When true, sequential navigation skips pages that don't match the current filter (default: true)
-    var sequentialUsesFilteredNavigation: Bool {
-        didSet { defaults.set(sequentialUsesFilteredNavigation, forKey: Self.sequentialFilterAwareKey) }
-    }
-
-    /// When true, shuffled navigation only visits pages that match the current filter (default: true)
-    var shuffledUsesFilteredNavigation: Bool {
-        didSet { defaults.set(shuffledUsesFilteredNavigation, forKey: Self.shuffledFilterAwareKey) }
+    /// When true, previous/next only visit pages that match the current filter, in sequential and shuffled order alike (default: true)
+    var usesFilteredNavigation: Bool {
+        didSet { defaults.set(usesFilteredNavigation, forKey: Self.filterAwareKey) }
     }
 
     /// Only `shared` should back the app; tests pass their own suite.
     init(defaults: UserDefaults) {
         self.defaults = defaults
-        sequentialUsesFilteredNavigation = defaults.bool(forKey: Self.sequentialFilterAwareKey, default: true)
-        shuffledUsesFilteredNavigation = defaults.bool(forKey: Self.shuffledFilterAwareKey, default: true)
+        usesFilteredNavigation = defaults.bool(forKey: Self.filterAwareKey, default: true)
     }
 }

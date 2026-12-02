@@ -52,7 +52,9 @@ struct ReviewView: View {
     @State private var showAddFromPhotos = false
     @State private var showAddFromFiles = false
     @State private var selectedPhotos: [PhotosPickerItem] = []
-    @State private var isAddingPages = false
+    /// Additions of pages that have been asked for and aren't finished. They run one after another (`enqueueAddition`); while there are any, the page list shows its "Adding pages…" spinner.
+    @State private var pendingAdditions = 0
+    @State private var additionsTail: Task<Void, Never>?
 
     // 2.0 sessions
     @State private var captureSession: ArtworkCaptureSession?
@@ -95,6 +97,10 @@ struct ReviewView: View {
     /// A confirmation dialog or alert declared on this view is up (or about to be).
     private var isShowingDialog: Bool {
         pendingOperation != nil || operationError != nil || showChapterEditor || showDeletePageConfirmation
+    }
+
+    private var isAddingPages: Bool {
+        pendingAdditions > 0
     }
 
     /// Compact width selects the iPhone layout. Size classes don't exist on macOS.
@@ -180,13 +186,17 @@ struct ReviewView: View {
             .sheet(isPresented: $showAddFromPhotos) {
                 AddPagesFromPhotosSheet(
                     selectedPhotos: $selectedPhotos,
-                    isAddingPages: isAddingPages,
                     onCancel: {
                         showAddFromPhotos = false
                         selectedPhotos = []
+                        insertAfterPageNumber = nil
                     },
                     onSelectionChanged: { items in
-                        Task { await addPages(photos: items, insertAfter: insertAfterPageNumber) }
+                        // The sheet closes as soon as the photos are chosen; the page list's spinner takes over from here.
+                        guard !items.isEmpty else { return }
+                        showAddFromPhotos = false
+                        selectedPhotos = []
+                        addPages(photos: items, insertAfter: takeInsertPosition())
                     }
                 )
             }
@@ -212,6 +222,9 @@ struct ReviewView: View {
                 allowsMultipleSelection: true
             ) { result in
                 handleFileImport(result)
+            } onCancellation: {
+                // An "Insert Pages Before/After" that was cancelled must not decide where the next addition goes.
+                insertAfterPageNumber = nil
             }
             .deletePageConfirmation(isPresented: $showDeletePageConfirmation, pageNumber: navigationState.currentPageNumber ?? 0) {
                 navigationState.deleteCurrentPage(modelContext: modelContext)
@@ -309,7 +322,7 @@ struct ReviewView: View {
 
     private var regularLayout: some View {
         NavigationSplitView(columnVisibility: columnVisibility) {
-            ThumbnailSidebar(document: document, navigationState: navigationState, actions: pageActions)
+            ThumbnailSidebar(document: document, navigationState: navigationState, isAddingPages: isAddingPages, actions: pageActions)
                 .navigationSplitViewColumnWidth(min: 150, ideal: 200, max: 400)
         } detail: {
             detailContent
@@ -335,11 +348,12 @@ struct ReviewView: View {
                     SlideGridView(
                         document: document,
                         navigationState: navigationState,
+                        isAddingPages: isAddingPages,
                         onAddPhotos: { insertAfter, items in
-                            Task { await addPages(photos: items, insertAfter: insertAfter) }
+                            addPages(photos: items, insertAfter: insertAfter)
                         },
                         onAddFiles: { insertAfter, urls in
-                            Task { await addPages(fileURLs: urls, insertAfter: insertAfter) }
+                            addPages(fileURLs: urls, insertAfter: insertAfter)
                         },
                         // The grid dismisses itself first; whatever these present waits until it is gone.
                         actions: pageActions.deferred(by: .milliseconds(350))
@@ -817,44 +831,63 @@ struct ReviewView: View {
 
     // MARK: - Adding Pages
 
+    // Pages are added in the background: the pickers close at once and the page list (sidebar or grid) shows a spinner until the new pages are in. New pages arrive in filename order — `ProjectImportPipeline.prepare` sorts images and PDFs as one list.
+
     private func handleFileImport(_ result: Result<[URL], Error>) {
+        let insertAfter = takeInsertPosition()
         switch result {
         case .success(let urls):
-            Task { await addPages(fileURLs: urls, insertAfter: insertAfterPageNumber) }
+            addPages(fileURLs: urls, insertAfter: insertAfter)
         case .failure(let error):
             print("File import error: \(error)")
         }
     }
 
-    private func addPages(fileURLs urls: [URL], insertAfter: Int?) async {
-        isAddingPages = true
-        defer { isAddingPages = false }
+    /// The position the iOS insert menus asked for (nil = append), cleared so it can't leak into a later, unrelated addition.
+    private func takeInsertPosition() -> Int? {
+        defer { insertAfterPageNumber = nil }
+        return insertAfterPageNumber
+    }
 
-        do {
-            let prepared = try await pipeline.prepare(urls: urls)
-            await addPages(images: prepared.images, insertAfter: insertAfter)
-        } catch {
-            print("Import error: \(error)")
+    /// Runs `work` after any addition already under way. One at a time: each addition numbers its pages from where the project ends *when it starts*, so two running together would hand out the same page numbers.
+    private func enqueueAddition(_ work: @escaping () async -> Void) {
+        pendingAdditions += 1
+        let previous = additionsTail
+        additionsTail = Task {
+            await previous?.value
+            await work()
+            pendingAdditions -= 1
         }
     }
 
-    private func addPages(photos items: [PhotosPickerItem], insertAfter: Int?) async {
-        guard !items.isEmpty else { return }
-
-        isAddingPages = true
-        defer {
-            isAddingPages = false
-            showAddFromPhotos = false
-            selectedPhotos = []
+    private func addPages(fileURLs urls: [URL], insertAfter: Int?) {
+        guard !urls.isEmpty else { return }
+        // Claimed now, while the picker's grant is fresh — this addition may wait behind another.
+        let accessed = urls.filter { $0.startAccessingSecurityScopedResource() }
+        enqueueAddition {
+            defer { for url in accessed { url.stopAccessingSecurityScopedResource() } }
+            do {
+                // A PDF that can't be opened is reported; the rest of the selection is still added.
+                let prepared = try await pipeline.prepare(urls: urls, toleratingFailures: true)
+                await reportImportFailures(prepared.failures)
+                await addPages(images: prepared.images, insertAfter: insertAfter)
+            } catch {
+                print("Import error: \(error)")
+                operationError = error.localizedDescription
+            }
         }
+    }
 
-        let images = await pipeline.loadPhotos(items)
-        await addPages(images: images, insertAfter: insertAfter)
+    private func addPages(photos items: [PhotosPickerItem], insertAfter: Int?) {
+        guard !items.isEmpty else { return }
+        enqueueAddition {
+            let images = await pipeline.loadPhotos(items)
+            await addPages(images: images, insertAfter: insertAfter)
+        }
     }
 
     /// Runs OCR and adds the pages. `insertAfter` nil appends; 0 inserts at the beginning (iOS insert menus).
     private func addPages(images: [(data: Data, fileName: String)], insertAfter: Int?) async {
-        defer { insertAfterPageNumber = nil }
         guard !images.isEmpty else { return }
 
         do {
@@ -872,7 +905,21 @@ struct ReviewView: View {
             }
         } catch {
             print("Failed to add pages: \(error)")
+            operationError = error.localizedDescription
         }
+    }
+
+    /// Tells the user which of the files they picked couldn't be added, through this view's error alert. Doesn't wait for the alert: the caller goes on to add the files that could be read.
+    private func reportImportFailures(_ failures: [ProjectImportPipeline.ImportFailure]) async {
+        guard !failures.isEmpty else { return }
+        if showPageGrid {
+            // iPhone: the alert can't appear over the page grid sheet, so the grid goes first — the same wait the grid's forwarded page actions use.
+            showPageGrid = false
+            try? await Task.sleep(for: .milliseconds(350))
+        }
+        operationError = failures
+            .map { String(localized: "“\($0.fileName)” couldn’t be added. \($0.message)", comment: "Alert message; placeholders are a filename and the reason it couldn't be read") }
+            .joined(separator: "\n\n")
     }
 }
 
@@ -1049,40 +1096,30 @@ private struct PageRotors: ViewModifier {
 
 struct AddPagesFromPhotosSheet: View {
     @Binding var selectedPhotos: [PhotosPickerItem]
-    let isAddingPages: Bool
     let onCancel: () -> Void
     let onSelectionChanged: ([PhotosPickerItem]) -> Void
-
-    /// Read here rather than in ReviewView's body so import progress ticks don't invalidate the split view behind the sheet.
-    private let pipeline = ProjectImportPipeline.shared
 
     var body: some View {
         VStack(spacing: 20) {
             Text("Add Pages from Photos")
                 .font(.headline)
 
-            if isAddingPages {
-                ProgressView("Processing \(Int(pipeline.progress * 100), format: .percent)")
-                    .progressViewStyle(.linear)
-            } else {
-                PhotosPicker(
-                    selection: $selectedPhotos,
-                    maxSelectionCount: nil,
-                    matching: .images
-                ) {
-                    Label("Select Photos", systemImage: "photo.on.rectangle")
-                }
-                .controlSize(.large)
-                .buttonStyle(.borderedProminent)
-                .onChange(of: selectedPhotos) { _, items in
-                    onSelectionChanged(items)
-                }
+            PhotosPicker(
+                selection: $selectedPhotos,
+                maxSelectionCount: nil,
+                matching: .images
+            ) {
+                Label("Select Photos", systemImage: "photo.on.rectangle")
+            }
+            .controlSize(.large)
+            .buttonStyle(.borderedProminent)
+            .onChange(of: selectedPhotos) { _, items in
+                onSelectionChanged(items)
             }
 
             Button("Cancel") {
                 onCancel()
             }
-            .disabled(isAddingPages)
         }
         .padding(40)
     }

@@ -54,6 +54,38 @@
         }
       }
     },
+    "“%@” can’t be imported. MultiScan imports images and PDFs." : {
+      "comment" : "Alert message; placeholder is a filename",
+      "extractionState" : "stale",
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "No se puede importar “%@”. MultiScan importa imágenes y archivos PDF."
+          }
+        }
+      }
+    },
+    "“%@” couldn’t be added. %@" : {
+      "comment" : "Alert message; placeholders are a filename and the reason it couldn't be read",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "“%1$@” couldn’t be added. %2$@"
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "No se pudo agregar “%1$@”. %2$@"
+          }
+        }
+      }
+    },
+    "“%@” isn’t an image or PDF." : {
+      "comment" : "Alert message; placeholder is a filename"
+    },
     "[Draft — rescan this illustration]" : {
       "comment" : "Inline marker next to a draft capture in exported text",
       "localizations" : {
@@ -929,6 +961,26 @@
         }
       }
     },
+    "Adding pages" : {
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Agregando páginas"
+          }
+        }
+      }
+    },
+    "Adding pages…" : {
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Agregando páginas…"
+          }
+        }
+      }
+    },
     "Additional numbering ranges" : {
       "localizations" : {
         "es-419" : {
@@ -1000,7 +1052,7 @@
       }
     },
     "and %lld more" : {
-      "comment" : "Export panel: overflow count of draft reminders",
+      "comment" : "Export panel: overflow count of draft reminders\nLast line of a list of filenames that was cut short; placeholder is how many were left out",
       "localizations" : {
         "es-419" : {
           "stringUnit" : {
@@ -1460,6 +1512,17 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "No se pudo completar"
+          }
+        }
+      }
+    },
+    "Couldn’t Import “%@”" : {
+      "comment" : "Alert title; placeholder is a filename",
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "No se pudo importar “%@”"
           }
         }
       }
@@ -2492,6 +2555,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Importación y almacenamiento"
+          }
+        }
+      }
+    },
+    "Import Failed" : {
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Error de importación"
           }
         }
       }
@@ -3644,6 +3717,17 @@
         }
       }
     },
+    "Preparing %@" : {
+      "comment" : "VoiceOver label for a project that is waiting to be imported; placeholder is the project name",
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Preparando %@"
+          }
+        }
+      }
+    },
     "Preparing export…" : {
       "localizations" : {
         "es-419" : {
@@ -3706,6 +3790,7 @@
       }
     },
     "Processing %@" : {
+      "extractionState" : "stale",
       "localizations" : {
         "es-419" : {
           "stringUnit" : {
@@ -5450,6 +5535,21 @@
         }
       }
     },
+    "These files aren’t images or PDFs.\n\n%@" : {
+      "comment" : "Alert message; placeholder is a list of filenames, one per line"
+    },
+    "These files can’t be imported. MultiScan imports images and PDFs.\n\n%@" : {
+      "comment" : "Alert message; placeholder is a list of filenames, one per line",
+      "extractionState" : "stale",
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "No se pueden importar estos archivos. MultiScan importa imágenes y archivos PDF.\n\n%@"
+          }
+        }
+      }
+    },
     "This page has been edited or reviewed. Its current text will be replaced." : {
       "localizations" : {
         "es-419" : {
@@ -5590,6 +5690,34 @@
           }
         }
       }
+    },
+    "Unsupported File" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Archivo no compatible"
+          }
+        }
+      }
+    },
+    "Unsupported Files" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Archivos no compatibles"
+          }
+        }
+      }
+    },
+    "Unsupported Format" : {
+
+    },
+    "Unsupported Formats" : {
+
     },
     "Update Required" : {
       "localizations" : {

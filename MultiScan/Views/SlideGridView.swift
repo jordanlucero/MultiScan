@@ -18,6 +18,9 @@ struct SlideGridView: View {
     let navigationState: NavigationState
     @Environment(\.dismiss) private var dismiss
 
+    /// Pages are being added to the project: a spinner is pinned to the bottom of the grid.
+    var isAddingPages = false
+
     /// Position-aware callbacks for adding pages.
     /// `insertAfter` is the page number to insert after (0 = insert at beginning, nil = append to end).
     var onAddPhotos: ((_ insertAfter: Int?, _ items: [PhotosPickerItem]) -> Void)? = nil
@@ -149,6 +152,13 @@ struct SlideGridView: View {
                         .padding(.top, 40)
                 }
             }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if isAddingPages {
+                    AddingPagesIndicator()
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .animation(.default, value: isAddingPages)
             .searchable(text: $searchText, prompt: "Search")
             .navigationTitle("Pages")
             .navigationBarTitleDisplayMode(.inline)

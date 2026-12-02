@@ -11,6 +11,9 @@ struct ThumbnailSidebar: View {
     let document: Document
     let navigationState: NavigationState
 
+    /// Pages are being added to the project (read, recognized, not yet in the list): a spinner is pinned to the bottom of the column.
+    var isAddingPages = false
+
     /// What the page context menu can ask the review view to do (insert pages, capture artwork, separate / rejoin, read the text again).
     var actions = PageActions()
 
@@ -99,6 +102,14 @@ struct ThumbnailSidebar: View {
                     }
                 }
             }
+            // Declared before the filter bar's inset so that on the Mac, where both are at the bottom, the spinner sits above the bar rather than under it.
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if isAddingPages {
+                    AddingPagesIndicator()
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .animation(.default, value: isAddingPages)
             .safeAreaInset(edge: searchBarEdge, spacing: 0) {
                 ThumbnailFilterBar(
                     filterOptionString: $filterOptionString,
@@ -284,6 +295,29 @@ struct ThumbnailFilterBar: View {
     }
 }
 
+// MARK: - Adding pages
+
+/// Pinned to the bottom of the page list (thumbnail sidebar, iPhone page grid) while pages are being added to the open project. Deliberately indeterminate — no bar, no percentage: the pages show up in the list when they are ready.
+struct AddingPagesIndicator: View {
+    var body: some View {
+        HStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.small)
+            Text("Adding pages…")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .glassEffect()
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Adding pages")
+    }
+}
+
 // MARK: - Page label
 
 /// "Page 5" plus the printed page number ("p. iv") when the project has printed numbering configured. Shared by the sidebar and the compact grid.
@@ -437,4 +471,18 @@ struct ThumbnailView: View {
     .modelContainer(container)
     .environment(\.locale, Locale(identifier: "es-419"))
     .frame(width: 200, height: 600)
+}
+
+#Preview("Adding pages") {
+    let container = previewContainer()
+    let document = Document(name: "Sample Document", totalPages: 3)
+    let pages = (1...3).map { Page(pageNumber: $0, text: "Page \($0)", imageData: nil, originalFileName: "page\($0).jpg") }
+    document.pages = pages
+
+    let navigationState = NavigationState()
+    navigationState.setupNavigation(for: document)
+
+    return ThumbnailSidebar(document: document, navigationState: navigationState, isAddingPages: true)
+        .modelContainer(container)
+        .frame(width: 220, height: 420)
 }

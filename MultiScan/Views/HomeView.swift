@@ -24,18 +24,27 @@ struct HomeView: View {
     @State private var selectedPhotos: [PhotosPickerItem] = []
 
     // UI state
-    @State private var showingError = false
-    @State private var importError: Error?
+    /// The import notice on screen. Held here rather than read off the pipeline's queue: an alert bound straight to "the first waiting notice" showed the first and silently dropped the next (seen in the simulator with two unreadable PDFs) — the next one must not be presented until the previous alert has left the screen.
+    @State private var presentedNotice: ProjectImportPipeline.ImportNotice?
+    /// An alert was just dismissed and is still animating away.
+    @State private var isDismissingNotice = false
     @State private var isDragOver = false
     @State private var isOptimizing = false
-    @State private var isPreparingLocalImport = false
 
     /// Share-sheet imports are prepared outside this view; they show the same placeholder card.
     private let sharedImports = SharedImportCoordinator.shared
 
-    private var isPreparingImport: Bool {
-        isPreparingLocalImport || sharedImports.isPreparing
+    /// One placeholder card per project that is on its way but has no `Document` yet: everything in the pipeline's queue, plus a share-sheet batch being read.
+    private var placeholders: [ProjectImportPipeline.PendingProject] {
+        var result = pipeline.pendingProjects
+        if sharedImports.isPreparing {
+            result.insert(Self.sharedImportPlaceholder, at: 0)
+        }
+        return result
     }
+
+    /// Fixed identity, so the share-sheet placeholder is the same card from one body evaluation to the next.
+    private static let sharedImportPlaceholder = ProjectImportPipeline.PendingProject()
 
     // Settings
 
@@ -70,20 +79,20 @@ struct HomeView: View {
         return Group {
             if isShowingSearchResults {
                 SearchResultsView(term: router.searchText.trimmingCharacters(in: .whitespacesAndNewlines))
-            } else if documents.isEmpty && !isPreparingImport {
+            } else if documents.isEmpty && placeholders.isEmpty {
                 HomeEmptyState()
             } else {
                 DocumentsGrid(
                     documents: documents,
                     columns: gridColumns,
-                    isPreparingImport: isPreparingImport,
+                    placeholders: placeholders,
                     onSelect: onDocumentSelected,
                     onDelete: deleteDocument,
                     onOptimize: { document in optimizeImages(for: document) }
                 )
             }
         }
-        .onDrop(of: [.fileURL], isTargeted: $isDragOver) { providers in
+        .onDrop(of: DroppedFiles.acceptedTypes, isTargeted: $isDragOver) { providers in
             handleDrop(providers: providers)
             return true
         }
@@ -99,13 +108,25 @@ struct HomeView: View {
         ) { result in
             handleFileImport(result)
         }
-        .alert("Error", isPresented: $showingError, presenting: importError) { _ in
+        // Import notices (a file type MultiScan can't read, a PDF that wouldn't open), one at a time. The pipeline posts them and keeps importing; a notice posted while a project was open waits here until Home is back.
+        .alert(
+            presentedNotice?.title ?? "",
+            isPresented: Binding(get: { presentedNotice != nil }, set: { if !$0 { dismissPresentedNotice() } }),
+            presenting: presentedNotice
+        ) { _ in
             Button("OK") { }
-        } message: { error in
-            Text(error.localizedDescription)
+        } message: { notice in
+            Text(notice.message)
+        }
+        .onChange(of: pipeline.notices.count, initial: true) { old, new in
+            // Arrivals only (and whatever was already waiting when Home appeared). After a dismissal the next notice is presented by `dismissPresentedNotice`, once the old alert is gone.
+            if new >= old { presentNextNotice() }
         }
         .onChange(of: selectedPhotos) { _, items in
-            Task { await processSelectedPhotos(items) }
+            // Clearing the selection below comes back through here with an empty array.
+            guard !items.isEmpty else { return }
+            selectedPhotos = []
+            Task { await pipeline.importProject(fromPhotos: items) }
         }
         // `pipeline.progress` is read only for the announcement, so it lives in a modifier
         .modifier(OCRProgressAnnouncer())
@@ -154,8 +175,9 @@ struct HomeView: View {
         #endif
 
         ToolbarItem(placement: .primaryAction) {
+            // Imports started here queue up behind one another, so the menu stays available while they run; only a share-sheet batch still being read holds it back.
             AddProjectMenu(
-                isPreparingImport: isPreparingImport,
+                isPreparingImport: sharedImports.isPreparing,
                 onImportFromPhotos: { showingPhotosPicker = true },
                 onImportFromFiles: { showingFilePicker = true }
             )
@@ -202,103 +224,45 @@ struct HomeView: View {
         }
     }
 
-    // MARK: - File Import Handling
+    // MARK: - Import Handling
+
+    // The pipeline decides how many projects the input makes (each PDF picked or dropped directly is its own; images and folders share one), creates them one at a time, and reports what it couldn't read — see `ProjectImportPipeline.importProjects(from:)`. Nothing here waits for it.
 
     private func handleFileImport(_ result: Result<[URL], Error>) {
         switch result {
         case .success(let urls):
-            Task {
-                await processFileURLs(urls)
-            }
+            Task { await pipeline.importProjects(from: urls) }
         case .failure(let error):
             print("File import error: \(error)")
-            presentError(error)
+            pipeline.report(error)
         }
     }
 
-    private func processFileURLs(_ urls: [URL]) async {
-        isPreparingLocalImport = true
-
-        let prepared: ProjectImportPipeline.PreparedImport
-        do {
-            prepared = try await pipeline.prepare(urls: urls) { estimatedPageCount in
-                // Announce immediately if we have content to process
-                if estimatedPageCount > 0 {
-                    AccessibilityNotification.Announcement(String(localized: "Processing \(estimatedPageCount) pages. This will take a few moments.")).post()
-                }
-            }
-        } catch {
-            print("Import error: \(error)")
-            isPreparingLocalImport = false
-            presentError(error)
-            return
-        }
-
-        guard !prepared.images.isEmpty else {
-            print("No valid images found")
-            isPreparingLocalImport = false
-            return
-        }
-
-        // Spinner will be replaced by document card's progress indicator
-        isPreparingLocalImport = false
-
-        // A picked folder names the project; otherwise the date placeholder goes in and the on-device model may propose a real title afterwards.
-        let documentName = prepared.suggestedName ?? ProjectImportPipeline.defaultProjectName()
-        await startOCRProcessing(images: prepared.images, documentName: documentName, allowsAutomaticTitle: prepared.suggestedName == nil)
+    /// Shows the oldest waiting notice, if the alert is free.
+    private func presentNextNotice() {
+        guard presentedNotice == nil, !isDismissingNotice else { return }
+        presentedNotice = pipeline.notices.first
     }
 
-    // MARK: - Photos Import Handling
-
-    private func processSelectedPhotos(_ items: [PhotosPickerItem]) async {
-        guard !items.isEmpty else { return }
-
-        isPreparingLocalImport = true
-        let images = await pipeline.loadPhotos(items)
-        isPreparingLocalImport = false
-
-        guard !images.isEmpty else {
-            print("No photos could be loaded")
-            selectedPhotos = []
-            return
+    private func dismissPresentedNotice() {
+        guard let notice = presentedNotice else { return }
+        presentedNotice = nil
+        pipeline.acknowledge(notice)
+        isDismissingNotice = true
+        Task {
+            try? await Task.sleep(for: .milliseconds(400))
+            isDismissingNotice = false
+            presentNextNotice()
         }
-
-        // Announce processing start before document card appears
-        AccessibilityNotification.Announcement(String(localized: "Processing \(images.count) pages. This will take a few moments.")).post()
-
-        await startOCRProcessing(images: images, documentName: ProjectImportPipeline.defaultProjectName(), allowsAutomaticTitle: true)
-        selectedPhotos = []
     }
 
-    // MARK: - Drag and Drop
-
+    /// Every dropped item, not just the first: several PDFs become several projects.
     private func handleDrop(providers: [NSItemProvider]) {
-        guard let provider = providers.first else { return }
-
-        _ = provider.loadObject(ofClass: URL.self) { url, _ in
-            guard let url else { return }
-
-            Task { @MainActor in
-                await processFileURLs([url])
-            }
+        Task {
+            let dropped = await DroppedFiles.load(from: providers)
+            await pipeline.importProjects(from: dropped.urls)
+            dropped.cleanUp()
         }
-    }
-
-    // MARK: - OCR Processing
-
-    private func startOCRProcessing(images: [(data: Data, fileName: String)], documentName: String, allowsAutomaticTitle: Bool) async {
-        do {
-            try await pipeline.createProject(named: documentName, images: images, allowsAutomaticTitle: allowsAutomaticTitle)
-            AccessibilityNotification.Announcement(String(localized: "Scan complete. \(images.count) pages ready for review.")).post()
-        } catch {
-            print("Failed to create project: \(error)")
-            presentError(error)
-        }
-    }
-
-    private func presentError(_ error: Error) {
-        importError = error
-        showingError = true
     }
 }
 
@@ -319,7 +283,8 @@ struct HomeEmptyState: View {
 struct DocumentsGrid: View {
     let documents: [Document]
     let columns: [GridItem]
-    let isPreparingImport: Bool
+    /// Projects on their way, in the order they will be created.
+    let placeholders: [ProjectImportPipeline.PendingProject]
     let onSelect: (Document) -> Void
     let onDelete: (Document) -> Void
     let onOptimize: (Document) -> Void
@@ -327,8 +292,9 @@ struct DocumentsGrid: View {
     var body: some View {
         ScrollView {
             LazyVGrid(columns: columns, alignment: .leading, spacing: 16) {
-                if isPreparingImport {
-                    NewProjectPlaceholderCard()
+                // Newest first, like the projects themselves: the next project to be created sits right before the existing cards, so its real card appears where its placeholder was.
+                ForEach(placeholders.reversed()) { placeholder in
+                    NewProjectPlaceholderCard(name: placeholder.name)
                         .transition(.scale(scale: 0.9).combined(with: .opacity))
                 }
                 ForEach(documents) { document in
@@ -342,8 +308,8 @@ struct DocumentsGrid: View {
                 }
             }
             .padding()
-            // The placeholder is view state, not a query result, so it needs its own animation.
-            .animation(.default, value: isPreparingImport)
+            // The placeholders are view state, not a query result, so they need their own animation.
+            .animation(.default, value: placeholders)
         }
     }
 }
@@ -390,6 +356,9 @@ struct DocumentGridItem: View {
 }
 
 struct NewProjectPlaceholderCard: View {
+    /// The project's name when it is already known (a PDF waiting for its turn); otherwise "New Project".
+    var name: String?
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             ZStack {
@@ -402,14 +371,20 @@ struct NewProjectPlaceholderCard: View {
             .aspectRatio(8.5/11, contentMode: .fit)
             .clipShape(RoundedRectangle(cornerRadius: 8))
 
-            Text("New Project")
-                .font(.headline)
-                .foregroundStyle(.primary)
-                .lineLimit(1)
+            Group {
+                if let name {
+                    Text(verbatim: name)
+                } else {
+                    Text("New Project")
+                }
+            }
+            .font(.headline)
+            .foregroundStyle(.primary)
+            .lineLimit(1)
         }
         .frame(maxHeight: .infinity, alignment: .top)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("Preparing new project")
+        .accessibilityLabel(name.map { Text("Preparing \($0)", comment: "VoiceOver label for a project that is waiting to be imported; placeholder is the project name") } ?? Text("Preparing new project"))
     }
 }
 

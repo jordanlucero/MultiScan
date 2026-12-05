@@ -1,11 +1,22 @@
+//
+//  DocumentCard.swift
+//  MultiScan
+//
+//  A project on the Home screen: thumbnail, emoji, name (renamed in place), dates and review progress, and the project menu.
+//
+//  While the project is being imported (`activity` is set) the thumbnail area shows the import instead: a fill that rises with the share of pages read, under the spinner and the percentage. The project can be **opened** in that state — its finished pages are there to review — and renamed; exporting, optimizing, and deleting wait for the import.
+//
+//  The card is split into small views on purpose: each owns the state that changes it (hover, the rename field, import progress, the iCloud spinner), so a progress tick or a keystroke re-evaluates one small body rather than the card.
+//
+
 import SwiftUI
 import SwiftData
 import AppIntents
 
 struct DocumentCard: View {
     @Bindable var document: Document
-    let isProcessing: Bool
-    let ocrProgress: Double
+    /// The import running in this project, if one is.
+    let activity: ImportActivity?
     let onOpen: () -> Void
     /// Called once the user has confirmed; the card owns the confirmation so it anchors to the card.
     let onDelete: () -> Void
@@ -38,19 +49,19 @@ struct DocumentCard: View {
         isHovered || isCardFocused || isMenuButtonFocused
     }
 
+    /// Pages are still being read. Exporting and optimizing wait; opening, renaming, and deleting (which stops the import) don't.
+    private var isProcessing: Bool {
+        activity != nil
+    }
+
     var body: some View {
         // Encompassing container
         VStack(spacing: 12) {
-            DocumentCardThumbnail(
-                document: document,
-                isProcessing: isProcessing,
-                ocrProgress: ocrProgress
-            )
+            DocumentCardThumbnail(document: document, activity: activity)
 
             HStack(alignment: .top, spacing: 8) {
                 DocumentCardEmojiButton(
                     document: document,
-                    isProcessing: isProcessing,
                     isFieldFocused: $isEmojiFieldFocused
                 )
 
@@ -61,7 +72,7 @@ struct DocumentCard: View {
                         isFieldFocused: $isNameFieldFocused,
                         onBeginEditing: startEditing
                     )
-                    DocumentCardMetadata(document: document)
+                    DocumentCardMetadata(document: document, isImporting: isProcessing)
                 }
 
                 DocumentCardMenuButton(
@@ -85,13 +96,11 @@ struct DocumentCard: View {
         #if os(iOS)
         // Touch: single tap opens the project
         .onTapGesture {
-            guard !isProcessing else { return }
             openProject()
         }
         #else
         // Mac: double-click opens (single click selects/focuses)
         .onTapGesture(count: 2) {
-            guard !isProcessing else { return }
             openProject()
         }
         #endif
@@ -108,14 +117,12 @@ struct DocumentCard: View {
         .focusable()
         .focused($isCardFocused)
         .onKeyPress(.return) {
-            guard !isProcessing else { return .ignored }
             // Let focused child elements handle their own activation
             guard !isMenuButtonFocused && !isNameFieldFocused && !isEmojiFieldFocused else { return .ignored }
             openProject()
             return .handled
         }
         .onKeyPress(.space) {
-            guard !isProcessing else { return .ignored }
             // Let focused child elements handle their own activation
             guard !isMenuButtonFocused && !isNameFieldFocused && !isEmojiFieldFocused else { return .ignored }
             openProject()
@@ -140,7 +147,6 @@ struct DocumentCard: View {
     }
 
     private func startEditing() {
-        guard !isProcessing else { return }
         isEditingName = true
     }
 
@@ -174,7 +180,6 @@ struct DocumentCardActions: View {
         Button("Rename…", systemImage: "pencil") {
             onRename()
         }
-        .disabled(isProcessing)
 
         Button("Export Project Text…", systemImage: "square.and.arrow.up") {
             onExport()
@@ -192,10 +197,10 @@ struct DocumentCardActions: View {
 
         Divider()
 
+        // Not disabled while the project imports: deleting it is how an import is stopped.
         Button("Delete…", systemImage: "trash", role: .destructive) {
             onDelete()
         }
-        .disabled(isProcessing)
     }
 }
 
@@ -203,8 +208,7 @@ struct DocumentCardActions: View {
 
 struct DocumentCardThumbnail: View {
     let document: Document
-    let isProcessing: Bool
-    let ocrProgress: Double
+    let activity: ImportActivity?
 
     var body: some View {
         // Main thumbnail with 8.5:11 aspect ratio (US Letter)
@@ -213,30 +217,60 @@ struct DocumentCardThumbnail: View {
             RoundedRectangle(cornerRadius: 8)
                 .fill(Color.gray.opacity(0.1))
 
-            // Show processing indicator or thumbnail
-            if isProcessing {
-                DocumentCardProgressIndicator(ocrProgress: ocrProgress)
+            // The import while there is one, the project's thumbnail once there isn't. Each fades, so the fill fades out as the thumbnail comes in.
+            if let activity {
+                DocumentCardImportProgress(activity: activity)
+                    .transition(.opacity)
             } else {
                 DocumentCardPreviewImage(document: document)
+                    .transition(.opacity)
             }
         }
         .aspectRatio(8.5/11, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: 8))
+        .animation(.easeInOut(duration: 0.6), value: activity == nil)
     }
 }
 
-/// Isolated so OCR progress ticks don't invalidate anything else on the card.
-struct DocumentCardProgressIndicator: View {
-    let ocrProgress: Double
+/// Reads the activity itself, so a page being read re-evaluates this view and nothing else on the card.
+struct DocumentCardImportProgress: View {
+    let activity: ImportActivity
 
     var body: some View {
-        VStack(spacing: 8) {
-            ProgressView()
-                .controlSize(.regular)
-            Text(Int(ocrProgress * 100), format: .percent)
-                .font(.body)
-                .foregroundStyle(Color.primary)
+        ImportProgressFill(fraction: activity.fraction)
+    }
+}
+
+/// The import indicator in a card's thumbnail area: a fill that rises from the bottom as pages are read, with the spinner and the percentage over it.
+///
+/// The fill is the label color at low opacity, so it is a mid-gray against the thumbnail area's pale background in light mode and against its dark one in dark mode. It eases to each new level rather than jumping.
+struct ImportProgressFill: View {
+    /// Share of pages read, 0…1.
+    let fraction: Double
+
+    var body: some View {
+        ZStack {
+            Rectangle()
+                .fill(Color.primary.opacity(0.26))
+                // Scaled from the bottom edge: animatable, and no layout pass per step.
+                .scaleEffect(x: 1, y: min(max(fraction, 0), 1), anchor: .bottom)
+                .animation(.easeInOut(duration: 0.9), value: fraction)
+                .accessibilityHidden(true)
+
+            VStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.regular)
+                Text(Int(fraction * 100), format: .percent)
+                    .font(.body)
+                    .monospacedDigit()
+                    .foregroundStyle(Color.primary)
+                    .contentTransition(.numericText(value: fraction))
+                    .animation(.easeInOut(duration: 0.4), value: fraction)
+            }
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Importing")
+        .accessibilityValue(Text(Int(fraction * 100), format: .percent))
     }
 }
 
@@ -294,6 +328,7 @@ struct DocumentCardMenuButton: View {
 
 // MARK: - Title (inline editable)
 
+/// The project's name. Renaming starts from a double-click, the Rename… menu item, or — on a Mac with a Force Touch trackpad — a Force click on the name, as in the Finder.
 struct DocumentCardName: View {
     let document: Document
     @Binding var isEditing: Bool
@@ -333,6 +368,9 @@ struct DocumentCardName: View {
                 .onTapGesture(count: 2) {
                     onBeginEditing()
                 }
+            #if os(macOS)
+                .background(ForceClickDetector(action: onBeginEditing))
+            #endif
         }
     }
 
@@ -354,7 +392,6 @@ struct DocumentCardName: View {
 
 struct DocumentCardEmojiButton: View {
     let document: Document
-    let isProcessing: Bool
     @FocusState.Binding var isFieldFocused: Bool
 
     @State private var showingPopover = false
@@ -374,7 +411,6 @@ struct DocumentCardEmojiButton: View {
             .frame(width: 28, height: 28)
         }
         .buttonStyle(.plain)
-        .disabled(isProcessing)
         .accessibilityLabel("Project icon")
         .accessibilityValue(document.emoji ?? "Default document icon")
         .accessibilityHint("Activate to change the project emoji")
@@ -468,6 +504,15 @@ struct DocumentCardEmojiPicker: View {
 
 struct DocumentCardMetadata: View {
     let document: Document
+    /// The project is being imported on this device (so pages that aren't here yet are not an iCloud download).
+    var isImporting = false
+
+    private let syncMonitor = CloudSyncMonitor.shared
+
+    /// iCloud is downloading *and* this project's own records show it isn't all here yet — see `CloudSyncMonitor`. Either alone says nothing: iCloud is contacted all the time, and a project can sit incomplete with nothing on its way.
+    private var isDownloading: Bool {
+        !isImporting && syncMonitor.isDownloading && document.isAwaitingCloudData
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -476,10 +521,21 @@ struct DocumentCardMetadata: View {
                 .font(.caption)
                 .foregroundStyle(Color.secondary)
 
-            // Completion status
-            Text("\(document.unwrappedPages.filter { $0.isDone }.count) of \(document.totalPages) pages reviewed (\(document.completionPercentage, format: .percent))")
-                .font(.caption)
-                .foregroundStyle(Color.secondary)
+            // Completion status, and — in line, after the percentage — a spinner while the project is coming down from iCloud.
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Text("\(document.unwrappedPages.filter { $0.isDone }.count) of \(document.totalPages) pages reviewed (\(document.completionPercentage, format: .percent))")
+                    .font(.caption)
+                    .foregroundStyle(Color.secondary)
+
+                if isDownloading {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .accessibilityLabel("Downloading from iCloud")
+                        .help("Downloading from iCloud")
+                        .transition(.opacity)
+                }
+            }
+            .animation(.default, value: isDownloading)
         }
     }
 }
@@ -503,34 +559,110 @@ extension Character {
     }
 }
 
+// MARK: - Force click (macOS)
+
+#if os(macOS)
+/// Calls `action` when the user Force clicks the view it sits behind (the second, deeper stage of a press on a Force Touch trackpad).
+///
+/// The one AppKit bridge in this file. SwiftUI has no pressure gesture, and an `NSView` placed *over* the name to receive `pressureChange(with:)` would also swallow the clicks the card needs. So the view stays out of hit-testing altogether and watches the app's pressure events with a local monitor instead, acting only on the ones that land inside its own bounds. Pressure events are a separate stream from mouse events, so clicks, double-clicks, and drags are untouched.
+private struct ForceClickDetector: NSViewRepresentable {
+    let action: () -> Void
+
+    func makeNSView(context: Context) -> ForceClickView {
+        let view = ForceClickView()
+        view.action = action
+        return view
+    }
+
+    func updateNSView(_ view: ForceClickView, context: Context) {
+        view.action = action
+    }
+}
+
+private final class ForceClickView: NSView {
+    var action: (() -> Void)?
+
+    private var monitor: Any?
+    /// A press reports stage 2 many times while it is held; act on the first.
+    private var isDeepPressed = false
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil, monitor == nil {
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .pressure) { [weak self] event in
+                MainActor.assumeIsolated { self?.pressureChanged(event) }
+                return event
+            }
+        } else if window == nil {
+            removeMonitor()
+        }
+    }
+
+    private func removeMonitor() {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
+    }
+
+    private func pressureChanged(_ event: NSEvent) {
+        guard let window, event.window === window,
+              bounds.contains(convert(event.locationInWindow, from: nil)) else {
+            isDeepPressed = false
+            return
+        }
+        if event.stage >= 2 {
+            if !isDeepPressed {
+                isDeepPressed = true
+                action?()
+            }
+        } else {
+            isDeepPressed = false
+        }
+    }
+
+    /// Never the target of a click: the SwiftUI views in front keep every mouse event.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+}
+#endif
+
 // MARK: - Previews
 
 private struct DocumentCardPreviewHelper: View {
     let documentName: String
     let emoji: String
-    let isProcessing: Bool
+    /// Share of pages read while importing; `nil` shows a finished project.
+    var importFraction: Double? = nil
     let locale: String
 
     var body: some View {
         let container = previewContainer()
 
-        let document = Document(name: documentName, totalPages: isProcessing ? 0 : 5)
+        let document = Document(name: documentName, totalPages: 5)
         document.emoji = emoji
-        if !isProcessing {
-            document.cachedStorageBytes = 1_234_567
-            (1...5).forEach { i in
-                let page = Page(pageNumber: i, text: "Sample text for page \(i)", imageData: nil)
-                page.isDone = i <= 2
-                document.pages?.append(page)
-            }
+        document.cachedStorageBytes = 1_234_567
+        (1...5).forEach { i in
+            let page = Page(pageNumber: i, text: "Sample text for page \(i)", imageData: nil)
+            page.isDone = importFraction == nil && i <= 2
+            document.pages?.append(page)
         }
-
         container.mainContext.insert(document)
+
+        let activity = importFraction.map { fraction in
+            ImportActivity(
+                documentID: document.persistentModelID,
+                isNewProject: true,
+                phase: .reading,
+                completedCount: Int((fraction * 100).rounded()),
+                totalCount: 100
+            )
+        }
 
         return DocumentCard(
             document: document,
-            isProcessing: isProcessing,
-            ocrProgress: 0.99,
+            activity: activity,
             onOpen: {},
             onDelete: {},
             onOptimize: {}
@@ -546,7 +678,6 @@ private struct DocumentCardPreviewHelper: View {
     DocumentCardPreviewHelper(
         documentName: "Sample Project",
         emoji: "📄",
-        isProcessing: false,
         locale: "en"
     )
 }
@@ -555,25 +686,65 @@ private struct DocumentCardPreviewHelper: View {
     DocumentCardPreviewHelper(
         documentName: "Proyecto de ejemplo",
         emoji: "📄",
-        isProcessing: false,
         locale: "es-419"
     )
 }
 
-#Preview("Processing - English") {
+#Preview("Importing — just started") {
     DocumentCardPreviewHelper(
         documentName: "Processing Document",
         emoji: "⏳",
-        isProcessing: true,
+        importFraction: 0,
         locale: "en"
     )
 }
 
-#Preview("Processing - es-419") {
+#Preview("Importing — 45%") {
+    DocumentCardPreviewHelper(
+        documentName: "Processing Document",
+        emoji: "⏳",
+        importFraction: 0.45,
+        locale: "en"
+    )
+}
+
+#Preview("Importing — 99%, es-419, dark") {
     DocumentCardPreviewHelper(
         documentName: "Procesando proyecto",
         emoji: "⏳",
-        isProcessing: true,
+        importFraction: 0.99,
         locale: "es-419"
     )
+    .preferredColorScheme(.dark)
+}
+
+/// The fill at several levels side by side, in both appearances; tap a level to watch it ease from one to the next.
+#Preview("Import fill levels") {
+    @Previewable @State var fraction = 0.2
+
+    VStack(spacing: 16) {
+        HStack(spacing: 12) {
+            ForEach([0.2, 0.5, 0.9], id: \.self) { level in
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8).fill(Color.gray.opacity(0.1))
+                    ImportProgressFill(fraction: level)
+                }
+                .aspectRatio(8.5/11, contentMode: .fit)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .onTapGesture { fraction = level }
+            }
+        }
+        ZStack {
+            RoundedRectangle(cornerRadius: 8).fill(Color.gray.opacity(0.1))
+            ImportProgressFill(fraction: fraction)
+        }
+        .aspectRatio(8.5/11, contentMode: .fit)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .frame(width: 160)
+        .environment(\.colorScheme, .dark)
+        .padding(12)
+        .background(.black, in: RoundedRectangle(cornerRadius: 12))
+    }
+    .padding()
+    .frame(width: 520)
 }

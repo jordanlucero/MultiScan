@@ -468,9 +468,9 @@ extension PageTextController: CaptureAttachmentActionHandling {
             text.deleteCharacters(in: removal)
         }
         if let capture = capture(withID: id) {
+            page.document?.adjustStorageSize(by: -capture.storageBytes)
             page.captures?.removeAll { $0.uuid == id }
             page.modelContext?.delete(capture)
-            page.document?.recalculateStorageSize()
         }
         CaptureImageStore.shared.remove(id)
         saveNow()

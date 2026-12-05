@@ -7,6 +7,7 @@
 //
 
 import SwiftUI
+import SwiftData
 import CoreGraphics
 import CoreImage
 import ImageIO
@@ -375,5 +376,72 @@ nonisolated enum PlatformImage {
               let source = CGImageSourceCreateWithData(data as CFData, nil),
               let thumbnail = thumbnail(from: source, maxPixelSize: maxPixelSize) else { return nil }
         return encode(thumbnail, as: type, quality: quality)
+    }
+}
+
+// MARK: - Thumbnail cache
+
+/// Decoded page thumbnails, shared by the thumbnail sidebar and the page grid.
+///
+/// A thumbnail is stored as ~400 px HEIC bytes on its page. Handing SwiftUI a fresh `CGImage` made from those bytes leaves the actual decode to the moment the cell is drawn — on the main thread, for every cell that scrolls into view, and again whenever the cell's body runs. Here the decode happens once, off the main actor (`decode`), and the result is kept, so a cell that comes back into view is drawn from memory.
+///
+/// Main-actor isolated (the project default): views read and fill it. `NSCache` drops entries under memory pressure.
+final class ThumbnailCache {
+    static let shared = ThumbnailCache()
+
+    /// A page's thumbnail at one moment: the page, and the size of the bytes it was decoded from — which changes when the thumbnail is replaced (a scan separated or rejoined).
+    nonisolated struct Key: Hashable, Sendable {
+        let page: PersistentIdentifier
+        let byteCount: Int
+    }
+
+    private final class Entry {
+        let image: CGImage
+        init(_ image: CGImage) { self.image = image }
+    }
+
+    private nonisolated final class KeyBox: NSObject {
+        let key: Key
+        init(_ key: Key) { self.key = key }
+        override var hash: Int { key.hashValue }
+        override func isEqual(_ object: Any?) -> Bool { (object as? KeyBox)?.key == key }
+    }
+
+    private let cache: NSCache<KeyBox, Entry> = {
+        let cache = NSCache<KeyBox, Entry>()
+        cache.countLimit = 800
+        return cache
+    }()
+
+    private init() {}
+
+    func image(for key: Key) -> CGImage? {
+        cache.object(forKey: KeyBox(key))?.image
+    }
+
+    func store(_ image: CGImage, for key: Key) {
+        cache.setObject(Entry(image), forKey: KeyBox(key))
+    }
+
+    /// Decodes thumbnail bytes into a bitmap that is ready to draw (EXIF orientation applied, pixels decoded now rather than at first draw), off the main actor.
+    ///
+    /// **One at a time** (`Decoder` is an actor). A fast scroll asks for a screenful of thumbnails at once, and a HEIC decode is a blocking call that waits on the video decoder's own workers: enough of them side by side can block every thread of the cooperative pool (that stopped an import dead in the simulator — see `OCRService.thumbnails`). A 400 px decode takes a few milliseconds, so serial is not something anyone sees. A decode whose cell has already scrolled away is skipped.
+    nonisolated static func decode(_ data: Data) async -> CGImage? {
+        await decoder.decode(data)
+    }
+
+    private nonisolated static let decoder = Decoder()
+
+    private actor Decoder {
+        func decode(_ data: Data) -> CGImage? {
+            guard !Task.isCancelled, let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: 512,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true
+            ]
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        }
     }
 }

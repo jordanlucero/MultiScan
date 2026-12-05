@@ -277,6 +277,7 @@ struct DigestView: View {
     @State private var isComposing = false
     @State private var composeTask: Task<Void, Never>?
     @State private var showTypography = false
+    @State private var shareItem: ExportShareItem?
 
     static let maximumColumnWidth: CGFloat = 720
 
@@ -360,10 +361,14 @@ struct DigestView: View {
                     .presentationCompactAdaptation(.popover)
             }
 
-            ShareLink(item: RichText(text, suggestedName: document.name), preview: SharePreview(document.name)) {
+            Button {
+                // Encoded when asked for, not on every recompose.
+                shareItem = ExportShareItem(RichText(text, suggestedName: document.name))
+            } label: {
                 Label("Share", systemImage: "square.and.arrow.up")
             }
             .disabled(text.length == 0)
+            .exportShareSheet(item: $shareItem)
         }
     }
 

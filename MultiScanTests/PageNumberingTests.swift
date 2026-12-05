@@ -191,4 +191,125 @@ struct PageNumberingTests {
         #expect(pages[9].printedPageLabel == "7")
         #expect(!ProjectMaintenance.migratePrintedNumbering(of: document)) // idempotent
     }
+
+    // MARK: Unnumbered pages
+
+    @Test func anUnnumberedPageIsLeftOutOfTheCount() {
+        // Body from page 1; page 3 is a plate with no number: 1, 2, –, 3, 4.
+        var plan = ResolvedPrintedNumbering(ranges: [ResolvedPrintedNumbering.Range(startPage: 1, style: .arabic, startValue: 1)], unnumberedPages: [3])
+        #expect((1...5).map { plan.label(forProjectPage: $0) } == ["1", "2", nil, "3", "4"])
+        #expect(plan.labels(pageCount: 5) == [1: "1", 2: "2", 4: "3", 5: "4"])
+        // The inverse steps over it too.
+        #expect(plan.projectPage(forPrintedValue: 3, totalPages: 5) == 4)
+
+        // Two in a row, and the first page of a range: the count starts on the first page that has a number.
+        plan = ResolvedPrintedNumbering(ranges: [ResolvedPrintedNumbering.Range(startPage: 2, style: .roman, startValue: 1)], unnumberedPages: [2, 3])
+        #expect((1...5).map { plan.label(forProjectPage: $0) } == [nil, nil, nil, "i", "ii"])
+        #expect(plan.labels(pageCount: 5) == [4: "i", 5: "ii"])
+    }
+
+    @Test func unnumberedMarksAreStoredByPageAndFollowIt() throws {
+        let (document, state) = numberedProject()
+        let plate = try #require(document.unwrappedPages.first { $0.plainText == "body-2" })
+
+        PageNumbering.setUnnumbered(true, page: plate, in: document)
+        #expect(PageNumbering.isMarkedUnnumbered(plate, in: document))
+        #expect(label(of: "body-1", in: document) == "1")
+        #expect(label(of: "body-2", in: document) == nil)
+        #expect(label(of: "body-3", in: document) == "2")
+        #expect(label(of: "body-4", in: document) == "3")
+
+        // It survives being stored and read back…
+        let stored = try #require(document.printedNumbering)
+        #expect(PrintedNumberingPlan.decode(stored.encoded(), pages: []) == stored)
+
+        // …and moves with the page: after moving it down one, the page that took its place is numbered.
+        state.movePage(plate, by: 1)
+        #expect(label(of: "body-3", in: document) == "2")
+        #expect(label(of: "body-2", in: document) == nil)
+        #expect(label(of: "body-4", in: document) == "3")
+
+        // Deleting the page drops the mark with it.
+        state.deletePage(plate, modelContext: container.mainContext)
+        #expect(document.printedNumbering?.unnumberedPageIDs.isEmpty == true)
+        #expect(label(of: "body-4", in: document) == "3")
+
+        PageNumbering.setUnnumbered(false, page: try #require(document.unwrappedPages.first), in: document)
+        #expect(document.printedNumbering != nil)
+    }
+
+    @Test func markingAPageUnnumberedInAnUnnumberedProjectTurnsNumberingOn() throws {
+        let document = Fixtures.makeProject(texts: ["a", "b", "c"], in: container.mainContext)
+        let pages = Fixtures.sortedPages(of: document)
+
+        PageNumbering.setUnnumbered(true, page: pages[1], in: document)
+
+        #expect(pages.map(\.printedPageLabel) == ["1", nil, "2"])
+    }
+
+    // MARK: Quick edits
+
+    @Test func quickEditsStartRangesOnThePage() throws {
+        let document = Fixtures.makeProject(texts: ["a", "b", "c", "d", "e", "f"], in: container.mainContext)
+        let pages = Fixtures.sortedPages(of: document)
+
+        // "Start numbers here" on the third page: the pages before it have no number yet.
+        PageNumbering.startNumbering(at: pages[2], style: .arabic, in: document)
+        #expect(pages.map(\.printedPageLabel) == [nil, nil, "1", "2", "3", "4"])
+
+        // Roman numerals from the first page: anchored to "the first page of the project", not to that page.
+        PageNumbering.startNumbering(at: pages[0], style: .roman, in: document)
+        #expect(pages.map(\.printedPageLabel) == ["i", "ii", "1", "2", "3", "4"])
+        #expect(document.printedNumbering?.ranges.contains { $0.startPageID == nil && $0.style == .roman } == true)
+
+        // "This page is printed 41" keeps the style in force and counts on from there.
+        PageNumbering.setPrintedValue(41, for: pages[4], in: document)
+        #expect(pages.map(\.printedPageLabel) == ["i", "ii", "1", "2", "41", "42"])
+
+        // Typed: digits are digits, a Roman numeral is Roman, anything else changes nothing.
+        PageNumbering.setPrintedLabel("xii", for: pages[1], in: document)
+        #expect(pages.map(\.printedPageLabel) == ["i", "xii", "1", "2", "41", "42"])
+        PageNumbering.setPrintedLabel(" 7 ", for: pages[3], in: document)
+        #expect(pages[3].printedPageLabel == "7")
+        PageNumbering.setPrintedLabel("seven", for: pages[3], in: document)
+        #expect(pages[3].printedPageLabel == "7")
+
+        // Starting a range on a page replaces the one that started there, and un-marks the page.
+        PageNumbering.setUnnumbered(true, page: pages[2], in: document)
+        #expect(pages[2].printedPageLabel == nil)
+        PageNumbering.startNumbering(at: pages[2], style: .arabic, startValue: 5, in: document)
+        #expect(pages[2].printedPageLabel == "5")
+        #expect(document.printedNumbering?.ranges.filter { $0.startPageID == pages[2].uuid }.count == 1)
+    }
+
+    // MARK: What a page is called
+
+    @Test func aPageGoesByItsPrintedNumberOnceThereIsNumbering() throws {
+        let document = Fixtures.makeProject(texts: ["a", "b", "c", "d"], in: container.mainContext)
+        let pages = Fixtures.sortedPages(of: document)
+
+        // No numbering: the page's place in the project.
+        var labels = document.pageLabels()
+        #expect(!labels.isNumbered)
+        #expect(labels[2] == .plain(number: 2, total: 4))
+        #expect(labels[2].short == "Page 2")
+        #expect(labels[2].full == "Page 2 of 4")
+        #expect(pages[1].displayLabel == labels[2])
+
+        // Roman front matter, an unnumbered page, the body from page 4.
+        PageNumbering.startNumbering(at: pages[0], style: .roman, in: document)
+        PageNumbering.setUnnumbered(true, page: pages[2], in: document)
+        PageNumbering.startNumbering(at: pages[3], style: .arabic, in: document)
+        labels = document.pageLabels()
+        #expect(labels.isNumbered)
+        #expect(labels[2] == .printed("ii", number: 2, total: 4))
+        #expect(labels[2].short == "Page ii")
+        #expect(labels[2].full == "Page ii")
+        #expect(labels[2].importOrder == "Import Page 2 of 4")
+        // A page the numbering leaves out falls back to its place in the import, said so it can't be taken for a printed number.
+        #expect(labels[3] == .unnumbered(number: 3, total: 4))
+        #expect(labels[3].short == "Import Page 3 of 4")
+        #expect(labels[4].short == "Page 1")
+        #expect(document.printedPageLabels() == [1: "i", 2: "ii", 4: "1"])
+    }
 }

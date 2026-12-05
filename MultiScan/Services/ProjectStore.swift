@@ -495,6 +495,8 @@ enum ProjectMaintenance {
             var descriptor = FetchDescriptor<Document>(predicate: #Predicate { $0.uuid == uuid })
             descriptor.fetchLimit = 1
             if let document = try context.fetch(descriptor).first {
+                // Stops an import still running into it (see `ProjectImportPipeline.cancelImport`).
+                ProjectImportPipeline.shared.cancelImport(of: document)
                 context.delete(document)
                 deleted.append(uuid)
             }

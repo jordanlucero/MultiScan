@@ -108,9 +108,14 @@ nonisolated final class PageCapture {
         guard let page else {
             return String(localized: "Illustration", comment: "Fallback label for a capture whose page is unavailable")
         }
-        if let printed = page.printedPageLabel {
-            return String(localized: "Illustration on page \(page.pageNumber) (printed p. \(printed))", comment: "Draft capture reminder with project and printed page numbers")
+        return Self.reminderDescription(pageNumber: page.pageNumber, printedLabel: page.printedPageLabel)
+    }
+
+    /// The reminder's wording for a page whose printed label the caller already has — export resolves the numbering plan once for the whole project rather than once per capture.
+    static func reminderDescription(pageNumber: Int, printedLabel: String?) -> String {
+        if let printedLabel {
+            return String(localized: "Illustration on page \(pageNumber) (printed p. \(printedLabel))", comment: "Draft capture reminder with project and printed page numbers")
         }
-        return String(localized: "Illustration on page \(page.pageNumber)", comment: "Draft capture reminder with the project page number")
+        return String(localized: "Illustration on page \(pageNumber)", comment: "Draft capture reminder with the project page number")
     }
 }

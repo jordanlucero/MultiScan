@@ -195,7 +195,10 @@ enum TextExportCacheService {
     ///   - document: The document containing the cache
     static func updateEntry(pageNumber: Int, attributedText: NSAttributedString, pageLastModified: Date?, in document: Document) {
         guard var cache = loadCache(from: document) else {
-            rebuildCache(for: document)
+            // A project that is still being imported has no cache yet; the import builds it when the last page is read (`reconcile`). Rebuilding here would read every page for each edit made meanwhile.
+            if !ProjectImportPipeline.shared.isImporting(document) {
+                rebuildCache(for: document)
+            }
             return
         }
 
@@ -296,6 +299,45 @@ enum TextExportCacheService {
         }
 
         saveCache(cache, to: document)
+    }
+
+    /// Moves entries at or after `start` up by `count` page numbers, without adding any — the first half of an insertion whose pages aren't read yet (the import pipeline adds their entries with `reconcile` when they are). Raw-field copies, one write. No-op without a cache.
+    static func shiftEntries(from start: Int, by count: Int, in document: Document) {
+        guard count != 0, var cache = loadCache(from: document) else { return }
+        cache.pages = cache.pages.map { entry in
+            entry.pageNumber >= start ? entry.renumbered(to: entry.pageNumber + count) : entry
+        }
+        saveCache(cache, to: document)
+    }
+
+    /// Brings the cache in line with the project's pages in one write: entries that still match their page are kept as they are, `known` entries (text the caller still has in memory) fill in for pages that have none, and only what is left is read from the pages themselves.
+    ///
+    /// This is how an import finishes: its pages were read one at a time, some may have been edited by the user since, and Smart Separate may have added pages along the way. Pages that haven't been read yet are left out, so a cache built while pages are still pending is never mistaken for fresh.
+    /// - Parameter known: entries by page identity, built when each page's text was written. Used only when the page hasn't changed since (same `lastModified`).
+    static func reconcile(_ document: Document, known: [PersistentIdentifier: PageCacheEntry] = [:]) {
+        let existing = Dictionary(
+            (loadCache(from: document)?.pages ?? []).map { ($0.pageNumber, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        func matches(_ entry: PageCacheEntry, _ page: Page) -> Bool {
+            guard entry.fileName == page.originalFileName else { return false }
+            // No fingerprint means "unverifiable", not "stale" (entries written before fingerprinting): kept, as everywhere else — rebuilding them would read every such page's text from external storage.
+            guard let date = entry.pageLastModified else { return true }
+            return abs(date.timeIntervalSince(page.lastModified)) < 0.001
+        }
+
+        var entries: [PageCacheEntry] = []
+        for page in document.sortedPages where page.recognitionState != .pending {
+            if let entry = existing[page.pageNumber], matches(entry, page) {
+                entries.append(entry)
+            } else if let entry = known[page.persistentModelID], matches(entry, page) {
+                entries.append(entry.pageNumber == page.pageNumber ? entry : entry.renumbered(to: page.pageNumber))
+            } else {
+                entries.append(PageCacheEntry(from: page))
+            }
+        }
+        saveCache(TextExportCache(pages: entries), to: document)
     }
 
     // MARK: - Page Reordering

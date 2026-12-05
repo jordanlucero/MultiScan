@@ -29,6 +29,9 @@ final class AppRouter {
     /// Set when a system search should return to the Home screen before presenting results.
     var wantsHome = false
 
+    /// A project that is about to be removed (an import that came to nothing): a window showing it goes back to Home first, so no view is left holding a deleted model. `ContentView` clears it.
+    var closeRequest: UUID?
+
     /// App-wide search state (bound to HomeView's search field).
     var searchText = ""
     var isSearchPresented = false

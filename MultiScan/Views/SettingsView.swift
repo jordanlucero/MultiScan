@@ -146,9 +146,12 @@ struct ViewerSettingsView: View {
 struct OCREngineSettingsView: View {
     private let settings = OCREngineSettings.shared
 
-    @State private var availableModels: [String] = []
+    /// What the model server has, as last asked (opening the pane, changing the address, Test Connection, and after loading or unloading).
+    @State private var catalog: ModelServerCatalog?
     @State private var connectionStatus: String?
     @State private var isTestingConnection = false
+    /// "Loading…" / "Unloading…" while Settings is changing what the server has in memory.
+    @State private var modelOperation: String?
     @State private var showModelFolderPicker = false
 
     var body: some View {
@@ -161,6 +164,7 @@ struct OCREngineSettingsView: View {
                         Text(kind.label).tag(kind)
                     }
                 }
+                Toggle("Always ask which model to use", isOn: $settings.asksEachImport)
             } header: {
                 Text("OCR Engine (Debug)")
             }
@@ -188,55 +192,8 @@ struct OCREngineSettingsView: View {
 
             #if os(macOS)
             if settings.kind == .modelServer {
-                Section {
-                    Picker("Server", selection: $settings.serverPreset) {
-                        ForEach(ModelServerPreset.allCases, id: \.self) { preset in
-                            Text(preset.label).tag(preset)
-                        }
-                    }
-                    TextField("Address", text: Binding(
-                        get: { settings.serverBaseURL.absoluteString },
-                        set: { if let url = URL(string: $0.trimmingCharacters(in: .whitespaces)), url.scheme != nil { settings.serverBaseURL = url } }
-                    ))
-                    .textFieldStyle(.roundedBorder)
-                    .autocorrectionDisabled()
-
-                    if availableModels.isEmpty {
-                        TextField("Model identifier (optional)", text: $settings.serverModelID)
-                            .textFieldStyle(.roundedBorder)
-                            .autocorrectionDisabled()
-                    } else {
-                        Picker("Model", selection: $settings.serverModelID) {
-                            Text("Server default").tag("")
-                            // Keep a typed identifier selectable even if the server didn't list it.
-                            if !settings.serverModelID.isEmpty, !availableModels.contains(settings.serverModelID) {
-                                Text(settings.serverModelID).tag(settings.serverModelID)
-                            }
-                            ForEach(availableModels, id: \.self) { Text($0).tag($0) }
-                        }
-                    }
-
-                    SecureField("API key (optional)", text: $settings.serverAPIKey)
-                        .textFieldStyle(.roundedBorder)
-
-                    Button(isTestingConnection ? "Testing…" : "Test Connection") { testConnection() }
-                        .disabled(isTestingConnection)
-                } header: {
-                    Text("Model server")
-                } footer: {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Any server with an OpenAI-style chat API works. Make sure you are using a vision-capable model.")
-                        if let connectionStatus {
-                            Text(connectionStatus)
-                                .lineLimit(3)
-                        }
-                    }
-                }
-                .onChange(of: settings.serverBaseURL) {
-                    // A different server has different models.
-                    availableModels = []
-                    connectionStatus = nil
-                }
+                modelServerSection
+                modelOptionsSection
             }
             #endif
 
@@ -268,22 +225,244 @@ struct OCREngineSettingsView: View {
     }
 
     #if os(macOS)
+    // MARK: Model server
+
+    /// The model the settings point at, as the server describes it.
+    private var selectedModel: ServerModel? {
+        catalog?.model(for: settings.serverModelID)
+    }
+
+    private var modelServerSection: some View {
+        @Bindable var settings = settings
+        return Section {
+            Picker("Server", selection: $settings.serverPreset) {
+                ForEach(ModelServerPreset.allCases, id: \.self) { preset in
+                    Text(preset.label).tag(preset)
+                }
+            }
+            TextField("Address", text: Binding(
+                get: { settings.serverBaseURL.absoluteString },
+                set: { if let url = URL(string: $0.trimmingCharacters(in: .whitespaces)), url.scheme != nil { settings.serverBaseURL = url } }
+            ))
+            .textFieldStyle(.roundedBorder)
+            .autocorrectionDisabled()
+
+            if let models = catalog?.transcriptionModels, !models.isEmpty {
+                Picker("Model", selection: $settings.serverModelID) {
+                    Text("Server default").tag("")
+                    // Keep a typed identifier selectable even if the server didn't list it.
+                    if !settings.serverModelID.isEmpty, !models.contains(where: { $0.id == settings.serverModelID }) {
+                        Text(settings.serverModelID).tag(settings.serverModelID)
+                    }
+                    ForEach(models) { model in
+                        Text(model.isLoaded ? String(localized: "\(model.id) (loaded)", comment: "Model picker: a model the server has in memory") : model.id)
+                            .tag(model.id)
+                    }
+                }
+            } else {
+                TextField("Model identifier (optional)", text: $settings.serverModelID)
+                    .textFieldStyle(.roundedBorder)
+                    .autocorrectionDisabled()
+            }
+
+            SecureField("API key (optional)", text: $settings.serverAPIKey)
+                .textFieldStyle(.roundedBorder)
+
+            Button(isTestingConnection ? "Testing…" : "Test Connection") { testConnection() }
+                .disabled(isTestingConnection)
+                // On one row, not on the Section: a Section hands its modifiers to every row, which would ask the server once per row.
+                .task(id: settings.serverBaseURL) {
+                    // A different server has different models. Wait out the typing of an address before asking.
+                    catalog = nil
+                    connectionStatus = nil
+                    try? await Task.sleep(for: .milliseconds(400))
+                    guard !Task.isCancelled else { return }
+                    await refreshCatalog(announcing: false)
+                }
+        } header: {
+            Text("Model server")
+        } footer: {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Any server with an OpenAI-style chat API works. Make sure you are using a vision-capable model.")
+                if let connectionStatus {
+                    Text(connectionStatus)
+                        .lineLimit(3)
+                }
+            }
+        }
+    }
+
+    private var modelOptionsSection: some View {
+        @Bindable var settings = settings
+        let managesModels = catalog?.managesModels == true
+        return Section {
+            if managesModels {
+                LabeledContent("Status") {
+                    HStack(spacing: 6) {
+                        if modelOperation != nil { ProgressView().controlSize(.small) }
+                        Text(modelOperation ?? modelStatus)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                LabeledContent("Context length") {
+                    TextField("", value: Binding(
+                        get: { settings.serverContextLength > 0 ? settings.serverContextLength : nil },
+                        set: { settings.serverContextLength = max(0, $0 ?? 0) }
+                    ), format: .number, prompt: Text("Default"))
+                    .frame(width: 90)
+                    .multilineTextAlignment(.trailing)
+                    Text("tokens")
+                }
+                HStack {
+                    if selectedModel?.isLoaded == true {
+                        Button("Reload with This Context Length") { loadSelectedModel() }
+                        Button("Unload") { unloadSelectedModel() }
+                    } else {
+                        Button("Load Model Now") { loadSelectedModel() }
+                    }
+                }
+                .disabled(selectedModel == nil || modelOperation != nil)
+            }
+
+            LabeledContent("Output limit") {
+                TextField("", value: Binding(
+                    get: { settings.serverMaxOutputTokens > 0 ? settings.serverMaxOutputTokens : nil },
+                    set: { settings.serverMaxOutputTokens = max(0, $0 ?? 0) }
+                ), format: .number, prompt: Text("None"))
+                .frame(width: 90)
+                .multilineTextAlignment(.trailing)
+                Text("tokens")
+            }
+            Picker("Page image size", selection: $settings.serverImageMaxPixelSize) {
+                ForEach(imageSizeChoices, id: \.self) { size in
+                    Text("\(size) px", comment: "Longest side of the page image sent to the model").tag(size)
+                }
+            }
+            Toggle("Let the model think before answering", isOn: $settings.serverAllowsReasoning)
+        } header: {
+            Text("Model options")
+        } footer: {
+            VStack(alignment: .leading, spacing: 6) {
+                if managesModels {
+                    Text("Leave this empty for the server's default.")
+                } else if catalog != nil {
+                    Text("This server sets the context length itself.")
+                }
+                ForEach(modelWarnings, id: \.self) { warning in
+                    Label(warning, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                }
+            }
+        }
+    }
+
+    /// The offered image sizes, plus the stored one if it isn't among them.
+    private var imageSizeChoices: [Int] {
+        let choices = OCREngineSettings.imageSizeChoices
+        return choices.contains(settings.serverImageMaxPixelSize) ? choices : (choices + [settings.serverImageMaxPixelSize]).sorted()
+    }
+
+    /// What the server says about the selected model: loaded (and with which context) or not.
+    private var modelStatus: String {
+        guard let model = selectedModel else {
+            return settings.serverModelID.isEmpty
+                ? String(localized: "No model is loaded")
+                : String(localized: "The server doesn't list this model")
+        }
+        guard let instance = model.preferredInstance else { return String(localized: "Not loaded") }
+        guard let context = instance.contextLength else { return String(localized: "Loaded") }
+        return String(localized: "Loaded with a context of \(context) tokens")
+    }
+
+    private var modelWarnings: [String] {
+        guard let model = selectedModel else { return [] }
+        var warnings: [String] = []
+        if model.supportsVision == false {
+            warnings.append(String(localized: "This model can't read images."))
+        }
+        if let loaded = model.preferredInstance?.contextLength, settings.serverContextLength > loaded {
+            warnings.append(String(localized: "The model is loaded with a smaller context than the one set here. MultiScan uses it as it is; reload it to change that."))
+        }
+        if let maximum = model.maxContextLength, settings.serverContextLength > maximum {
+            warnings.append(String(localized: "This model's context can be at most \(maximum) tokens."))
+        }
+        if model.reasonsByDefault, model.canTurnReasoningOff == false, !settings.serverAllowsReasoning {
+            warnings.append(String(localized: "This model's thinking can't be turned off."))
+        }
+        return warnings
+    }
+
     private func testConnection() {
         isTestingConnection = true
         connectionStatus = nil
-        let base = settings.serverBaseURL
-        let apiKey = settings.serverAPIKey
         Task {
             defer { isTestingConnection = false }
+            await refreshCatalog(announcing: true)
+        }
+    }
+
+    /// Asks the server what it has. `announcing` puts the outcome under the Test Connection button; the quiet form is for keeping the pane current.
+    private func refreshCatalog(announcing: Bool) async {
+        let base = settings.serverBaseURL
+        do {
+            let fetched = try await ModelServerAPI.catalog(baseURL: base, apiKey: settings.serverAPIKey, timeout: announcing ? 10 : 3)
+            guard base == settings.serverBaseURL else { return }
+            catalog = fetched
+            guard announcing else { return }
+            let usable = fetched.transcriptionModels
+            if usable.isEmpty {
+                connectionStatus = String(localized: "Connected, but the server has no models that can read a page.")
+            } else if fetched.managesModels {
+                connectionStatus = String(localized: "Connected: \(usable.count) models available, \(usable.filter(\.isLoaded).count) loaded.")
+            } else {
+                connectionStatus = String(localized: "Connected: \(usable.count) models available.")
+            }
+        } catch is CancellationError {
+        } catch {
+            guard base == settings.serverBaseURL else { return }
+            catalog = nil
+            if announcing { connectionStatus = error.localizedDescription }
+        }
+    }
+
+    /// Loads the selected model with the context length set here — after unloading the copies already in memory, so "reload" never leaves two.
+    private func loadSelectedModel() {
+        guard let model = selectedModel else { return }
+        let base = settings.serverBaseURL
+        let apiKey = settings.serverAPIKey
+        let requested = settings.serverContextLength > 0 ? min(settings.serverContextLength, model.maxContextLength ?? settings.serverContextLength) : nil
+        modelOperation = String(localized: "Loading…")
+        connectionStatus = nil
+        Task {
             do {
-                let models = try await ModelServerTranscriber.listModels(baseURL: base, apiKey: apiKey)
-                availableModels = models
-                connectionStatus = models.isEmpty
-                    ? String(localized: "Connected, but no models are loaded.")
-                    : String(localized: "Connected: \(models.count) models available.")
+                for instance in model.loadedInstances {
+                    try await ModelServerAPI.unload(instanceID: instance.id, baseURL: base, apiKey: apiKey)
+                }
+                _ = try await ModelServerAPI.load(model: model.id, contextLength: requested, baseURL: base, apiKey: apiKey)
             } catch {
                 connectionStatus = error.localizedDescription
             }
+            modelOperation = nil
+            await refreshCatalog(announcing: false)
+        }
+    }
+
+    private func unloadSelectedModel() {
+        guard let model = selectedModel else { return }
+        let base = settings.serverBaseURL
+        let apiKey = settings.serverAPIKey
+        modelOperation = String(localized: "Unloading…")
+        connectionStatus = nil
+        Task {
+            do {
+                for instance in model.loadedInstances {
+                    try await ModelServerAPI.unload(instanceID: instance.id, baseURL: base, apiKey: apiKey)
+                }
+            } catch {
+                connectionStatus = error.localizedDescription
+            }
+            modelOperation = nil
+            await refreshCatalog(announcing: false)
         }
     }
     #endif

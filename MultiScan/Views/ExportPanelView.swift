@@ -4,10 +4,7 @@
 //
 //  Print-panel-style export view with preview and options.
 //
-//  Cache-based export. Three ways out (2.0):
-//  - **Copy** puts RTF/RTFD + plain text on the pasteboard — the fastest path into a word processor.
-//  - **Save As…** uses `fileExporter` with a real default filename (the project's name) and the richest format the content supports (RTFD when illustrations are embedded, RTF otherwise).
-//  - **Share** hands the share sheet *data*, not a temp file, so Messages/Notes/Mail receive text (see `RichTextSupport.swift`).
+//  Cache-based export, and **one way out: Share…**. The share sheet gives each destination what suits it — text to Messages and Notes, a file named after the project to Files, AirDrop, and Mail — and carries Copy and saving to a file itself (see `ExportShareSheet.swift`). There are no separate Copy and Save As… buttons.
 //  The panel also surfaces draft-capture reminders so the user sees what still needs a better scan before the text leaves the app.
 //
 
@@ -26,8 +23,6 @@ struct ExportPanelView: View {
     @State private var isLoading = false
     @State private var exportTask: Task<Void, Never>?
     @State private var debounceTask: Task<Void, Never>?
-    @State private var isSaving = false
-    @State private var showCopyConfirmation = false
 
     /// Convenience accessor for page count display
     private var pageCount: Int { document.unwrappedPages.count }
@@ -40,14 +35,6 @@ struct ExportPanelView: View {
             .onDisappear {
                 exportTask?.cancel()
                 debounceTask?.cancel()
-            }
-            .fileExporter(
-                isPresented: $isSaving,
-                document: RichTextFileDocument(richText: exportResult.richText, contentType: exportResult.richText.preferredFileType),
-                contentType: exportResult.richText.preferredFileType,
-                defaultFilename: exportResult.richText.fileBaseName
-            ) { result in
-                if case .failure(let error) = result { print("Export save failed: \(error)") }
             }
     }
 
@@ -78,29 +65,12 @@ struct ExportPanelView: View {
                         Image(systemName: "xmark")
                     }
                 }
-                ToolbarItemGroup(placement: .primaryAction) {
-                    Button {
-                        copyToPasteboard()
-                    } label: {
-                        Label(showCopyConfirmation ? "Copied" : "Copy", systemImage: showCopyConfirmation ? "checkmark" : "doc.on.doc")
-                            .contentTransition(.symbolEffect(.replace))
-                    }
-                    .disabled(exportResult.plainText.isEmpty)
-                    .accessibilityLabel("Copy exported text")
-
-                    Button {
-                        isSaving = true
-                    } label: {
-                        Label("Save", systemImage: "square.and.arrow.down")
-                    }
-                    .disabled(exportResult.plainText.isEmpty)
-                    .accessibilityLabel("Save exported text to Files")
-
-                    ShareLink(item: exportResult.richText, preview: SharePreview(exportResult.richText.suggestedName)) {
+                ToolbarItem(placement: .primaryAction) {
+                    ExportShareButton(richText: exportResult.richText) {
                         Image(systemName: "square.and.arrow.up")
                     }
-                    .disabled(exportResult.plainText.isEmpty)
                     .buttonStyle(.glassProminent)
+                    .accessibilityLabel("Share exported text")
                 }
             }
         }
@@ -120,10 +90,7 @@ struct ExportPanelView: View {
             ExportOptionsPane(
                 settings: settings,
                 draftReminders: exportResult.draftReminders,
-                richText: exportResult.richText,
-                isCopyConfirmed: showCopyConfirmation,
-                onCopy: copyToPasteboard,
-                onSave: { isSaving = true }
+                richText: exportResult.richText
             )
             .frame(width: 300)
         }
@@ -161,15 +128,6 @@ struct ExportPanelView: View {
 
             guard !Task.isCancelled else { return }
             exportResult = result
-        }
-    }
-
-    private func copyToPasteboard() {
-        exportResult.richText.copyToPasteboard()
-        showCopyConfirmation = true
-        Task {
-            try? await Task.sleep(for: .seconds(2))
-            showCopyConfirmation = false
         }
     }
 }
@@ -235,9 +193,6 @@ struct ExportOptionsPane: View {
     let draftReminders: [String]
     #if os(macOS)
     let richText: RichText
-    let isCopyConfirmed: Bool
-    let onCopy: () -> Void
-    let onSave: () -> Void
     #endif
 
     var body: some View {
@@ -264,7 +219,7 @@ struct ExportOptionsPane: View {
 
             Spacer(minLength: 0)
 
-            ExportActionButtons(richText: richText, isCopyConfirmed: isCopyConfirmed, onCopy: onCopy, onSave: onSave)
+            ExportActionButtons(richText: richText)
         }
         .padding()
         #endif
@@ -364,12 +319,9 @@ struct ExportOptionControls: View {
 }
 
 #if os(macOS)
-/// Separate so toggling an export option doesn't rebuild the buttons.
+/// Cancel and Share…. Separate so toggling an export option doesn't rebuild the buttons.
 struct ExportActionButtons: View {
     let richText: RichText
-    let isCopyConfirmed: Bool
-    let onCopy: () -> Void
-    let onSave: () -> Void
 
     @Environment(\.dismiss) private var dismiss
 
@@ -382,28 +334,12 @@ struct ExportActionButtons: View {
 
             Spacer()
 
-            Button {
-                onCopy()
-            } label: {
-                Label(isCopyConfirmed ? "Copied" : "Copy", systemImage: isCopyConfirmed ? "checkmark" : "doc.on.doc")
-                    .contentTransition(.symbolEffect(.replace))
-            }
-            .disabled(richText.plainText.isEmpty)
-            .keyboardShortcut("c", modifiers: [.command])
-            .help("Copy the exported text to the clipboard")
-
-            Button("Save As…") {
-                onSave()
-            }
-            .disabled(richText.plainText.isEmpty)
-            .keyboardShortcut("s", modifiers: [.command])
-            .help("Save the exported text as a file")
-
-            ShareLink(item: richText, preview: SharePreview(richText.suggestedName)) {
+            // The one way out: the share sheet offers the apps, Save As…, and Copy.
+            ExportShareButton(richText: richText) {
                 Text("Share…")
             }
-            .disabled(richText.plainText.isEmpty)
             .keyboardShortcut(.defaultAction)
+            .help("Share, save, or copy the exported text")
         }
         .padding(.top, 8)
     }

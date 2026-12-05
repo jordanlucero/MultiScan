@@ -13,6 +13,7 @@
 //  ## 2.0 sessions owned here
 //  - **Artwork capture** (`captureSession`): opened from the viewer's context menu (seeded at the pointer), the Edit/More menu, a page's context menu, or an existing capture's "Recapture…". Presented as a sheet (regular) or full-screen cover (compact). On completion the reference attachment goes into the live editor (`PageTextController.insertCapture`) when the captured page is the current one, or into the page's stored text otherwise.
 //  - **Digest** (`showDigest`), **Page Numbering** (`showPageNumbering`), and the current page's **chapter editor** (`showChapterEditor`) — all reachable from the menu bar through `FocusedValues`. Digest has exactly two entry points: View ▸ Read in Digest in the menu bar (macOS and iPadOS), and on iOS/iPadOS a toolbar button with low visibility priority, so it is the first thing to fold into the toolbar's overflow when space runs out.
+//  - **A project that is still being imported** can be open here. `activity` is the import's live state (`ProjectImportPipeline.activity(for:)`); a new project opens on the **Import Status** view (`NavigationState.showsImportStatus`), which takes the viewer's place until a page is chosen. The import inserts pages and may separate scans while the project is on screen, so this view never assumes the page list is settled: it re-reads the page order whenever the activity's `structureVersion` moves (`NavigationState.pagesDidChange()`, which stays on the page that was showing), and a page that is waiting to be read has **no** text controller — one is made the moment the page has text.
 //  - **Smart Separate after import** (`smartSeparate`) and the page operations that rewrite text behind the editor — rejoining separated pages, reading a page again, restoring Apple Vision's text (`pendingOperation` → confirmation → `perform`). All of them are offered through one `PageActions` value (`pageActions`) handed to the sidebar, the page grid, the More menu, and — via `FocusedValues.pageActions` — the menu bar.
 //
 
@@ -79,6 +80,9 @@ struct ReviewView: View {
     /// Page number to insert new pages after (nil = append to end). Set by the iOS insert menus.
     @State private var insertAfterPageNumber: Int?
 
+    /// What the page menus declared here (the iOS More menu) have asked for: the printed-number alert and the share sheet.
+    @State private var menuRequests = PageMenuRequests()
+
     // Compact layout: the text panel is a persistent sheet that steps aside while another sheet is up.
     @State private var showTextSheet = true
     @State private var showPageGrid = false
@@ -97,10 +101,17 @@ struct ReviewView: View {
     /// A confirmation dialog or alert declared on this view is up (or about to be).
     private var isShowingDialog: Bool {
         pendingOperation != nil || operationError != nil || showChapterEditor || showDeletePageConfirmation
+            || menuRequests.printedNumberPage != nil || pipeline.engineRequest != nil
     }
 
+    /// The import running in this project, if one is (a new project still being read, or pages being added).
+    private var activity: ImportActivity? {
+        pipeline.activity(for: document)
+    }
+
+    /// Pages have been asked for and aren't in the project yet (files being read, PDFs rendered, or waiting behind another import). Once they are in, they show their own spinners and the Import Status entry takes over.
     private var isAddingPages: Bool {
-        pendingAdditions > 0
+        pendingAdditions > 0 && activity == nil
     }
 
     /// Compact width selects the iPhone layout. Size classes don't exist on macOS.
@@ -120,9 +131,9 @@ struct ReviewView: View {
 
     // MARK: - Body
 
-    /// Built in three steps — focused values, presentations, lifecycle — because one modifier chain this long is more than the type checker will solve in one expression.
+    /// Built in steps — focused values, presentations, dialogs, lifecycle, and following an import — because one modifier chain this long is more than the type checker will solve in one expression. Add a modifier to the function it belongs to.
     var body: some View {
-        lifecycle(presentations(focusedValues(layout)))
+        importFollowing(lifecycle(dialogs(presentations(focusedValues(layout)))))
     }
 
     /// Menu bar commands (MultiScanCommands) act on the focused window through these.
@@ -226,10 +237,19 @@ struct ReviewView: View {
                 // An "Insert Pages Before/After" that was cancelled must not decide where the next addition goes.
                 insertAfterPageNumber = nil
             }
+    }
+
+    /// Confirmations and alerts for the current page, the share sheet, and the "which model?" question. Every one of them must also be counted in `isShowingDialog` (the iPhone text sheet steps aside for them).
+    private func dialogs(_ content: some View) -> some View {
+        content
             .deletePageConfirmation(isPresented: $showDeletePageConfirmation, pageNumber: navigationState.currentPageNumber ?? 0) {
                 navigationState.deleteCurrentPage(modelContext: modelContext)
             }
             .chapterTitleEditor(isPresented: $showChapterEditor, page: navigationState.currentPage, draft: $chapterTitleDraft)
+            .printedPageNumberEditor(page: Bindable(menuRequests).printedNumberPage, draft: Bindable(menuRequests).printedNumberDraft)
+            .exportShareSheet(item: Bindable(menuRequests).shareItem)
+            // "Which model?" for pages added here. The page grid asks for itself while it is up.
+            .engineChoiceAlert(isActive: !showPageGrid)
     }
 
     /// Session start/stop, the compact text sheet's choreography, and save protection.
@@ -252,6 +272,7 @@ struct ReviewView: View {
             .onChange(of: navigationState.currentPage) { _, page in
                 loadTextController(for: page)
             }
+
             .onChange(of: showSmartCleanup) {
                 scheduleCleanupAnalysis()
             }
@@ -294,6 +315,26 @@ struct ReviewView: View {
             }
             .onReceive(NotificationCenter.default.publisher(for: Self.willTerminateNotification)) { _ in
                 saveNow()
+            }
+    }
+
+    /// Keeping up with an import that is changing the project while it is on screen.
+    private func importFollowing(_ content: some View) -> some View {
+        content
+            .onChange(of: navigationState.currentPage?.recognitionState) { _, _ in
+                // The page on screen was just read: it gets its editor. (A waiting page has none — see `makeTextController`.)
+                if textController == nil { loadTextController(for: navigationState.currentPage) }
+            }
+            .onChange(of: activity?.structureVersion) { _, _ in
+                // The import put pages into the project or separated a scan: page numbers may have moved under the one on screen.
+                navigationState.pagesDidChange()
+            }
+            .onChange(of: activity == nil) { _, isFinished in
+                guard isFinished else { return }
+                // Nothing left to report: Import Status gives way to the page it was standing in for.
+                navigationState.hideImportStatus()
+                navigationState.pagesDidChange()
+                scheduleCleanupAnalysis()
             }
     }
 
@@ -366,12 +407,18 @@ struct ReviewView: View {
     }
     #endif
 
-    /// The image viewer with the title, toolbar, and rotors — the detail column of the split view and the root of the compact stack.
+    /// The image viewer — or, while "Import Status" is selected, the status view in its place — with the title, toolbar, and rotors: the detail column of the split view and the root of the compact stack.
     @ViewBuilder
     private var detailContent: some View {
-        let viewer = ImageViewer(navigationState: navigationState, onCaptureArtwork: { point in
-            if let page = navigationState.currentPage { beginCapture(on: page, at: point) }
-        })
+        let viewer = Group {
+            if navigationState.showsImportStatus, let activity {
+                ImportStatusView(document: document, activity: activity)
+            } else {
+                ImageViewer(navigationState: navigationState, onCaptureArtwork: { point in
+                    if let page = navigationState.currentPage { beginCapture(on: page, at: point) }
+                })
+            }
+        }
             // Onscreen awareness: lets Siri/Apple Intelligence refer to "this page".
             .appEntityIdentifier(currentPageEntityIdentifier)
             .toolbarRole(.editor)
@@ -399,7 +446,10 @@ struct ReviewView: View {
             textController: textController,
             cleanup: cleanup,
             hideBottomPanels: hideBottomPanels,
-            onApplyCleanup: applyCleanupOption
+            activity: activity,
+            onApplyCleanup: applyCleanupOption,
+            // No confirmation: a page that was never read has no text to lose.
+            onRecognize: { page in perform(.recognizeAgain(page)) }
         )
     }
 
@@ -572,18 +622,22 @@ struct ReviewView: View {
 
             Divider()
 
-            // Image adjustments + artwork capture
+            // The current page: the same submenus as a page's context menu (page number, Scan, Adjust), plus artwork capture, which the context menu leaves to the viewer and this menu.
             if let page = navigationState.currentPage {
-                Section("Image") {
-                    PageRotationButtons(page: page)
-                    PageAdjustmentToggles(page: page)
+                Section("Page") {
+                    PageNumberMenu(
+                        page: page,
+                        document: document,
+                        onSetPrintedNumber: { menuRequests.setPrintedNumber(of: page) },
+                        onOpenNumbering: { showPageNumbering = true }
+                    )
+                    Button { menuRequests.share(page, in: document) } label: {
+                        Label("Share Page Text…", systemImage: "square.and.arrow.up")
+                    }
+                    .disabled(page.recognitionState == .pending)
+                    PageScanMenu(page: page, actions: pageActions)
+                    PageAdjustMenu(page: page)
                     CaptureArtworkButton(page: page) { beginCapture(on: page, at: nil) }
-                }
-
-                Divider()
-
-                Section("Scan") {
-                    PageScanMenuItems(page: page, actions: pageActions)
                 }
 
                 Divider()
@@ -663,6 +717,10 @@ struct ReviewView: View {
     private func start() {
         navigationState.setupNavigation(for: document)
         navigationState.undoManager = undoManager
+        // A project that is still being read opens on what the import is doing. (A deep link to a page, just below, goes to the page instead.)
+        if activity?.isNewProject == true {
+            navigationState.showImportStatus()
+        }
         router.fulfillOpenRequest(for: document, navigationState: navigationState)
         loadTextController(for: navigationState.currentPage)
 
@@ -675,9 +733,9 @@ struct ReviewView: View {
 
     /// Saves the outgoing page and severs its view link (so a late debounce can never read another page's storage), then builds the controller for the new page.
     private func loadTextController(for page: Page?) {
-        guard textController?.page !== page else { return }
+        guard textController?.page !== page || textController == nil else { return }
         textController?.detach()
-        textController = page.map(makeTextController)
+        textController = page.flatMap(makeTextController)
         scheduleCleanupAnalysis()
     }
 
@@ -689,11 +747,13 @@ struct ReviewView: View {
         } else {
             textController?.detach()
         }
-        textController = navigationState.currentPage.map(makeTextController)
+        textController = navigationState.currentPage.flatMap(makeTextController)
         scheduleCleanupAnalysis()
     }
 
-    private func makeTextController(for page: Page) -> PageTextController {
+    /// The editing controller for `page` — or none while the page is waiting to be read: its text is about to be written by the import, and a controller holding the old (empty) text could save it back over the new.
+    private func makeTextController(for page: Page) -> PageTextController? {
+        guard page.recognitionState != .pending else { return nil }
         let controller = PageTextController(page: page)
         controller.onRecaptureRequested = { capture in
             beginCapture(on: capture.page ?? page, at: nil, recapturing: capture)
@@ -730,7 +790,8 @@ struct ReviewView: View {
             rejoin: { page in pendingOperation = .rejoin(page) },
             viewOriginalScan: { page in originalScanPage = page },
             recognizeAgain: { page in pendingOperation = .recognizeAgain(page) },
-            restoreVisionText: { page in pendingOperation = .restoreVisionText(page) }
+            restoreVisionText: { page in pendingOperation = .restoreVisionText(page) },
+            openPageNumbering: { showPageNumbering = true }
         )
     }
 
@@ -831,7 +892,7 @@ struct ReviewView: View {
 
     // MARK: - Adding Pages
 
-    // Pages are added in the background: the pickers close at once and the page list (sidebar or grid) shows a spinner until the new pages are in. New pages arrive in filename order — `ProjectImportPipeline.prepare` sorts images and PDFs as one list.
+    // Pages are added in the background: the pickers close at once and the page list (sidebar or grid) shows a spinner until the new pages are in the project. From then on they are ordinary pages that haven't been read yet — each shows its image and a spinner beside its label, and the Import Status entry appears — and the view stays on the page it was on. New pages arrive in filename order — `ProjectImportPipeline.prepare` sorts images and PDFs as one list.
 
     private func handleFileImport(_ result: Result<[URL], Error>) {
         let insertAfter = takeInsertPosition()
@@ -849,7 +910,7 @@ struct ReviewView: View {
         return insertAfterPageNumber
     }
 
-    /// Runs `work` after any addition already under way. One at a time: each addition numbers its pages from where the project ends *when it starts*, so two running together would hand out the same page numbers.
+    /// Runs `work` after any addition already under way: one set of files is read into memory at a time. (The pipeline queues the reading itself; this keeps the *preparing* in order too.)
     private func enqueueAddition(_ work: @escaping () async -> Void) {
         pendingAdditions += 1
         let previous = additionsTail
@@ -864,13 +925,15 @@ struct ReviewView: View {
         guard !urls.isEmpty else { return }
         // Claimed now, while the picker's grant is fresh — this addition may wait behind another.
         let accessed = urls.filter { $0.startAccessingSecurityScopedResource() }
+        // "Which model?" is asked once per addition, when its pages go in.
+        let engine = pipeline.makeEngineChoice()
         enqueueAddition {
             defer { for url in accessed { url.stopAccessingSecurityScopedResource() } }
             do {
                 // A PDF that can't be opened is reported; the rest of the selection is still added.
                 let prepared = try await pipeline.prepare(urls: urls, toleratingFailures: true)
                 await reportImportFailures(prepared.failures)
-                await addPages(images: prepared.images, insertAfter: insertAfter)
+                await addPages(images: prepared.images, insertAfter: insertAfter, engine: engine)
             } catch {
                 print("Import error: \(error)")
                 operationError = error.localizedDescription
@@ -880,29 +943,27 @@ struct ReviewView: View {
 
     private func addPages(photos items: [PhotosPickerItem], insertAfter: Int?) {
         guard !items.isEmpty else { return }
+        let engine = pipeline.makeEngineChoice()
         enqueueAddition {
             let images = await pipeline.loadPhotos(items)
-            await addPages(images: images, insertAfter: insertAfter)
+            await addPages(images: images, insertAfter: insertAfter, engine: engine)
         }
     }
 
-    /// Runs OCR and adds the pages. `insertAfter` nil appends; 0 inserts at the beginning (iOS insert menus).
-    private func addPages(images: [(data: Data, fileName: String)], insertAfter: Int?) async {
+    /// Puts the pages into the project and has them read. `insertAfter` nil appends; 0 inserts at the beginning (iOS insert menus). Returns when the last page has been read; the view follows along through the import's activity in the meantime.
+    private func addPages(images: [(data: Data, fileName: String)], insertAfter: Int?, engine: EngineChoice) async {
         guard !images.isEmpty else { return }
 
         do {
-            let result = try await pipeline.addPages(
+            try await pipeline.addPages(
                 to: document,
                 images: images,
                 insertAfter: insertAfter,
-                in: modelContext
+                in: modelContext,
+                engine: engine
             )
-
-            // Pick up the new page numbers without resetting the current page, then show the first new page.
-            navigationState.refreshPageOrder()
-            if let firstNew = result.firstNewPageNumber {
-                navigationState.goToPage(pageNumber: firstNew)
-            }
+        } catch is CancellationError {
+            // The project went away while the addition waited.
         } catch {
             print("Failed to add pages: \(error)")
             operationError = error.localizedDescription
@@ -1008,6 +1069,14 @@ extension PageActions {
         result.viewOriginalScan = later(viewOriginalScan)
         result.recognizeAgain = later(recognizeAgain)
         result.restoreVisionText = later(restoreVisionText)
+        if let openPageNumbering {
+            result.openPageNumbering = {
+                Task { @MainActor in
+                    try? await Task.sleep(for: delay)
+                    openPageNumbering()
+                }
+            }
+        }
         return result
     }
 }

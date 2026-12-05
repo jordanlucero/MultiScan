@@ -137,6 +137,11 @@ enum PageSeparationService {
         // The page may have gone away while its halves were being read.
         guard page.modelContext != nil, canSeparate(page), halves.count == 2 else { throw PageSeparationError.pageUnavailable }
 
+        // For the storage figure: what this page accounted for before, against the two pages and the scan afterwards.
+        let storageBefore = document.cachedStorageBytes
+        let pageBytesBefore = page.storageBytes
+        let cacheBytesBefore = Int64(document.textExportCache?.count ?? 0)
+
         // The scan's bytes move to a record both pages share.
         let scan = SharedScan(imageData: page.sourceImageData, originalFileName: page.originalFileName, document: document)
         context.insert(scan)
@@ -179,7 +184,8 @@ enum PageSeparationService {
             target.thumbnailData = half.thumbnailData
             target.originalFileName = OCRService.separatedFileName(baseFileName, position: index + 1)
             target.isDone = false
-            PageRecognitionService.apply(half.recognized, to: target, keeping: captures[index])
+            let text = PageRecognitionService.apply(half.recognized, to: target, keeping: captures[index])
+            target.recognitionState = text.length == 0 ? .empty : .recognized
         }
 
         // Export cache: the first page's entry is replaced, later entries shift, the second page's entry is added.
@@ -187,7 +193,8 @@ enum PageSeparationService {
         TextExportCacheService.insertEntries(for: [second], in: document, shiftingFrom: second.pageNumber, by: 1)
 
         document.lastModified = Date()
-        document.recalculateStorageSize()
+        let cacheGrowth = Int64(document.textExportCache?.count ?? 0) - cacheBytesBefore
+        document.cachedStorageBytes = max(0, storageBefore - pageBytesBefore + page.storageBytes + second.storageBytes + Int64(scan.imageData?.count ?? 0) + cacheGrowth)
         try context.save()
         return second
     }
@@ -245,6 +252,11 @@ enum PageSeparationService {
         guard let survivor = halves.first else { throw PageSeparationError.pageUnavailable }
         let others = Array(halves.dropFirst())
         let thumbnailData = await thumbnail(of: imageData)
+
+        // For the storage figure (taken after the wait above, so nothing else moves it in between): what the halves and their scan account for now.
+        let storageBefore = document.cachedStorageBytes
+        let groupBytesBefore = halves.reduce(Int64(imageData.count)) { $0 + $1.storageBytes }
+        let cacheBytesBefore = Int64(document.textExportCache?.count ?? 0)
 
         // Text: every half's text, in order. Inline capture references travel inside it.
         let font = PageTextStyle.storageFont
@@ -313,7 +325,9 @@ enum PageSeparationService {
 
         TextExportCacheService.replaceEntry(for: survivor, in: document)
         document.lastModified = Date()
-        document.recalculateStorageSize()
+        // The halves and their scan are replaced by one page holding the scan. (This overrides the piecemeal figure `deletePage` kept while the halves went: captures had already moved to the survivor by then.)
+        let cacheGrowth = Int64(document.textExportCache?.count ?? 0) - cacheBytesBefore
+        document.cachedStorageBytes = max(0, storageBefore - groupBytesBefore + survivor.storageBytes + cacheGrowth)
         try context.save()
 
         navigationState.refreshPageOrder()
@@ -374,7 +388,9 @@ enum PageRecognitionService {
     }
 
     private static func commit(_ recognized: RecognizedPage, to page: Page) {
-        apply(recognized, to: page, keeping: page.unwrappedCaptures)
+        let text = apply(recognized, to: page, keeping: page.unwrappedCaptures)
+        // Read by hand, a page is no longer waiting — and a reading that finds nothing is the "No text" state, as it is at import.
+        page.recognitionState = text.length == 0 ? .empty : .recognized
         page.isDone = false
         if let document = page.document {
             TextExportCacheService.replaceEntry(for: page, in: document)
@@ -383,8 +399,10 @@ enum PageRecognitionService {
         try? page.modelContext?.save()
     }
 
-    /// Writes a reading into `page`: text (with the inline references of `captures` appended, so the page's illustrations aren't orphaned by the rewrite), Vision layout and transcript, and engine provenance. Does not touch the export cache.
-    static func apply(_ recognized: RecognizedPage, to page: Page, keeping captures: [PageCapture]) {
+    /// Writes a reading into `page`: text (with the inline references of `captures` appended, so the page's illustrations aren't orphaned by the rewrite), Vision layout and transcript, and engine provenance. Does not touch the export cache or the page's `recognitionState`.
+    /// - Returns: the text that was written.
+    @discardableResult
+    static func apply(_ recognized: RecognizedPage, to page: Page, keeping captures: [PageCapture]) -> NSAttributedString {
         let font = PageTextStyle.storageFont
         let text = NSMutableAttributedString(attributedString: recognized.richTextData.map { RichTextArchiver.attributedString(from: $0) }
             ?? NSAttributedString(string: recognized.text, attributes: [.font: font]))
@@ -395,9 +413,11 @@ enum PageRecognitionService {
             }
             text.append(InlineAttachments.attributedString(for: InlineAttachments.makeCaptureAttachment(captureID: id), font: font))
         }
-        page.attributedText = NSAttributedString(attributedString: text)
+        let written = NSAttributedString(attributedString: text)
+        page.attributedText = written
         page.visionLayoutData = recognized.visionLayoutData
         page.visionTranscript = recognized.visionTranscript
         page.ocrEngine = recognized.ocrEngine
+        return written
     }
 }

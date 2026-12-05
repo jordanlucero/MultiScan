@@ -2,20 +2,18 @@
 //  OCRService.swift
 //  MultiScan
 //
-//  OCR over a batch of images: decode → Vision (always) → optional Smart Separate → optional transformer transcription → thumbnails.
+//  Reading page images: Vision for layout (always), then the primary text — Vision's own transcript, or a transformer model's.
 //
-//  `processImages` runs on its caller (the import pipeline, on the main actor) so progress can update observable state directly; each image's work is `@concurrent`, off the main actor.
+//  The import pipeline (`ProjectImportPipeline`) reads a project one page at a time, in two stages, so pages can be shown — and the project opened — while the import is still running:
 //
-//  ## Pipeline per image
-//  1. Decode the bitmap and read its EXIF orientation.
-//  2. `VisionDocumentRecognizer` on the upright image → `VisionDocumentLayout` + transcript. **Always**, whatever the primary engine, and always on the pixels as imported — "Optimize images on import" re-encodes the copy that is *stored*, after recognition, so OCR never reads a recompressed image.
-//  3. Smart Separate (if enabled): `PageSplitter` looks at the line geometry. A two-page scan becomes two pages that each show a **region** of the one stored scan (`ProcessedImage.crop` + `scanID` → `SharedScan` + `Page.imageCrop`); nothing is cropped on disk. Each region goes back through Vision as its own page, because a half's paragraph grouping is not a sub-rectangle of the spread's.
-//  4. Primary text: Vision's transcript, or — with a transformer engine configured — the model's markdown via `MarkdownTranscriptConverter`. A transformer failure or timeout falls back to Vision's text and is recorded in `ocrEngine` as `vision(fallback: …)`.
-//  5. Thumbnail (HEIC, 400 px) — of the region, for a separated page.
+//  1. **`readLayout(of:fileName:smartSeparate:)`** — decode the scan, turn it upright (EXIF), and run `VisionDocumentRecognizer` → `VisionDocumentLayout` + transcript. **Always**, whatever the primary engine, and always on the pixels as imported. With Smart Separate on, `PageSplitter` looks at the line geometry; a two-page scan comes back as two regions, each read by Vision again as its own page (a half's paragraph grouping is not a sub-rectangle of the spread's) and each with its own thumbnail. Nothing is cropped on disk: the pipeline stores the scan once (`SharedScan`) and each page records its region (`Page.imageCrop`).
+//  2. **`primaryText(for:layoutData:…)`** — the text that goes into `richTextData`: Vision's transcript as it stands, or — with a transformer engine — the model's markdown via `MarkdownTranscriptConverter`. A transformer failure or timeout falls back to Vision's text and is recorded in `ocrEngine` as `vision(fallback: …)`.
 //
-//  Page numbers are assigned by `processImages` after each image returns, because a separated scan yields two pages.
+//  The stages are separate because the engine may not be known when the import starts ("always ask which model"): Vision gets going at once, and the model reads each page when the user has answered.
 //
-//  `recognize(_:configuration:transcriber:)` (steps 2 + 4 for one bitmap) is also what the after-import paths use: `PageSeparationService` for each new half, `PageRecognitionService` to read a page again.
+//  `recognize(_:configuration:transcriber:)` (both stages for one bitmap) is what the after-import paths use: `PageSeparationService` for each new half, `PageRecognitionService` to read a page again.
+//
+//  Everything here is `@concurrent` or pure: nothing touches a model.
 //
 
 import Foundation
@@ -36,70 +34,9 @@ nonisolated struct RecognizedPage: Sendable {
     var ocrEngine: String
 }
 
-/// Result type for processed images — one per *page* (a separated scan yields two).
-nonisolated struct ProcessedImage: Sendable {
-    let pageNumber: Int
-    let recognized: RecognizedPage
-    /// The scan's bytes as they should be stored. Both pages of a separated scan carry the same bytes and the same `scanID`; the pipeline stores them once.
-    let imageData: Data
-    let thumbnailData: Data?
-    let originalFileName: String
-    /// 0 = whole scan, 1/2 = first/second page of a separated scan.
-    let splitPosition: Int
-    /// The region of the scan this page shows (normalized, upper-left origin, EXIF-upright image). `nil` = the whole image.
-    let crop: NormalizedBox?
-    /// Identifies the scan when several pages share it; `nil` for a whole-scan page, which keeps the bytes itself.
-    let scanID: UUID?
-    /// The scan's own file name (the pages show it with a "(1 of 2)" suffix).
-    let scanFileName: String
-
-    var text: String { recognized.text }
-}
-
-/// OCR over a batch of images.
+/// Reading page images (see the file comment).
 nonisolated enum OCRService {
     private static let logger = Logger(subsystem: "co.jservices.MultiScan", category: "OCRService")
-
-    /// Process multiple images from Data
-    /// - Parameters:
-    ///   - images: Array of tuples containing image data and filename
-    ///   - startingPageNumber: The page number to start from (default 1 for new documents)
-    ///   - configuration: engine + Smart Separate settings, snapshotted by the caller at import start
-    ///   - optimizeStoredImages: re-encode each scan as HEIC for storage ("Optimize images on import") — after recognition, and only when that is actually smaller
-    ///   - onProgress: Called on the caller's actor as each *input image* completes (0…1)
-    /// - Returns: pages in order, numbered consecutively from `startingPageNumber`
-    static func processImages(
-        _ images: [(data: Data, fileName: String)],
-        startingPageNumber: Int = 1,
-        configuration: OCREngineConfiguration = .default,
-        optimizeStoredImages: Bool = false,
-        onProgress: (Double) -> Void
-    ) async throws -> [ProcessedImage] {
-        var results: [ProcessedImage] = []
-        let imageCount = max(images.count, 1)
-        let transcriber = ModelTranscriber.make(for: configuration)
-        onProgress(0)
-
-        for (index, image) in images.enumerated() {
-            try Task.checkCancellation()
-
-            let contents = try await processImageData(
-                image.data,
-                fileName: image.fileName,
-                configuration: configuration,
-                optimizeStoredImage: optimizeStoredImages,
-                transcriber: transcriber
-            )
-            for content in contents {
-                results.append(content.numbered(startingPageNumber + results.count))
-            }
-
-            onProgress(Double(index + 1) / Double(imageCount))
-        }
-
-        onProgress(1.0)
-        return results
-    }
 
     // MARK: - Recognition (one bitmap)
 
@@ -159,94 +96,124 @@ nonisolated enum OCRService {
         )
     }
 
-    // MARK: - Per-image work
+    // MARK: - Import, stage 1: layout
 
-    /// A processed page before it knows its page number.
-    private struct PageContent: Sendable {
-        var recognized: RecognizedPage
-        var imageData: Data
-        var thumbnailData: Data?
-        var originalFileName: String
-        var splitPosition: Int
-        var crop: NormalizedBox?
-        var scanID: UUID?
-        var scanFileName: String
-
-        func numbered(_ pageNumber: Int) -> ProcessedImage {
-            ProcessedImage(
-                pageNumber: pageNumber,
-                recognized: recognized,
-                imageData: imageData,
-                thumbnailData: thumbnailData,
-                originalFileName: originalFileName,
-                splitPosition: splitPosition,
-                crop: crop,
-                scanID: scanID,
-                scanFileName: scanFileName
-            )
+    /// What Vision made of one stored scan: one region for an ordinary page, two when Smart Separate found facing pages.
+    struct LayoutPass: Sendable {
+        struct Region: Sendable {
+            /// The part of the upright scan this page shows (normalized, upper-left origin). `nil` = the whole image.
+            var crop: NormalizedBox?
+            var layoutData: Data?
+            var transcript: String
+            /// A thumbnail of the region — only for separated pages; a whole page's thumbnail comes from the scan's own bytes.
+            var thumbnailData: Data?
+            /// 0 = whole scan, 1/2 = first/second page of a separated scan.
+            var splitPosition: Int
         }
+
+        var regions: [Region]
     }
 
-    /// Process a single image from Data. `@concurrent` moves the decode, Vision, model, and thumbnail work onto the cooperative pool so the main actor stays free.
+    /// Stage 1 for one scan: Vision's layout and transcript, and Smart Separate's decision. `@concurrent` — decode and Vision run on the cooperative pool.
     @concurrent
-    private static func processImageData(
-        _ data: Data,
-        fileName: String,
-        configuration: OCREngineConfiguration,
-        optimizeStoredImage: Bool,
-        transcriber: (any PageTranscribing)?
-    ) async throws -> [PageContent] {
+    static func readLayout(of data: Data, fileName: String, smartSeparate: Bool) async throws -> LayoutPass {
         guard let decoded = PlatformImage.decodedImage(from: data),
               let upright = PlatformImage.oriented(decoded.image, decoded.orientation) else {
             logger.error("Failed to load image: \(fileName, privacy: .public)")
             throw OCRError.imageLoadError
         }
 
-        // 1. Vision, always — on the pixels as imported.
+        // Vision, always — on the pixels as imported.
         let layout = try await VisionDocumentRecognizer.recognize(upright, orientation: .up)
 
-        // The copy that gets stored. Re-encoding keeps the EXIF orientation, so regions defined on the upright image stay valid.
-        var storedData = data
-        if optimizeStoredImage, let optimized = PlatformImage.heicReencoding(data), optimized.count < data.count {
-            storedData = optimized
-        }
-
-        // 2. Smart Separate: two pages showing two regions of the one stored scan.
-        if configuration.smartSeparateEnabled, case .split(let first, let second, _) = PageSplitter.decide(layout: layout) {
-            let scanID = UUID()
-            var pages: [PageContent] = []
+        // Smart Separate: two pages showing two regions of the one stored scan.
+        if smartSeparate, case .split(let first, let second, _) = PageSplitter.decide(layout: layout) {
+            var regions: [LayoutPass.Region] = []
             for (position, region) in [first, second].enumerated() {
                 guard let half = PlatformImage.cropped(upright, to: region.cgRect) else {
-                    pages.removeAll()
+                    regions.removeAll()
                     break
                 }
-                pages.append(PageContent(
-                    recognized: try await recognize(half, fileName: fileName, configuration: configuration, transcriber: transcriber),
-                    imageData: storedData,
-                    thumbnailData: PlatformImage.thumbnailData(of: half, maxPixelSize: thumbnailMaxPixelSize, as: .heic, quality: 0.7),
-                    originalFileName: separatedFileName(fileName, position: position + 1),
-                    splitPosition: position + 1,
+                let halfLayout = try await VisionDocumentRecognizer.recognize(half, orientation: .up)
+                regions.append(LayoutPass.Region(
                     crop: region,
-                    scanID: scanID,
-                    scanFileName: fileName
+                    layoutData: halfLayout.encoded(),
+                    transcript: halfLayout.transcript,
+                    thumbnailData: PlatformImage.thumbnailData(of: half, maxPixelSize: thumbnailMaxPixelSize, as: .heic, quality: 0.7),
+                    splitPosition: position + 1
                 ))
             }
-            if pages.count == 2 { return pages }
+            if regions.count == 2 { return LayoutPass(regions: regions) }
             logger.warning("Smart Separate wanted to split \(fileName, privacy: .public) but a region was too small to use; keeping the whole scan")
         }
 
-        // 3. Whole page.
-        return [PageContent(
-            recognized: try await recognize(upright, layout: layout, fileName: fileName, configuration: configuration, transcriber: transcriber),
-            // Thumbnails are always HEIC at 400 px max dimension, 0.7 quality
-            imageData: storedData,
-            thumbnailData: PlatformImage.thumbnailData(from: storedData, maxPixelSize: thumbnailMaxPixelSize, as: .heic, quality: 0.7),
-            originalFileName: fileName,
-            splitPosition: 0,
-            crop: nil,
-            scanID: nil,
-            scanFileName: fileName
-        )]
+        return LayoutPass(regions: [LayoutPass.Region(crop: nil, layoutData: layout.encoded(), transcript: layout.transcript, thumbnailData: nil, splitPosition: 0)])
+    }
+
+    // MARK: - Import, stage 2: primary text
+
+    /// Stage 2 for one page: the text that becomes the page's own. With Vision as the engine that is the transcript stage 1 stored — no image is decoded. With a transformer the page's region of the scan is decoded and handed to the model; Vision's layout is reused, not run again.
+    @concurrent
+    static func primaryText(
+        for source: PageImageSource,
+        layoutData: Data?,
+        fileName: String,
+        configuration: OCREngineConfiguration,
+        transcriber: (any PageTranscribing)?
+    ) async throws -> RecognizedPage {
+        let layout = VisionDocumentLayout.decode(layoutData)
+        if let layout, transcriber == nil || !configuration.usesTransformer {
+            return RecognizedPage(
+                text: layout.transcript,
+                richTextData: nil,
+                visionLayoutData: layoutData,
+                visionTranscript: layout.transcript,
+                ocrEngine: OCREngineKind.vision.provenanceIdentifier(modelName: nil)
+            )
+        }
+        guard let image = PlatformImage.recognitionImage(from: source, userRotation: 0) else {
+            logger.error("Failed to load image: \(fileName, privacy: .public)")
+            throw OCRError.imageLoadError
+        }
+        return try await recognize(image, layout: layout, fileName: fileName, configuration: configuration, transcriber: transcriber)
+    }
+
+    // MARK: - Thumbnails and stored copies
+
+    /// Thumbnails (HEIC, 400 px, 0.7) for a batch of scans, made side by side on the cooperative pool. The result lines up with `scans`; an image that can't be read gives `nil`.
+    @concurrent
+    static func thumbnails(for scans: [Data]) async -> [Data?] {
+        await withTaskGroup(of: (Int, Data?).self) { group in
+            var result = [Data?](repeating: nil, count: scans.count)
+            var next = 0
+
+            func addNext() {
+                guard next < scans.count else { return }
+                let index = next
+                let data = scans[index]
+                next += 1
+                group.addTask {
+                    (index, PlatformImage.thumbnailData(from: data, maxPixelSize: thumbnailMaxPixelSize, as: .heic, quality: 0.7))
+                }
+            }
+
+            // A few at a time, never the whole batch. Decoding is a *blocking* call on the cooperative pool, and a HEIC decode waits on the video decoder's own workers: sixteen at once blocked every pool thread inside `VTTileDecompressionSessionDecodeTile` and the import stopped dead at 0 % CPU (seen in the simulator). It also bounds memory — each decode holds a full-size bitmap.
+            for _ in 0..<min(thumbnailConcurrency, scans.count) { addNext() }
+            for await (index, thumbnail) in group {
+                result[index] = thumbnail
+                addNext()
+            }
+            return result
+        }
+    }
+
+    private static let thumbnailConcurrency = 3
+
+    /// "Optimize images on import": the scan re-encoded as HEIC, or `nil` when that isn't smaller. Applied to the *stored* copy after the page has been read, so recognition never sees a recompressed image. Re-encoding keeps the EXIF orientation, so regions defined on the upright image stay valid.
+    @concurrent
+    static func optimizedCopy(of data: Data) async -> Data? {
+        guard let optimized = PlatformImage.heicReencoding(data), optimized.count < data.count else { return nil }
+        return optimized
     }
 
     static let thumbnailMaxPixelSize = 400

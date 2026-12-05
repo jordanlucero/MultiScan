@@ -166,6 +166,33 @@ struct TextExporterTests {
         #expect(result.plainText.hasSuffix("\nGamma"))
     }
 
+    @Test func separatorsUseTheLabelThePageGoesByInTheApp() async throws {
+        // A project with Roman front matter, an unnumbered page, and a body counting from 1.
+        // Held for the whole test: a context doesn't keep its container alive.
+        let container = Fixtures.container()
+        let document = Fixtures.makeProject(texts: ["preface", "plate", "chapter"], in: container.mainContext)
+        let pages = Fixtures.sortedPages(of: document)
+        PageNumbering.startNumbering(at: pages[0], style: .roman, in: document)
+        PageNumbering.setUnnumbered(true, page: pages[1], in: document)
+        PageNumbering.startNumbering(at: pages[2], style: .arabic, in: document)
+
+        let snapshots = TextExporter.snapshots(for: document)
+        #expect(snapshots.map(\.displayLabel) == ["Page i", "Import Page 2 of 3", "Page 1"])
+
+        var options = ExportOptions.simple(separatePages: true)
+        options.includePageNumber = true
+        let result = await TextExporter.buildResult(from: snapshots, options: options)
+        #expect(result.plainText.contains("[Page i]"))
+        #expect(result.plainText.contains("[Import Page 2 of 3]"))
+        #expect(result.plainText.contains("[Page 1]"))
+        #expect(!result.plainText.contains("Page 1 of 3"))
+
+        // Without numbering, a separator is the page's place in the project, as before.
+        document.printedNumbering = nil
+        let plain = await TextExporter.buildResult(from: TextExporter.snapshots(for: document), options: options)
+        #expect(plain.plainText.contains("[Page 1 of 3]"))
+    }
+
     @Test func emptyInputProducesEmptyResult() async {
         let result = await TextExporter.buildResult(from: [], options: .simple(separatePages: true))
         #expect(result.plainText.isEmpty)

@@ -164,7 +164,11 @@ struct PageSeparationTests {
         let candidate = try #require(await PageSeparationService.candidate(for: page))
         #expect(candidate.first.maxX <= candidate.second.minX + 0.0001)
 
+        document.recalculateStorageSize()
         let second = try await PageSeparationService.separate(candidate, in: document, context: context)
+
+        // The storage figure was kept by the pages that changed, and is what a full recount (which reads every image) would say.
+        #expect(document.cachedStorageBytes == Self.recountedStorage(of: document))
 
         // Two pages where there was one; the page after them moved down.
         let pages = Fixtures.sortedPages(of: document)
@@ -213,8 +217,10 @@ struct PageSeparationTests {
         second.attributedText = NSAttributedString(string: second.plainText + "\nEDITED BY HAND")
         TextExportCacheService.replaceEntry(for: second, in: document)
 
+        document.recalculateStorageSize() // the hand edit above isn't a tracked change
         let survivor = try await PageSeparationService.rejoin(second, navigationState: state, context: context)
         #expect(survivor === page)
+        #expect(document.cachedStorageBytes == Self.recountedStorage(of: document))
         let rejoined = Fixtures.sortedPages(of: document)
         #expect(rejoined.count == 2 && document.totalPages == 2)
         #expect(rejoined[1].plainText == "after" && rejoined[1].pageNumber == 2)
@@ -232,6 +238,14 @@ struct PageSeparationTests {
         #expect(cacheAfter.pages.map(\.pageNumber) == [1, 2])
     }
 
+    /// What `recalculateStorageSize()` makes of the project, leaving the stored figure as it was.
+    private static func recountedStorage(of document: Document) -> Int64 {
+        let kept = document.cachedStorageBytes
+        document.recalculateStorageSize()
+        defer { document.cachedStorageBytes = kept }
+        return document.cachedStorageBytes
+    }
+
     @Test(.timeLimit(.minutes(3)))
     func aSinglePageIsNotACandidateButCanBeSplitByHandAndReadAgain() async throws {
         let context = container.mainContext
@@ -244,7 +258,8 @@ struct PageSeparationTests {
         #expect(manual.first.maxX == 0.5 && manual.second.minX == 0.5)
 
         // Reading the page again replaces stale text and refreshes the stored layout and provenance.
-        try await PageRecognitionService.recognizeAgain(page)
+        // Apple Vision explicitly: the default argument is this Mac's Debug OCR Engine setting, which a test must not depend on.
+        try await PageRecognitionService.recognizeAgain(page, configuration: .default)
         #expect(page.plainText.contains("ONLYPAGE"))
         #expect(page.visionTranscript?.contains("ONLYPAGE") == true)
         #expect(page.ocrEngine == "vision")

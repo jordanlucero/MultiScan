@@ -16,9 +16,13 @@
 //  - **`NSLocalNetworkUsageDescription`** — the system asks before the app may reach another device on the local network (not needed for a server on the same Mac).
 //
 //  ## How the client behaves
+//  - **It finds the model before the first page, and loads it itself when it has to** (`ModelServerCatalog.swift`). Against LM Studio, a model that is already loaded is used with the context window it was loaded with; one that isn't is loaded with the context length from Settings. Left to itself, LM Studio loads a requested model with *its* default window (8,192 tokens) — which is where "MultiScan keeps using a small context" came from. MultiScan never sent a context size at all.
+//  - **Reasoning is off unless asked for** (`reasoning_effort: "none"`). A reasoning model otherwise transcribes the page in its head first, several times over, and can spend its whole output limit there: measured against LM Studio with Gemma 4, 2,498 of 2,500 tokens went on thinking and the answer was empty; with reasoning off the page took 31 s instead of minutes. `reasoning_content` deltas are counted, never kept.
 //  - **Streaming.** The request asks for a server-sent-event stream and assembles the answer from the deltas. A vision model can take a minute on a dense page; with a single buffered response the connection sits silent that whole time and trips `URLSession`'s idle timeout long before the per-page deadline. A server that ignores `stream` and answers with one JSON body is handled too.
-//  - **One deadline.** `withTimeout` (the user's "timeout per page") bounds the whole exchange and cancels the request; the request's own idle timeout is set just above it so the two never race.
-//  - **Bounded output.** `max_tokens` caps a model that falls into a repetition loop instead of letting it run to the deadline.
+//  - **One deadline.** `withTimeout` (the user's "timeout per page") bounds the whole exchange — a model load on the first page included — and cancels the request; the request's own idle timeout is set just above it so the two never race.
+//  - **Bounded output, and a cut-off answer is never stored.** `max_tokens` (Settings ▸ Output limit) caps a model that runs on. An answer that ends with `finish_reason: "length"` — cut off by that limit or by the context window — is thrown away and the page keeps Vision's complete text, saying why: half a page that looks whole is the worse outcome.
+//  - **Loops are stopped when they start.** `endsInRepetitionLoop` watches the tail of the stream; a model stuck repeating one line is dropped (closing the connection stops it) instead of being left to write to its limit.
+//  - **Fields beyond the basic dialect are optional.** `reasoning_effort` and `stream_options` (token counts, logged) go out first; a server that answers 400 gets the request again without them, and the rest of the import uses that form.
 //  - **Tidy transcripts.** `cleanedTranscript` drops a reasoning model's `<think>…</think>` preamble and the code fence some models wrap their whole answer in.
 //  - **Errors a person can act on.** "Couldn't reach the model server at … — is it running?" rather than a URL error code; the server's own error message when it sends one.
 //  - **Circuit breaker.** `GuardedTranscriber` stops calling a transcriber after three consecutive failures, so an import of 300 pages against a server that went away costs three failures, not 300 timeouts. The remaining pages keep Vision's text and say why in `Page.ocrEngine`.
@@ -59,6 +63,10 @@ nonisolated enum ModelTranscriptionError: LocalizedError, Sendable {
     case emptyTranscript
     case imageEncodingFailed
     case timedOut(TimeInterval)
+    /// The answer was cut off by the output limit or the context window. `whileReasoning`: the model was still thinking and hadn't written a word of the page.
+    case outputLimitReached(whileReasoning: Bool)
+    /// The answer turned into a loop and was stopped.
+    case repeatingOutput
     /// The circuit breaker opened: earlier pages failed, so this one wasn't attempted.
     case suspended(after: String)
 
@@ -80,6 +88,12 @@ nonisolated enum ModelTranscriptionError: LocalizedError, Sendable {
             return String(localized: "The page image could not be encoded for the model.")
         case .timedOut(let seconds):
             return String(localized: "The model didn't answer within \(Int(seconds)) seconds.")
+        case .outputLimitReached(let whileReasoning):
+            return whileReasoning
+                ? String(localized: "The model spent its whole output limit thinking and wrote no text. Turn its thinking off, or raise the limit.")
+                : String(localized: "The model's answer was cut off at its output limit.")
+        case .repeatingOutput:
+            return String(localized: "The model started repeating itself and was stopped.")
         case .suspended(let reason):
             return String(localized: "The model was skipped after repeated failures (\(reason)).")
         }
@@ -108,7 +122,11 @@ nonisolated enum ModelTranscriber {
                 baseURL: configuration.serverBaseURL,
                 modelID: configuration.serverModelID,
                 apiKey: configuration.serverAPIKey,
-                idleTimeout: configuration.transformerTimeout + 15
+                idleTimeout: configuration.transformerTimeout + 15,
+                contextLength: configuration.serverContextLength,
+                maxOutputTokens: configuration.serverMaxOutputTokens,
+                allowsReasoning: configuration.serverAllowsReasoning,
+                imageMaxPixelSize: configuration.serverImageMaxPixelSize
             ))
         }
     }
@@ -132,6 +150,23 @@ nonisolated enum ModelTranscriber {
     static func jpegForModel(_ image: CGImage, orientation: CGImagePropertyOrientation, maxPixelSize: Int = 2048, quality: CGFloat = 0.85) -> Data? {
         guard let upright = PlatformImage.oriented(image, orientation) else { return nil }
         return PlatformImage.thumbnailData(of: upright, maxPixelSize: maxPixelSize, as: .jpeg, quality: quality)
+    }
+
+    /// Whether `text` ends in a loop: its last `window` bytes are one unit of at most `maximumPeriod` bytes, over and over. A model that falls into this never comes out; it writes until its output limit, minutes later.
+    ///
+    /// Deliberately hard to trigger — at least five whole repetitions filling 2,000 bytes with nothing else between them. Dot leaders, ruled table rows, and a refrain are all shorter than that or interrupted by other text.
+    static func endsInRepetitionLoop(_ text: String, window: Int = 2000, maximumPeriod: Int = 400) -> Bool {
+        let tail = Array(text.utf8.suffix(window))
+        guard tail.count == window, maximumPeriod < window else { return false }
+        for period in 1...maximumPeriod {
+            var repeats = true
+            for index in period..<window where tail[index] != tail[index - period] {
+                repeats = false
+                break
+            }
+            if repeats { return true }
+        }
+        return false
     }
 
     /// A model's answer with the wrapping some models add removed: a reasoning model's `<think>…</think>` block, and a code fence around the *whole* answer (```` ```markdown … ``` ````). Fences inside the transcript are left alone — they may be the page's content.
@@ -212,21 +247,60 @@ nonisolated final class GuardedTranscriber: PageTranscribing {
 
 // MARK: - Model server (OpenAI-compatible HTTP)
 
-/// Chat-completions client for a server speaking the OpenAI dialect (LM Studio, Ollama, llama.cpp, mlx-lm, …). One request per page, streamed.
-nonisolated struct ModelServerTranscriber: PageTranscribing {
+/// Chat-completions client for a server speaking the OpenAI dialect (LM Studio, Ollama, llama.cpp, mlx-lm, …). One request per page, streamed. One instance per import: it finds (or loads) the model once and keeps what it learned.
+nonisolated final class ModelServerTranscriber: PageTranscribing {
     let baseURL: URL
     let modelID: String
-    var apiKey: String?
+    let apiKey: String?
     /// Seconds the connection may sit silent (a model loading, or thinking before its first token). Kept above the per-page deadline so that deadline is the one that fires.
-    var idleTimeout: TimeInterval = 135
+    let idleTimeout: TimeInterval
+    /// The context window to load the model with when MultiScan is the one loading it (`nil` = the server's default). A model that is already loaded keeps the window it has.
+    let contextLength: Int?
+    /// Upper bound on one page's answer, in tokens (`nil` = none; the context window is then the only bound).
+    let maxOutputTokens: Int?
+    /// Let a reasoning model think before it answers. Off by default: see `defaultMaxOutputTokens`.
+    let allowsReasoning: Bool
+    /// Longest side of the image sent to the model, in pixels.
+    let imageMaxPixelSize: Int
 
-    /// Upper bound on the answer. A full, dense page is on the order of 1,500 tokens; this leaves room for tables while stopping a repetition loop.
-    static let maxOutputTokens = 8192
+    /// A full, dense page is on the order of 1,500 tokens; this leaves room for tables while stopping a model that runs on.
+    ///
+    /// It is only enough because reasoning is off by default. Measured against LM Studio (Gemma 4, one book page): with the model's default reasoning the whole allowance went on thinking — 2,498 of 2,500 tokens, no transcript — and the 8,192 of a real import took six minutes a page; with reasoning off the same page took 31 seconds and 589 tokens.
+    static let defaultMaxOutputTokens = 8192
+    static let defaultImageMaxPixelSize = 2048
+    /// Room for the page image, the prompt, and a full answer. Asked for when MultiScan loads the model itself.
+    static let defaultContextLength = 16_384
 
-    var modelName: String { modelID.isEmpty ? "default" : modelID }
+    private let preparation = Preparation()
+    private let state = OSAllocatedUnfairLock(initialState: (modelName: String?.none, sendsPlainRequests: false))
+
+    init(
+        baseURL: URL,
+        modelID: String,
+        apiKey: String? = nil,
+        idleTimeout: TimeInterval = 135,
+        contextLength: Int? = nil,
+        maxOutputTokens: Int? = ModelServerTranscriber.defaultMaxOutputTokens,
+        allowsReasoning: Bool = false,
+        imageMaxPixelSize: Int = ModelServerTranscriber.defaultImageMaxPixelSize
+    ) {
+        self.baseURL = baseURL
+        self.modelID = modelID
+        self.apiKey = apiKey
+        self.idleTimeout = idleTimeout
+        self.contextLength = contextLength
+        self.maxOutputTokens = maxOutputTokens
+        self.allowsReasoning = allowsReasoning
+        self.imageMaxPixelSize = imageMaxPixelSize
+    }
+
+    /// The model's identifier — the one the server resolved once a page has been sent, the configured one before that.
+    var modelName: String {
+        state.withLock { $0.modelName } ?? (modelID.isEmpty ? "default" : modelID)
+    }
 
     /// No caching, no cookies, and fail straight away when the server isn't there instead of waiting for connectivity.
-    private static let session: URLSession = {
+    static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.waitsForConnectivity = false
         configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
@@ -241,40 +315,139 @@ nonisolated struct ModelServerTranscriber: PageTranscribing {
         return root.appending(path: "v1").appending(path: path)
     }
 
-    private func authorized(_ request: URLRequest) -> URLRequest {
-        var request = request
-        if let apiKey, !apiKey.isEmpty {
-            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+    // MARK: Finding the model
+
+    /// Runs the lookup once and shares the answer with every page of the import. A failed lookup isn't kept, so the next page tries again.
+    private actor Preparation {
+        private var task: Task<ModelServerTarget, Error>?
+
+        func target(_ resolve: @Sendable @escaping () async throws -> ModelServerTarget) async throws -> ModelServerTarget {
+            let task = self.task ?? Task { try await resolve() }
+            self.task = task
+            do {
+                // The page's deadline (or a cancelled import) must be able to stop a model load that is taking minutes.
+                return try await withTaskCancellationHandler {
+                    try await task.value
+                } onCancel: {
+                    task.cancel()
+                }
+            } catch {
+                if self.task == task { self.task = nil }
+                throw error
+            }
         }
-        return request
+
+        func invalidate() {
+            task = nil
+        }
     }
 
+    /// Where requests go: the model as the server has it loaded, loading it first when it isn't (see `ModelServerCatalog.swift` for the rules).
+    private func resolveTarget() async throws -> ModelServerTarget {
+        let passthrough = ModelServerTarget(requestModel: modelID.isEmpty ? nil : modelID, modelName: modelID.isEmpty ? nil : modelID)
+        let catalog: ModelServerCatalog
+        do {
+            catalog = try await ModelServerAPI.catalog(baseURL: baseURL, apiKey: apiKey)
+        } catch ModelTranscriptionError.malformedResponse {
+            // A server with no model list at all: nothing to learn, just send the page.
+            return passthrough
+        } catch ModelTranscriptionError.server(404, _) {
+            return passthrough
+        }
+
+        switch catalog.plan(for: modelID) {
+        case .use(let target):
+            ModelTranscriber.logger.info("Model server: using \(target.requestModel ?? "the server's default", privacy: .public), context \(target.contextLength.map(String.init) ?? "unknown", privacy: .public)")
+            return target
+        case .load(let model):
+            let requested = contextLength.map { min($0, model.maxContextLength ?? $0) }
+            ModelTranscriber.logger.info("Model server: loading \(model.id, privacy: .public) with context \(requested.map(String.init) ?? "default", privacy: .public)")
+            let instance = try await ModelServerAPI.load(model: model.id, contextLength: requested, baseURL: baseURL, apiKey: apiKey)
+            return ModelServerTarget(
+                requestModel: instance.id,
+                modelName: model.id,
+                contextLength: instance.contextLength,
+                canTurnReasoningOff: model.canTurnReasoningOff
+            )
+        }
+    }
+
+    // MARK: Transcribing
+
     func transcribe(_ image: CGImage, orientation: CGImagePropertyOrientation, prompt: String) async throws -> String {
-        guard let jpeg = ModelTranscriber.jpegForModel(image, orientation: orientation) else {
+        guard let jpeg = ModelTranscriber.jpegForModel(image, orientation: orientation, maxPixelSize: imageMaxPixelSize) else {
             throw ModelTranscriptionError.imageEncodingFailed
         }
-        let body = ChatRequest(
-            model: modelID.isEmpty ? nil : modelID,
-            messages: [
-                .init(role: "user", content: [
-                    .text(prompt),
-                    .imageURL("data:image/jpeg;base64," + jpeg.base64EncodedString())
-                ])
-            ],
-            temperature: 0,
-            maxTokens: Self.maxOutputTokens,
-            stream: true
-        )
+        let target = try await preparation.target { [self] in try await resolveTarget() }
+        if let name = target.modelName {
+            state.withLock { $0.modelName = name }
+        }
 
+        let started = ContinuousClock.now
+        let completion: Completion
+        do {
+            completion = try await complete(prompt: prompt, imageURL: "data:image/jpeg;base64," + jpeg.base64EncodedString(), target: target)
+        } catch let error as ModelTranscriptionError {
+            // The server refused: the model may have been unloaded since it was looked up. Look again for the next page.
+            if case .server = error { await preparation.invalidate() }
+            throw error
+        }
+
+        let seconds = (ContinuousClock.now - started) / .seconds(1)
+        let usage = completion.usage
+        ModelTranscriber.logger.info("Model server: page answered in \(seconds, format: .fixed(precision: 1)) s — finish \(completion.finishReason ?? "?", privacy: .public), prompt \(usage?.promptTokens ?? -1) tokens, answer \(usage?.completionTokens ?? -1), of which reasoning \(usage?.reasoningTokens ?? -1)")
+
+        let text = completion.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if completion.stoppedForRepetition {
+            throw ModelTranscriptionError.repeatingOutput
+        }
+        if completion.finishReason == "length" {
+            // Cut off by the output limit or by the context window. A partial page that looks whole is worse than Vision's complete one.
+            throw ModelTranscriptionError.outputLimitReached(whileReasoning: text.isEmpty && completion.reasoningCharacters > 0)
+        }
+        guard !text.isEmpty else { throw ModelTranscriptionError.emptyTranscript }
+        return text
+    }
+
+    /// One page's request. Sent first with the two fields beyond the basic dialect (`reasoning_effort`, `stream_options`); a server that rejects the request gets it again without them, and from then on only that form.
+    private func complete(prompt: String, imageURL: String, target: ModelServerTarget) async throws -> Completion {
+        func request(extended: Bool) -> ChatRequest {
+            ChatRequest(
+                model: target.requestModel,
+                messages: [.init(role: "user", content: [.text(prompt), .imageURL(imageURL)])],
+                temperature: 0,
+                maxTokens: maxOutputTokens,
+                stream: true,
+                streamOptions: extended ? .init(includeUsage: true) : nil,
+                // "none" is what turns thinking off (checked against LM Studio; `reasoning: "off"` and friends are ignored there). Not sent to a model LM Studio says can't switch it off.
+                reasoningEffort: extended && !allowsReasoning && target.canTurnReasoningOff != false ? "none" : nil
+            )
+        }
+
+        if !state.withLock({ $0.sendsPlainRequests }) {
+            do {
+                return try await send(request(extended: true))
+            } catch ModelTranscriptionError.server(400, let message) {
+                ModelTranscriber.logger.notice("Model server refused the request (\(message, privacy: .public)); retrying without reasoning_effort/stream_options")
+                let completion = try await send(request(extended: false))
+                state.withLock { $0.sendsPlainRequests = true }
+                return completion
+            }
+        }
+        return try await send(request(extended: false))
+    }
+
+    private func send(_ body: ChatRequest) async throws -> Completion {
         var request = URLRequest(url: Self.endpoint("chat/completions", base: baseURL))
         request.httpMethod = "POST"
         request.timeoutInterval = idleTimeout
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("text/event-stream, application/json", forHTTPHeaderField: "Accept")
         request.httpBody = try JSONEncoder().encode(body)
-        request = authorized(request)
+        if let apiKey, !apiKey.isEmpty {
+            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
 
-        let content: String
         do {
             let (bytes, response) = try await Self.session.bytes(for: request)
             guard let http = response as? HTTPURLResponse else { throw ModelTranscriptionError.malformedResponse }
@@ -283,22 +456,32 @@ nonisolated struct ModelServerTranscriber: PageTranscribing {
                 for try await byte in bytes.prefix(16_384) { data.append(byte) }
                 throw ModelTranscriptionError.server(status: http.statusCode, message: Self.errorMessage(from: data))
             }
-            content = try await Self.collect(bytes, contentType: http.value(forHTTPHeaderField: "Content-Type") ?? "")
+            return try await Self.collect(bytes, contentType: http.value(forHTTPHeaderField: "Content-Type") ?? "")
         } catch let error as URLError {
             throw Self.transcriptionError(for: error, address: baseURL.absoluteString)
         }
-
-        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { throw ModelTranscriptionError.emptyTranscript }
-        return trimmed
     }
 
-    /// Assembles the answer from a server-sent-event stream — or, when the server ignored `stream` and sent one JSON document, from that.
-    static func collect<Bytes: AsyncSequence & Sendable>(_ bytes: Bytes, contentType: String) async throws -> String where Bytes.Element == UInt8 {
-        var eventText = ""
+    /// What one request produced.
+    struct Completion: Sendable, Equatable {
+        /// The answer, without any reasoning the server reported separately.
+        var text = ""
+        /// How much the model thought (characters of `reasoning_content`), to tell "thought and wrote nothing" from "wrote nothing".
+        var reasoningCharacters = 0
+        /// The server's `finish_reason`: "stop", or "length" when the answer was cut off.
+        var finishReason: String?
+        var usage: Usage?
+        /// The stream was abandoned because the answer had turned into a loop.
+        var stoppedForRepetition = false
+    }
+
+    /// Assembles the answer from a server-sent-event stream — or, when the server ignored `stream` and sent one JSON document, from that. Stops reading (which stops the model) once the answer is plainly repeating itself.
+    static func collect<Bytes: AsyncSequence & Sendable>(_ bytes: Bytes, contentType: String) async throws -> Completion where Bytes.Element == UInt8 {
+        var completion = Completion()
         var raw = Data()
         var sawEvent = false
         var line = Data()
+        var checkedLength = 0
 
         func consume(_ lineData: Data) throws -> Bool {
             guard let text = String(data: lineData, encoding: .utf8) else { return false }
@@ -307,11 +490,24 @@ nonisolated struct ModelServerTranscriber: PageTranscribing {
             sawEvent = true
             let payload = trimmed.dropFirst(5).trimmingCharacters(in: .whitespaces)
             if payload == "[DONE]" { return true }
-            guard let data = payload.data(using: .utf8) else { return false }
-            if let chunk = try? JSONDecoder().decode(StreamChunk.self, from: data) {
-                if let delta = chunk.choices.first?.delta?.content { eventText += delta }
-            } else if let failure = try? JSONDecoder().decode(ErrorEnvelope.self, from: data) {
-                throw ModelTranscriptionError.server(status: 200, message: failure.error.message)
+            guard let data = payload.data(using: .utf8), let chunk = try? JSONDecoder().decode(StreamChunk.self, from: data) else { return false }
+            if let failure = chunk.error {
+                throw ModelTranscriptionError.server(status: 200, message: failure.message)
+            }
+            if let choice = chunk.choices?.first {
+                completion.text += choice.delta?.content ?? ""
+                completion.reasoningCharacters += (choice.delta?.reasoningContent ?? choice.delta?.reasoning ?? "").count
+                if let reason = choice.finishReason { completion.finishReason = reason }
+            }
+            if let usage = chunk.usage { completion.usage = usage }
+
+            // A loop only ever gets longer; look at the tail each time a few lines' worth has arrived.
+            if completion.text.utf8.count - checkedLength >= 256 {
+                checkedLength = completion.text.utf8.count
+                if ModelTranscriber.endsInRepetitionLoop(completion.text) {
+                    completion.stoppedForRepetition = true
+                    return true
+                }
             }
             return false
         }
@@ -320,29 +516,35 @@ nonisolated struct ModelServerTranscriber: PageTranscribing {
             try Task.checkCancellation()
             raw.append(byte)
             if byte == UInt8(ascii: "\n") {
-                if try consume(line) { return eventText }
+                if try consume(line) { return completion }
                 line.removeAll(keepingCapacity: true)
             } else if byte != UInt8(ascii: "\r") {
                 line.append(byte)
             }
         }
-        if !line.isEmpty, try consume(line) { return eventText }
-        if sawEvent { return eventText }
+        if !line.isEmpty, try consume(line) { return completion }
+        if sawEvent { return completion }
 
         // Not an event stream: a single chat-completion document.
-        if let response = try? JSONDecoder().decode(ChatResponse.self, from: raw), let content = response.choices.first?.message.content {
-            return content
-        }
-        if let failure = try? JSONDecoder().decode(ErrorEnvelope.self, from: raw) {
-            throw ModelTranscriptionError.server(status: 200, message: failure.error.message)
+        if let response = try? JSONDecoder().decode(ChatResponse.self, from: raw) {
+            if let failure = response.error {
+                throw ModelTranscriptionError.server(status: 200, message: failure.message)
+            }
+            if let choice = response.choices?.first {
+                completion.text = choice.message.content ?? ""
+                completion.reasoningCharacters = (choice.message.reasoningContent ?? choice.message.reasoning ?? "").count
+                completion.finishReason = choice.finishReason
+                completion.usage = response.usage
+                return completion
+            }
         }
         throw ModelTranscriptionError.malformedResponse
     }
 
-    /// `GET {base}/v1/models` → model identifiers, for the settings picker and the "Test Connection" button.
-    static func listModels(baseURL: URL, apiKey: String? = nil) async throws -> [String] {
+    /// `GET {base}/v1/models` → model identifiers. `ModelServerAPI.catalog` is what the app asks; this is its answer for a server without LM Studio's API.
+    static func listModels(baseURL: URL, apiKey: String? = nil, timeout: TimeInterval = 10) async throws -> [String] {
         var request = URLRequest(url: endpoint("models", base: baseURL))
-        request.timeoutInterval = 10
+        request.timeoutInterval = timeout
         if let apiKey, !apiKey.isEmpty { request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization") }
         do {
             let (data, response) = try await session.data(for: request)
@@ -404,41 +606,99 @@ nonisolated struct ModelServerTranscriber: PageTranscribing {
             let role: String
             let content: [Part]
         }
+        struct StreamOptions: Encodable {
+            let includeUsage: Bool
+            enum CodingKeys: String, CodingKey { case includeUsage = "include_usage" }
+        }
         let model: String?
         let messages: [Message]
         let temperature: Double
-        let maxTokens: Int
+        /// Left out of the request when `nil`.
+        let maxTokens: Int?
         let stream: Bool
+        /// Asks for token counts in the stream's last event.
+        let streamOptions: StreamOptions?
+        let reasoningEffort: String?
 
         enum CodingKeys: String, CodingKey {
             case model, messages, temperature, stream
             case maxTokens = "max_tokens"
+            case streamOptions = "stream_options"
+            case reasoningEffort = "reasoning_effort"
+        }
+    }
+
+    /// Token counts, as the server reports them at the end of an answer.
+    struct Usage: Decodable, Sendable, Equatable {
+        var promptTokens: Int?
+        var completionTokens: Int?
+        var reasoningTokens: Int?
+
+        init(promptTokens: Int? = nil, completionTokens: Int? = nil, reasoningTokens: Int? = nil) {
+            self.promptTokens = promptTokens
+            self.completionTokens = completionTokens
+            self.reasoningTokens = reasoningTokens
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            promptTokens = try container.decodeIfPresent(Int.self, forKey: .promptTokens)
+            completionTokens = try container.decodeIfPresent(Int.self, forKey: .completionTokens)
+            reasoningTokens = try? container.nestedContainer(keyedBy: DetailKeys.self, forKey: .details).decodeIfPresent(Int.self, forKey: .reasoningTokens)
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case promptTokens = "prompt_tokens"
+            case completionTokens = "completion_tokens"
+            case details = "completion_tokens_details"
+        }
+        enum DetailKeys: String, CodingKey { case reasoningTokens = "reasoning_tokens" }
+    }
+
+    struct Failure: Decodable { let message: String }
+
+    /// The parts of an answer both response shapes share: a streamed `delta` and a whole `message`. Reasoning arrives as `reasoning_content` (LM Studio, llama.cpp) or `reasoning` (Ollama).
+    struct AnswerPart: Decodable {
+        let content: String?
+        let reasoningContent: String?
+        let reasoning: String?
+
+        enum CodingKeys: String, CodingKey {
+            case content, reasoning
+            case reasoningContent = "reasoning_content"
         }
     }
 
     struct ChatResponse: Decodable {
         struct Choice: Decodable {
-            struct Message: Decodable {
-                let content: String?
+            let message: AnswerPart
+            let finishReason: String?
+            enum CodingKeys: String, CodingKey {
+                case message
+                case finishReason = "finish_reason"
             }
-            let message: Message
         }
-        let choices: [Choice]
+        let choices: [Choice]?
+        let usage: Usage?
+        let error: Failure?
     }
 
-    /// One `data:` event of a streamed completion.
+    /// One `data:` event of a streamed completion. The last one may carry only `usage`.
     struct StreamChunk: Decodable {
         struct Choice: Decodable {
-            struct Delta: Decodable {
-                let content: String?
+            let delta: AnswerPart?
+            let finishReason: String?
+            enum CodingKeys: String, CodingKey {
+                case delta
+                case finishReason = "finish_reason"
             }
-            let delta: Delta?
         }
-        let choices: [Choice]
+        let choices: [Choice]?
+        let usage: Usage?
+        let error: Failure?
     }
 
     struct ErrorEnvelope: Decodable {
-        struct Failure: Decodable { let message: String }
         let error: Failure
     }
 

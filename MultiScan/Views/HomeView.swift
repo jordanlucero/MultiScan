@@ -130,6 +130,8 @@ struct HomeView: View {
         }
         // `pipeline.progress` is read only for the announcement, so it lives in a modifier
         .modifier(OCRProgressAnnouncer())
+        // "Which model should read this?" — when Settings says to ask.
+        .engineChoiceAlert()
         // App-wide search: projects by name, pages by recognized text. The system `searchInApp` intent lands here with the field presented and populated.
         .searchable(
             text: $router.searchText,
@@ -188,6 +190,8 @@ struct HomeView: View {
 
     private func deleteDocument(_ document: Document) {
         let uuid = document.uuid
+        // A project that is still importing: stop the reading first (this is how an import is cancelled), then delete it in the same turn.
+        pipeline.cancelImport(of: document)
         modelContext.delete(document)
         do {
             try modelContext.save()
@@ -323,22 +327,21 @@ struct DocumentGridItem: View {
     private let pipeline = ProjectImportPipeline.shared
 
     var body: some View {
-        let isProcessing = pipeline.processingDocumentIDs.contains(document.persistentModelID)
+        // Only whether there is an import is read here; its progress is read inside the card's thumbnail, so a page being read doesn't re-evaluate the card.
+        let activity = pipeline.activity(for: document)
 
         DocumentCard(
             document: document,
-            isProcessing: isProcessing,
-            ocrProgress: isProcessing ? pipeline.progress : 0,
+            activity: activity,
             onOpen: { onSelect(document) },
             onDelete: { onDelete(document) },
             onOptimize: { onOptimize(document) }
         )
         .accessibilityElement(children: .combine)
         .accessibilityLabel(accessibilityLabel)
-        .accessibilityHint(isProcessing ? "Processing in progress" : "Activate to open project")
+        .accessibilityHint(activity != nil ? "Importing. Activate to open the pages that are ready." : "Activate to open project")
         .accessibilityAddTraits(.isButton)
         .accessibilityAction(.default) {
-            guard !isProcessing else { return }
             onSelect(document)
         }
     }

@@ -1,0 +1,415 @@
+//
+//  ImportProgressTests.swift
+//  MultiScanTests
+//
+//  The import as the user sees it happen: a project whose pages exist before they are read, are read one at a time, and can be added to while it is open — plus the pieces around it (the activity views read, the journal that lets an import resume, the cache wrap-up).
+//
+
+import Foundation
+import SwiftData
+import Testing
+@testable import MultiScan
+
+/// End to end through the real pipeline and real Vision, in the hosted app's in-memory store. Serialized: the pipeline, its job queue, and the Smart Separate setting are process-wide.
+@Suite("Importing page by page", .serialized)
+struct IncrementalImportTests {
+    private var pipeline: ProjectImportPipeline { .shared }
+    private var context: ModelContext { AppModelContainer.shared.mainContext }
+
+    /// Apple Vision, whatever the Debug OCR Engine setting on this Mac says.
+    private var vision: EngineChoice { EngineChoice(configuration: .default) }
+
+    private static func textScan(_ heading: String) -> Data {
+        Fixtures.jpegData(Fixtures.scanImage(width: 850, height: 1100, columns: [(x: 0.1, width: 0.8, heading: heading)]))
+    }
+
+    private static func blankScan() -> Data {
+        Fixtures.jpegData(Fixtures.scanImage(width: 850, height: 1100, columns: []))
+    }
+
+    private func project(named name: String) throws -> Document? {
+        try context.fetch(FetchDescriptor<Document>()).first { $0.name == name }
+    }
+
+    @Test("Deleting a project that is still importing stops the import and leaves nothing behind")
+    func deletingAnImportingProjectStopsItsImport() async throws {
+        let name = "Deleted mid-import \(UUID().uuidString.prefix(8))"
+        let images = (1...6).map { (data: Self.textScan("HEADING \($0)"), fileName: "\($0).jpg") }
+
+        var deleted = false
+        var pagesReadAfterDeletion = 0
+        await #expect(throws: CancellationError.self) {
+            _ = try await pipeline.createProject(named: name, images: images, engine: vision) { fraction in
+                if deleted {
+                    pagesReadAfterDeletion += 1
+                    return
+                }
+                guard fraction > 0, let document = try? project(named: name) else { return }
+                // What Home's Delete does once the first page has been read: stop the import, then delete, in one turn.
+                #expect(pipeline.isImporting(document))
+                pipeline.cancelImport(of: document)
+                #expect(!pipeline.isImporting(document))
+                context.delete(document)
+                try? context.save()
+                deleted = true
+            }
+        }
+
+        #expect(deleted)
+        // The five pages that were still waiting were never read, and the project did not come back.
+        #expect(pagesReadAfterDeletion == 0)
+        #expect(try project(named: name) == nil)
+
+        // The queue is not left holding the stopped job: the next import runs.
+        let nextName = "After a deleted import \(UUID().uuidString.prefix(8))"
+        let uuid = try await pipeline.createProject(named: nextName, images: [(data: Self.textScan("NEXT HEADING"), fileName: "next.jpg")], engine: vision)
+        let next = try #require(ProjectMaintenance.document(uuid: uuid, context: context))
+        defer {
+            context.delete(next)
+            try? context.save()
+        }
+        #expect(next.unwrappedPages.first?.plainText.contains("NEXT") == true)
+        #expect(!pipeline.isImporting(next))
+    }
+
+    @Test("Every page is in the project before any is read; each is read in turn; a blank page ends up 'empty'")
+    func pagesExistBeforeTheyAreRead() async throws {
+        let name = "Incremental \(UUID().uuidString.prefix(8))"
+        let images = [
+            (data: Self.textScan("FIRST HEADING"), fileName: "a.jpg"),
+            (data: Self.blankScan(), fileName: "b.jpg"),
+            (data: Self.textScan("THIRD HEADING"), fileName: "c.jpg"),
+        ]
+
+        // What the project looked like when the first page had just been read.
+        var pageCountAtFirstProgress: Int?
+        var pendingAtFirstProgress: Int?
+        var totalAtFirstProgress: Int?
+        var wasImportingAtFirstProgress = false
+
+        let uuid = try await pipeline.createProject(named: name, images: images, engine: vision) { fraction in
+            guard pageCountAtFirstProgress == nil, fraction > 0, let document = try? project(named: name) else { return }
+            pageCountAtFirstProgress = document.unwrappedPages.count
+            pendingAtFirstProgress = document.pendingPages.count
+            totalAtFirstProgress = document.totalPages
+            wasImportingAtFirstProgress = pipeline.isImporting(document)
+        }
+        let document = try #require(ProjectMaintenance.document(uuid: uuid, context: context))
+        defer {
+            context.delete(document)
+            try? context.save()
+        }
+
+        // While it ran: all three pages were there, two still waiting, and the page count was already right.
+        #expect(pageCountAtFirstProgress == 3)
+        #expect(pendingAtFirstProgress == 2)
+        #expect(totalAtFirstProgress == 3)
+        #expect(wasImportingAtFirstProgress)
+
+        // Afterwards: nothing is waiting, nothing is importing.
+        let pages = Fixtures.sortedPages(of: document)
+        #expect(pages.map(\.pageNumber) == [1, 2, 3])
+        #expect(pages.map(\.originalFileName) == ["a.jpg", "b.jpg", "c.jpg"])
+        #expect(pages.map(\.recognitionState) == [.recognized, .empty, .recognized])
+        #expect(pages[0].plainText.contains("FIRST"))
+        #expect(pages[1].plainText.isEmpty)
+        #expect(pages[2].plainText.contains("THIRD"))
+        #expect(pages.allSatisfy { $0.ocrEngine == "vision" })
+        #expect(pages.allSatisfy { $0.thumbnailData != nil })
+        #expect(pages.allSatisfy { $0.visionLayoutData != nil })
+        // Being read by the import is not "edited since import".
+        #expect(pages.allSatisfy { !$0.hasBeenEditedOrReviewed })
+        #expect(!pipeline.isImporting(document))
+        #expect(pipeline.activity(for: document) == nil)
+
+        // The export cache was built once at the end and matches the pages.
+        let cache = try #require(TextExportCacheService.loadFreshCache(from: document))
+        #expect(cache.pages.map(\.pageNumber) == [1, 2, 3])
+        #expect(cache.pages[0].plainText.contains("FIRST"))
+        #expect(document.cachedStorageBytes > 0)
+    }
+
+    @Test("While the engine is still being chosen, the project and its pages are already there")
+    func theProjectIsPreparedWhileTheEngineIsChosen() async throws {
+        let name = "Asking \(UUID().uuidString.prefix(8))"
+        var pagesWhenAnswered: Int?
+        var layoutsWhenAnswered = 0
+
+        // Stands in for the alert: "the user" answers only once both pages are in the project and Apple Vision has read a layout.
+        let engine = EngineChoice(asking: {
+            for _ in 0..<500 {
+                if let document = try? project(named: name),
+                   document.unwrappedPages.count == 2,
+                   document.unwrappedPages.contains(where: { $0.visionLayoutData != nil }) { break }
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            let document = try? project(named: name)
+            pagesWhenAnswered = document?.unwrappedPages.count
+            layoutsWhenAnswered = document?.unwrappedPages.filter { $0.visionLayoutData != nil }.count ?? 0
+            #expect(document?.pendingPages.count == 2) // no text is written before the answer
+            return .default
+        })
+
+        let uuid = try await pipeline.createProject(
+            named: name,
+            images: [(data: Self.textScan("ASKED FIRST"), fileName: "a.jpg"), (data: Self.textScan("ASKED SECOND"), fileName: "b.jpg")],
+            engine: engine
+        )
+        let document = try #require(ProjectMaintenance.document(uuid: uuid, context: context))
+        defer {
+            context.delete(document)
+            try? context.save()
+        }
+
+        #expect(pagesWhenAnswered == 2)
+        #expect(layoutsWhenAnswered >= 1)
+        #expect(engine.resolved == .default)
+        let pages = Fixtures.sortedPages(of: document)
+        #expect(pages.allSatisfy { $0.recognitionState == .recognized && $0.ocrEngine == "vision" })
+        #expect(pages[0].plainText.contains("FIRST") && pages[1].plainText.contains("SECOND"))
+    }
+
+    @Test("Pages added to a project go where they were asked for, and the pages already there keep their text")
+    func addedPagesAreInsertedInPlace() async throws {
+        let document = Fixtures.makeProject(named: "Adding \(UUID().uuidString.prefix(8))", texts: ["old one", "old two"], in: context)
+        defer {
+            context.delete(document)
+            try? context.save()
+        }
+        let oldPages = Fixtures.sortedPages(of: document)
+
+        let result = try await pipeline.addPages(
+            to: document,
+            images: [
+                (data: Self.textScan("NEWPAGE ALPHA"), fileName: "new-1.jpg"),
+                (data: Self.textScan("NEWPAGE BETA"), fileName: "new-2.jpg"),
+            ],
+            insertAfter: 1,
+            in: context,
+            engine: vision
+        )
+
+        #expect(result.firstNewPageNumber == 2)
+        #expect(!result.isAppend)
+
+        let pages = Fixtures.sortedPages(of: document)
+        #expect(pages.map(\.pageNumber) == [1, 2, 3, 4])
+        #expect(pages.map(\.originalFileName) == ["page-1.jpg", "new-1.jpg", "new-2.jpg", "page-2.jpg"])
+        #expect(pages[0] === oldPages[0])
+        #expect(pages[3] === oldPages[1])
+        #expect(pages[3].plainText == "old two")
+        #expect(pages[1].plainText.contains("ALPHA"))
+        #expect(pages[2].plainText.contains("BETA"))
+        #expect(pages.allSatisfy { $0.recognitionState == .recognized })
+        #expect(document.totalPages == 4)
+
+        // The cache followed: old entries moved, new ones added, all of it fresh.
+        let cache = try #require(TextExportCacheService.loadFreshCache(from: document))
+        #expect(cache.pages.map(\.plainText)[0] == "old one")
+        #expect(cache.pages.map(\.plainText)[3] == "old two")
+        #expect(cache.pages[1].plainText.contains("ALPHA"))
+    }
+
+    @Test("With Smart Separate on, a two-page scan becomes two pages that share one stored scan")
+    func aSpreadIsSeparatedAsItIsRead() async throws {
+        let settings = OCREngineSettings.shared
+        let wasEnabled = settings.smartSeparateEnabled
+        settings.smartSeparateEnabled = true
+        defer { settings.smartSeparateEnabled = wasEnabled }
+
+        let name = "Spread \(UUID().uuidString.prefix(8))"
+        let uuid = try await pipeline.createProject(
+            named: name,
+            images: [
+                (data: Fixtures.jpegData(Fixtures.spreadImage()), fileName: "spread.jpg"),
+                (data: Self.textScan("AFTERWARD"), fileName: "single.jpg"),
+            ],
+            engine: vision
+        )
+        let document = try #require(ProjectMaintenance.document(uuid: uuid, context: context))
+        defer {
+            context.delete(document)
+            try? context.save()
+        }
+
+        let pages = Fixtures.sortedPages(of: document)
+        #expect(pages.count == 3)
+        #expect(document.totalPages == 3)
+        #expect(pages.map(\.splitPosition) == [1, 2, 0])
+        #expect(pages[0].plainText.contains("LEFTSIDE"))
+        #expect(!pages[0].plainText.contains("RIGHTSIDE"))
+        #expect(pages[1].plainText.contains("RIGHTSIDE"))
+        #expect(pages[2].plainText.contains("AFTERWARD"))
+
+        // One scan, stored once, shown by both pages; the single page keeps its own image.
+        #expect(document.unwrappedSharedScans.count == 1)
+        #expect(pages[0].sharedScan === pages[1].sharedScan)
+        #expect(pages[0].imageData == nil && pages[1].imageData == nil)
+        #expect(pages[0].imageCrop != nil && pages[1].imageCrop != nil)
+        #expect(pages[2].sharedScan == nil && pages[2].imageData != nil)
+        #expect(pages.allSatisfy { $0.recognitionState == .recognized })
+        #expect(TextExportCacheService.loadFreshCache(from: document)?.pages.count == 3)
+    }
+}
+
+@Suite("Import activity")
+struct ImportActivityTests {
+    let container = Fixtures.container()
+
+    @Test func aWaitingPageSaysWhetherItIsBeingReadQueuedOrLeftOver() throws {
+        let context = container.mainContext
+        let document = Document(name: "Activity", totalPages: 4)
+        context.insert(document)
+        let read = Page(pageNumber: 1, text: "done", imageData: nil)
+        let waiting = (2...4).map { Page(pending: $0, imageData: nil, originalFileName: nil) }
+        for page in [read] + waiting {
+            page.document = document
+            document.pages?.append(page)
+        }
+        try context.save()
+
+        let activity = ImportActivity(
+            documentID: document.persistentModelID,
+            isNewProject: true,
+            phase: .reading,
+            queuedPageIDs: [waiting[0].persistentModelID, waiting[1].persistentModelID],
+            currentPageID: waiting[0].persistentModelID,
+            completedCount: 1,
+            totalCount: 4
+        )
+
+        #expect(activity.status(of: read) == nil)
+        #expect(activity.status(of: waiting[0]) == .reading)
+        #expect(activity.status(of: waiting[1]) == .queued)
+        // Not in this import's queue: another device's page, or one an interrupted import left behind.
+        #expect(activity.status(of: waiting[2]) == .waiting)
+        #expect(ImportActivity.status(of: waiting[0], in: nil) == .waiting)
+        #expect(activity.fraction == 0.25)
+        #expect(document.pendingPages.count == 3)
+    }
+
+    @Test func aPendingPageHasNoTextAndBecomesRecognizedWhenWrittenInto() {
+        let page = Page(pending: 1, imageData: nil, originalFileName: "scan.jpg")
+        #expect(page.recognitionState == .pending)
+        #expect(page.attributedText.length == 0)
+        #expect(page.plainText.isEmpty)
+
+        // A page found empty leaves that state as soon as something is put on it — and only then.
+        page.recognitionState = .empty
+        page.attributedText = NSAttributedString(string: "")
+        #expect(page.recognitionState == .empty)
+        page.attributedText = NSAttributedString(string: "typed")
+        #expect(page.recognitionState == .recognized)
+        // Emptied by hand afterwards, it stays an (empty) editor.
+        page.attributedText = NSAttributedString(string: "")
+        #expect(page.recognitionState == .recognized)
+    }
+
+    @Test func anEngineChoiceAsksOnceAndRemembersTheAnswer() async {
+        var server = OCREngineConfiguration.default
+        server.kind = .modelServer
+        server.serverModelID = "chosen-model"
+
+        // Decided up front: nothing is asked.
+        let decided = EngineChoice(configuration: server)
+        #expect(decided.resolved == server)
+        #expect(await decided.value() == server)
+
+        var timesAsked = 0
+        let asked = EngineChoice(asking: {
+            timesAsked += 1
+            return server
+        })
+        #expect(asked.resolved == nil)
+        asked.begin()
+        asked.begin()
+        #expect(await asked.value() == server)
+        #expect(await asked.value() == server)
+        #expect(asked.resolved == server)
+        #expect(timesAsked == 1)
+    }
+
+    @Test func theJournalRemembersHowAnImportWasBeingRead() {
+        let defaults = Fixtures.defaults("ImportJournal")
+        let first = UUID()
+        let second = UUID()
+
+        var server = OCREngineConfiguration.default
+        server.kind = .modelServer
+        server.serverModelID = "some-model"
+        ImportJournal.set(ImportJournal.Entry(configuration: .default, smartSeparate: true, optimize: false, isNewProject: true, placeholderName: "Import today"), for: first, in: defaults)
+        ImportJournal.set(ImportJournal.Entry(configuration: .default, smartSeparate: false, optimize: true, isNewProject: false, placeholderName: nil), for: second, in: defaults)
+        ImportJournal.updateEngine(server, for: second, in: defaults)
+
+        // A launch that picks the import up again counts itself; the count survives the engine being recorded.
+        var resumed = ImportJournal.load(from: defaults)[first]!
+        #expect(resumed.resumeCount == nil)
+        resumed.resumeCount = 1
+        ImportJournal.set(resumed, for: first, in: defaults)
+        ImportJournal.updateEngine(.default, for: first, in: defaults)
+        #expect(ImportJournal.load(from: defaults)[first]?.resumeCount == 1)
+
+        let journal = ImportJournal.load(from: defaults)
+        #expect(journal.count == 2)
+        #expect(journal[first]?.engineKind == OCREngineKind.vision.rawValue)
+        #expect(journal[first]?.smartSeparate == true)
+        #expect(journal[first]?.placeholderName == "Import today")
+        #expect(journal[second]?.engineKind == OCREngineKind.modelServer.rawValue)
+        #expect(journal[second]?.serverModelID == "some-model")
+        #expect(journal[second]?.isNewProject == false)
+
+        ImportJournal.remove(first, from: defaults)
+        ImportJournal.remove(second, from: defaults)
+        #expect(ImportJournal.load(from: defaults).isEmpty)
+    }
+}
+
+@Suite("Export cache during an import")
+struct ExportCacheReconcileTests {
+    let container = Fixtures.container()
+
+    @Test func shiftingMakesRoomWithoutAddingEntries() throws {
+        let document = Fixtures.makeProject(texts: ["one", "two", "three"], in: container.mainContext)
+
+        TextExportCacheService.shiftEntries(from: 2, by: 2, in: document)
+
+        let cache = try #require(TextExportCacheService.loadCache(from: document))
+        #expect(cache.pages.map(\.pageNumber) == [1, 4, 5])
+        #expect(cache.pages.map(\.plainText) == ["one", "two", "three"])
+    }
+
+    @Test func reconcileKeepsWhatMatchesFillsInWhatIsKnownAndLeavesOutPagesStillWaiting() throws {
+        let context = container.mainContext
+        let document = Fixtures.makeProject(texts: ["one", "two"], in: context)
+        let existing = try #require(TextExportCacheService.loadCache(from: document))
+
+        // An import adds two pages at the end: one read, one still waiting.
+        let added = Page(pageNumber: 3, text: "three", imageData: nil, originalFileName: "page-3.jpg")
+        let waiting = Page(pending: 4, imageData: nil, originalFileName: "page-4.jpg")
+        for page in [added, waiting] {
+            page.document = document
+            document.pages?.append(page)
+        }
+        try context.save()
+
+        let known = [added.persistentModelID: PageCacheEntry(from: added)]
+        TextExportCacheService.reconcile(document, known: known)
+
+        var cache = try #require(TextExportCacheService.loadCache(from: document))
+        #expect(cache.pages.map(\.pageNumber) == [1, 2, 3])
+        #expect(cache.pages.map(\.plainText) == ["one", "two", "three"])
+        // Untouched entries are the same bytes as before.
+        #expect(cache.pages[0].rtfData == existing.pages[0].rtfData)
+        // A page is still waiting, so the cache is not mistaken for complete.
+        #expect(TextExportCacheService.loadFreshCache(from: document) == nil)
+
+        // Once the last page has been read, the same call completes it — and an entry that no longer matches its page (edited meanwhile) is rebuilt from the page.
+        waiting.attributedText = NSAttributedString(string: "four", attributes: [.font: PageTextStyle.storageFont])
+        waiting.recognitionState = .recognized
+        Fixtures.sortedPages(of: document)[0].attributedText = NSAttributedString(string: "one, edited", attributes: [.font: PageTextStyle.storageFont])
+        TextExportCacheService.reconcile(document)
+
+        cache = try #require(TextExportCacheService.loadFreshCache(from: document))
+        #expect(cache.pages.map(\.plainText) == ["one, edited", "two", "three", "four"])
+    }
+}

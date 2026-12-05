@@ -101,6 +101,9 @@ nonisolated final class Page {
     /// Artwork / illustration captures cropped from this page's image and placed inline in its text. Cascade: deleting the page deletes its captures.
     @Relationship(deleteRule: .cascade) var captures: [PageCapture]? = []
 
+    /// Where the page's text stands (`PageRecognitionState`'s raw value): 0 = the page has been read (every page from before this field existed), 1 = it is still waiting to be read, 2 = it was read and no text was found. Use `recognitionState`.
+    var recognitionStateRaw: Int = 0
+
     #Index<Page>([\.uuid])
 
     /// Rich text accessor that encodes/decodes `richTextData` via RichTextArchiver.
@@ -114,6 +117,8 @@ nonisolated final class Page {
         set {
             richTextData = RichTextArchiver.richTextData(from: newValue)
             plainText = InlineAttachments.searchablePlainText(of: newValue)
+            // Anything written into a page that was found empty (an illustration captured on it, say) ends the "No text" state.
+            if recognitionState == .empty, newValue.length > 0 { recognitionState = .recognized }
             let now = Date()
             lastModified = now
             plainTextUpdatedAt = now
@@ -157,6 +162,29 @@ nonisolated final class Page {
         self.richTextData = richTextData ?? RichTextArchiver.rtfData(
             from: NSAttributedString(string: text, attributes: [.font: PageTextStyle.storageFont])
         )
+    }
+
+    /// A page that is part of the project but hasn't been read yet: it has its image, no text. Created by the import pipeline, which reads these one after another (`ProjectImportPipeline`).
+    init(pending pageNumber: Int, imageData: Data?, originalFileName: String?, thumbnailData: Data? = nil) {
+        self.pageNumber = pageNumber
+        self.imageData = imageData
+        self.originalFileName = originalFileName
+        self.thumbnailData = thumbnailData
+        let now = Date()
+        self.createdAt = now
+        self.lastModified = now
+        self.uuid = UUID()
+        self.plainText = ""
+        self.plainTextUpdatedAt = now
+        self.captures = []
+        self.richTextData = nil
+        self.recognitionStateRaw = PageRecognitionState.pending.rawValue
+    }
+
+    /// Where the page's text stands — see `PageRecognitionState`.
+    var recognitionState: PageRecognitionState {
+        get { PageRecognitionState(rawValue: recognitionStateRaw) ?? .recognized }
+        set { recognitionStateRaw = newValue.rawValue }
     }
 
     /// Decode stored legacy bounding boxes (1.x/2.0 imports). New imports use `visionLayout`.
@@ -228,11 +256,29 @@ nonisolated final class Page {
 
     /// The number printed on the physical page, per the project's numbering settings (`PageNumbering`), e.g. "iv" for front matter or "17" once counting starts. `nil` when the project hasn't configured printed numbering.
     ///
-    /// Resolves the whole plan on every call (it has to find where each range's anchor page currently sits). Fine for one page; anything drawing many pages — the sidebar, the page grid, export — asks `Document.printedPageLabels()` once instead.
+    /// Resolves the whole plan on every call (it has to find where each range's anchor page currently sits). Fine for one page; anything drawing many pages — the sidebar, the page grid, export — asks `Document.pageLabels()` once instead.
     var printedPageLabel: String? {
         guard let document else { return nil }
         return PageNumbering.printedLabel(forProjectPage: pageNumber, in: document)
     }
+
+    /// How this page is named on screen — its printed number when the project has numbering, its place in the project otherwise. Resolves the whole plan (see `printedPageLabel`); lists ask `Document.pageLabels()` once.
+    var displayLabel: PageDisplayLabel {
+        guard let document else { return .plain(number: pageNumber, total: pageNumber) }
+        return document.pageLabels()[pageNumber]
+    }
+}
+
+/// Where a page's text stands.
+///
+/// Stored as `Page.recognitionStateRaw`. `pending` says only that the page hasn't been read — whether something is reading it *right now* is the import pipeline's runtime state (`ImportActivity`), because a page can also be left pending by an import that was interrupted, or arrive pending from another device that is still importing.
+nonisolated enum PageRecognitionState: Int, Sendable {
+    /// The page has been read and has text (or had it; a page the user emptied by hand stays here).
+    case recognized = 0
+    /// The page is waiting to be read: it shows its image, and the text panel shows progress instead of an editor.
+    case pending = 1
+    /// The page was read and no text was found. The text panel offers to add some instead of showing an empty editor.
+    case empty = 2
 }
 
 @Model
@@ -312,9 +358,23 @@ nonisolated final class Document {
 
     /// Printed label for every numbered page, keyed by project page number — one resolution of the plan for callers that draw many pages. Empty when printed numbering is off.
     func printedPageLabels() -> [Int: String] {
+        pageLabels().printed
+    }
+
+    /// Every page's on-screen name, resolved once: what the sidebar, the page grid, the text panel header, the page menus, and export all show. See `PageDisplayLabel`.
+    func pageLabels() -> PageLabels {
         let pages = sortedPages
-        guard let plan = PrintedNumberingPlan.decode(printedNumberingData, pages: pages) else { return [:] }
-        return plan.resolved(against: pages).labels(pageCount: pages.count)
+        // "of N" is the size of the project, which can be ahead of the pages that are here: an import puts its pages in a few at a time, and a project syncing down arrives page by page. Counting only what has arrived made the header read "Page 3 of 192" in a 300-page import.
+        let total = max(totalPages, pages.count)
+        guard let plan = PrintedNumberingPlan.decode(printedNumberingData, pages: pages) else {
+            return PageLabels(total: total, isNumbered: false, printed: [:])
+        }
+        return PageLabels(total: total, isNumbered: true, printed: plan.resolved(against: pages).labels(pageCount: pages.count))
+    }
+
+    /// Pages that are still waiting to be read.
+    var pendingPages: [Page] {
+        unwrappedPages.filter { $0.recognitionState == .pending }
     }
 
     /// Non-optional shared scans for convenient read access.
@@ -357,28 +417,13 @@ nonisolated final class Document {
         ByteCountFormatter.string(fromByteCount: cachedStorageBytes, countStyle: .file)
     }
 
-    /// Recalculates and updates the cached storage size
+    /// Recounts the cached storage size from every page.
+    ///
+    /// **Expensive: this reads every page's full-size image from external storage, on the calling actor.** It is for operations that have touched every image anyway (Optimize Images). A change to one page — deleting it, separating or rejoining it, adding or removing a capture — must use `adjustStorageSize(by:)` with `Page.storageBytes` instead: recounting after deleting one page of a 300-page project used to load 300 images on the main actor.
     func recalculateStorageSize() {
         var totalBytes: Int64 = 0
         for page in unwrappedPages {
-            if let imageData = page.imageData {
-                totalBytes += Int64(imageData.count)
-            }
-            if let thumbnailData = page.thumbnailData {
-                totalBytes += Int64(thumbnailData.count)
-            }
-            if let richTextData = page.richTextData {
-                totalBytes += Int64(richTextData.count)
-            }
-            if let boundingBoxesData = page.boundingBoxesData {
-                totalBytes += Int64(boundingBoxesData.count)
-            }
-            if let visionLayoutData = page.visionLayoutData {
-                totalBytes += Int64(visionLayoutData.count)
-            }
-            for capture in page.unwrappedCaptures {
-                totalBytes += Int64(capture.imageData?.count ?? 0) + Int64(capture.thumbnailData?.count ?? 0)
-            }
+            totalBytes += page.storageBytes
         }
         // A separated scan is stored once, however many pages show it.
         for scan in unwrappedSharedScans {
@@ -388,6 +433,33 @@ nonisolated final class Document {
             totalBytes += Int64(textExportCache.count)
         }
         cachedStorageBytes = totalBytes
+    }
+
+    /// Moves the cached storage size by what was just added (positive) or removed (negative).
+    func adjustStorageSize(by delta: Int64) {
+        cachedStorageBytes = max(0, cachedStorageBytes + delta)
+    }
+}
+
+nonisolated extension Page {
+    /// What this page contributes to its project's storage figure: its own image, thumbnail, text, layout, and captures. A shared scan is not included — it belongs to the project, however many pages show it. Reads this page's blobs (one image), not the project's.
+    var storageBytes: Int64 {
+        var bytes = Int64(imageData?.count ?? 0)
+        bytes += Int64(thumbnailData?.count ?? 0)
+        bytes += Int64(richTextData?.count ?? 0)
+        bytes += Int64(boundingBoxesData?.count ?? 0)
+        bytes += Int64(visionLayoutData?.count ?? 0)
+        for capture in unwrappedCaptures {
+            bytes += capture.storageBytes
+        }
+        return bytes
+    }
+}
+
+nonisolated extension PageCapture {
+    /// The capture's pixels and thumbnail.
+    var storageBytes: Int64 {
+        Int64(imageData?.count ?? 0) + Int64(thumbnailData?.count ?? 0)
     }
 }
 

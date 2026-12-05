@@ -103,6 +103,15 @@ nonisolated struct OCREngineConfiguration: Equatable, Sendable {
     var serverModelID: String
     var serverAPIKey: String?
 
+    /// Model server: the context window to load the model with **when MultiScan loads it** (LM Studio only; `nil` = the server's default). A model the server already has loaded keeps its window — see `ModelServerCatalog.swift`.
+    var serverContextLength: Int? = ModelServerTranscriber.defaultContextLength
+    /// Model server: the most tokens one page's answer may run to (`nil` = no limit of MultiScan's).
+    var serverMaxOutputTokens: Int? = ModelServerTranscriber.defaultMaxOutputTokens
+    /// Model server: let a reasoning model think before answering. Off by default — thinking costs minutes a page and can use up the whole answer.
+    var serverAllowsReasoning = false
+    /// Model server: the longest side of the page image sent to the model, in pixels.
+    var serverImageMaxPixelSize = ModelServerTranscriber.defaultImageMaxPixelSize
+
     /// The instruction sent to transformer engines. Users can tune it in the debug pane; the default asks for faithful markdown.
     var transcriptionPrompt: String
 
@@ -122,7 +131,7 @@ nonisolated struct OCREngineConfiguration: Equatable, Sendable {
         serverModelID: "",
         serverAPIKey: nil,
         transcriptionPrompt: defaultPrompt,
-        transformerTimeout: 120
+        transformerTimeout: 1000
     )
 
     /// Whether a transformer engine is selected *and* configured well enough to try.
@@ -148,6 +157,14 @@ final class OCREngineSettings {
     private static let serverModelIDKey = "ocrLMStudioModelID"
     private static let promptKey = "ocrTranscriptionPrompt"
     private static let timeoutKey = "ocrTransformerTimeout"
+    private static let asksEachImportKey = "ocrAsksEachImport"
+    private static let serverContextLengthKey = "ocrServerContextLength"
+    private static let serverMaxOutputTokensKey = "ocrServerMaxOutputTokens"
+    private static let serverAllowsReasoningKey = "ocrServerAllowsReasoning"
+    private static let serverImageMaxPixelSizeKey = "ocrServerImageMaxPixelSize"
+
+    /// The image sizes offered in Settings (longest side, pixels).
+    static let imageSizeChoices = [1024, 1536, 2048, 3072]
 
     private let defaults: UserDefaults
 
@@ -157,6 +174,11 @@ final class OCREngineSettings {
 
     var smartSeparateEnabled: Bool {
         didSet { defaults.set(smartSeparateEnabled, forKey: Self.smartSeparateKey) }
+    }
+
+    /// Ask which model should read the pages each time something is imported, instead of using `kind`. Only has an effect where there is more than one engine to choose from (`engineOptions()`).
+    var asksEachImport: Bool {
+        didSet { defaults.set(asksEachImport, forKey: Self.asksEachImportKey) }
     }
 
     /// Stored as a bookmark-free path string; the folder lives in the app's own container (Application Support/Models) so no security scope is needed.
@@ -178,6 +200,24 @@ final class OCREngineSettings {
             guard persistsAPIKey, serverAPIKey != oldValue else { return }
             ModelServerCredentialStore.save(serverAPIKey)
         }
+    }
+
+    /// The context window MultiScan asks for when it loads the server's model, in tokens. **0 = the server's default.** Has no effect on a model that is already loaded.
+    var serverContextLength: Int {
+        didSet { defaults.set(max(0, serverContextLength), forKey: Self.serverContextLengthKey) }
+    }
+
+    /// The most tokens one page's answer may run to. **0 = no limit.**
+    var serverMaxOutputTokens: Int {
+        didSet { defaults.set(max(0, serverMaxOutputTokens), forKey: Self.serverMaxOutputTokensKey) }
+    }
+
+    var serverAllowsReasoning: Bool {
+        didSet { defaults.set(serverAllowsReasoning, forKey: Self.serverAllowsReasoningKey) }
+    }
+
+    var serverImageMaxPixelSize: Int {
+        didSet { defaults.set(serverImageMaxPixelSize, forKey: Self.serverImageMaxPixelSizeKey) }
     }
 
     /// Only the instance backed by `UserDefaults.standard` touches the keychain; test instances keep the key in memory.
@@ -212,6 +252,10 @@ final class OCREngineSettings {
             serverBaseURL: serverBaseURL,
             serverModelID: serverModelID,
             serverAPIKey: serverAPIKey.isEmpty ? nil : serverAPIKey,
+            serverContextLength: serverContextLength > 0 ? serverContextLength : nil,
+            serverMaxOutputTokens: serverMaxOutputTokens > 0 ? serverMaxOutputTokens : nil,
+            serverAllowsReasoning: serverAllowsReasoning,
+            serverImageMaxPixelSize: serverImageMaxPixelSize,
             transcriptionPrompt: transcriptionPrompt,
             transformerTimeout: transformerTimeout
         )
@@ -223,11 +267,18 @@ final class OCREngineSettings {
         let fallback = OCREngineConfiguration.default
         kind = defaults.string(forKey: Self.kindKey).flatMap(OCREngineKind.init(storedValue:)) ?? fallback.kind
         smartSeparateEnabled = defaults.object(forKey: Self.smartSeparateKey) == nil ? fallback.smartSeparateEnabled : defaults.bool(forKey: Self.smartSeparateKey)
+        asksEachImport = defaults.bool(forKey: Self.asksEachImportKey)
         coreAIModelURL = defaults.string(forKey: Self.coreAIModelURLKey).map { URL(fileURLWithPath: $0) }
         serverBaseURL = defaults.string(forKey: Self.serverBaseURLKey).flatMap(URL.init(string:)) ?? fallback.serverBaseURL
         serverModelID = defaults.string(forKey: Self.serverModelIDKey) ?? fallback.serverModelID
         persistsAPIKey = defaults === UserDefaults.standard
         serverAPIKey = persistsAPIKey ? (ModelServerCredentialStore.load() ?? "") : ""
+        // Absent = never set → the default; a stored 0 is the user's "server default" / "no limit".
+        serverContextLength = (defaults.object(forKey: Self.serverContextLengthKey) as? Int) ?? ModelServerTranscriber.defaultContextLength
+        serverMaxOutputTokens = (defaults.object(forKey: Self.serverMaxOutputTokensKey) as? Int) ?? ModelServerTranscriber.defaultMaxOutputTokens
+        serverAllowsReasoning = defaults.bool(forKey: Self.serverAllowsReasoningKey)
+        let storedImageSize = defaults.integer(forKey: Self.serverImageMaxPixelSizeKey)
+        serverImageMaxPixelSize = storedImageSize > 0 ? storedImageSize : ModelServerTranscriber.defaultImageMaxPixelSize
         transcriptionPrompt = defaults.string(forKey: Self.promptKey) ?? fallback.transcriptionPrompt
         let storedTimeout = defaults.double(forKey: Self.timeoutKey)
         transformerTimeout = storedTimeout > 0 ? storedTimeout : fallback.transformerTimeout
@@ -235,5 +286,75 @@ final class OCREngineSettings {
 
     func resetPrompt() {
         transcriptionPrompt = OCREngineConfiguration.defaultPrompt
+    }
+
+    // MARK: Choosing an engine per import
+
+    /// Whether imports should stop to ask which model to use. Release builds have Apple Vision only, so there is nothing to ask.
+    var shouldAskEachImport: Bool {
+        #if DEBUG
+        asksEachImport
+        #else
+        false
+        #endif
+    }
+
+    /// The engines an import could use right now, Apple Vision first: the on-device model when one is installed, and the models the configured server reports (asked with a short timeout — a server that isn't running simply contributes nothing; embedding models and models the server says can't read images are left out).
+    ///
+    /// TODO: Revisit the cap on server models. An alert has room for a handful of buttons, so only the first `maximumServerModels` are offered (the configured model always among them); a server with a long list needs a real picker.
+    func engineOptions() async -> [OCREngineOption] {
+        var base = configuration
+        base.kind = .vision
+        var options = [OCREngineOption(title: String(localized: OCREngineKind.vision.label), configuration: base)]
+
+        #if DEBUG
+        if OCREngineKind.availableOnThisPlatform.contains(.coreAI), let modelURL = coreAIModelURL {
+            var onDevice = base
+            onDevice.kind = .coreAI
+            options.append(OCREngineOption(title: modelURL.lastPathComponent, configuration: onDevice))
+        }
+
+        if OCREngineKind.availableOnThisPlatform.contains(.modelServer) {
+            let catalog = try? await ModelServerAPI.catalog(baseURL: serverBaseURL, apiKey: serverAPIKey, timeout: 3)
+            // Models that can read a page (no embedding models), loaded ones first; the model chosen in Settings leads when the server still has it.
+            let listed = catalog?.transcriptionModels.map(\.id) ?? []
+            var models = listed.filter { $0 == serverModelID } + listed.filter { $0 != serverModelID }
+            models = Array(models.prefix(Self.maximumServerModels))
+            for model in models {
+                var server = base
+                server.kind = .modelServer
+                server.serverModelID = model
+                options.append(OCREngineOption(title: model, configuration: server))
+            }
+        }
+        #endif
+        return options
+    }
+
+    static let maximumServerModels = 3
+}
+
+/// One engine an import can be read with, as offered when MultiScan asks ("Apple Vision", an on-device model, a model on the server).
+nonisolated struct OCREngineOption: Identifiable, Sendable, Equatable {
+    let id: UUID
+    /// What the button says: the engine's name, or the model's.
+    let title: String
+    let configuration: OCREngineConfiguration
+
+    init(id: UUID = UUID(), title: String, configuration: OCREngineConfiguration) {
+        self.id = id
+        self.title = title
+        self.configuration = configuration
+    }
+}
+
+extension OCREngineConfiguration {
+    /// What to call the engine while it is working ("Using Apple Vision", "Using qwen3-vl").
+    var engineDisplayName: String {
+        switch kind {
+        case .vision: String(localized: OCREngineKind.vision.label)
+        case .coreAI: coreAIModelURL?.lastPathComponent ?? String(localized: OCREngineKind.coreAI.label)
+        case .modelServer: serverModelID.isEmpty ? String(localized: OCREngineKind.modelServer.label) : serverModelID
+        }
     }
 }

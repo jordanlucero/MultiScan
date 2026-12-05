@@ -46,8 +46,18 @@ struct ContentView: View {
             dismissDocument()
             router.wantsHome = false
         }
+        .onChange(of: router.closeRequest) { _, uuid in
+            guard let uuid else { return }
+            // No animation: the project is deleted a moment from now.
+            if selectedDocument?.uuid == uuid { selectedDocument = nil }
+            router.closeRequest = nil
+        }
         // Share sheet: pick up files the share extension staged. This view only exists when the store is usable, so the recovery screen never imports.
-        .task { sharedImports.start() }
+        .task {
+            sharedImports.start()
+            // Lets Home say which projects are still coming down from iCloud.
+            CloudSyncMonitor.shared.start()
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { sharedImports.drain() }
         }

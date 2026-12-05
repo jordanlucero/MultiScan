@@ -42,8 +42,35 @@ final class NavigationState {
         self.navigationSettings = settings
     }
 
-    /// Updated whenever navigation changes
-    private(set) var currentPageNumber: Int?
+    /// The page navigation points at (updated whenever navigation changes). `currentPageNumber` is this, except while the Import Status view is showing.
+    private var selectedPageNumber: Int?
+
+    /// Identity of the page navigation points at. Navigation itself goes by page number, so when an import inserts pages *before* this one (or Smart Separate splits a scan), `pagesDidChange()` uses it to find the page again at its new number.
+    @ObservationIgnored private var trackedPageID: PersistentIdentifier?
+
+    /// The page on screen, or `nil` when none is — no project, an empty one, or the Import Status view is showing in the pages' place.
+    var currentPageNumber: Int? {
+        showsImportStatus ? nil : selectedPageNumber
+    }
+
+    // MARK: - Import status
+
+    /// Whether the Import Status view is showing instead of a page. Only offered while the project is being imported into; choosing a page (or the import finishing) leaves it.
+    private(set) var showsImportStatus = false
+
+    func showImportStatus() {
+        showsImportStatus = true
+    }
+
+    func hideImportStatus() {
+        showsImportStatus = false
+    }
+
+    /// While an import is working on this project, the pages it has are the import's to change: it inserts pages and separates scans as it goes. Reordering and deleting wait until it is done.
+    var isStructureLocked: Bool {
+        guard let document = selectedDocument else { return false }
+        return ProjectImportPipeline.shared.isImporting(document)
+    }
 
     /// Version counter that increments when page order changes, used to trigger view updates
     private(set) var pageOrderVersion: Int = 0
@@ -98,16 +125,19 @@ final class NavigationState {
         ).map { $0.pageNumber }
     }
 
-    /// Updates currentPageNumber based on current mode and indices
+    /// Updates the selected page from the current mode and indices
     private func updateCurrentPageNumber() {
         if isRandomized {
-            currentPageNumber = historyIndex >= 0 && historyIndex < visitHistory.count
+            selectedPageNumber = historyIndex >= 0 && historyIndex < visitHistory.count
                 ? visitHistory[historyIndex]
                 : nil
         } else {
-            currentPageNumber = sequentialIndex >= 0 && sequentialIndex < originalOrder.count
+            selectedPageNumber = sequentialIndex >= 0 && sequentialIndex < originalOrder.count
                 ? originalOrder[sequentialIndex]
                 : nil
+        }
+        trackedPageID = selectedPageNumber.flatMap { number in
+            selectedDocument?.unwrappedPages.first { $0.pageNumber == number }?.persistentModelID
         }
     }
 
@@ -119,11 +149,11 @@ final class NavigationState {
     // MARK: - Navigation Availability
 
     var hasNext: Bool {
-        guard let document = selectedDocument else { return false }
+        guard let document = selectedDocument, !showsImportStatus else { return false }
 
         if isRandomized {
             // Shuffled mode: check for undone pages, respecting filter if enabled
-            return findNextUndoneInShuffledOrder(from: currentPageNumber, in: document) != nil
+            return findNextUndoneInShuffledOrder(from: selectedPageNumber, in: document) != nil
         } else {
             // Sequential mode: check if we can advance, respecting filter if enabled
             if isFilteredNavigationActive {
@@ -134,7 +164,7 @@ final class NavigationState {
     }
 
     var hasPrevious: Bool {
-        guard selectedDocument != nil else { return false }
+        guard selectedDocument != nil, !showsImportStatus else { return false }
 
         if isRandomized {
             // Shuffled mode: can go back if there's history behind us
@@ -152,6 +182,7 @@ final class NavigationState {
 
     func setupNavigation(for document: Document) {
         selectedDocument = document
+        showsImportStatus = false
         originalOrder = document.unwrappedPages.map { $0.pageNumber }.sorted()
         shuffledOrder = originalOrder.shuffled()
 
@@ -174,7 +205,7 @@ final class NavigationState {
     // MARK: - Navigation
 
     func nextPage() {
-        guard selectedDocument != nil else { return }
+        guard selectedDocument != nil, !showsImportStatus else { return }
 
         if isRandomized {
             nextPageShuffled()
@@ -188,7 +219,7 @@ final class NavigationState {
     }
 
     func previousPage() {
-        guard selectedDocument != nil else { return }
+        guard selectedDocument != nil, !showsImportStatus else { return }
 
         if isRandomized {
             // Shuffled mode: history-based
@@ -218,7 +249,7 @@ final class NavigationState {
         guard let document = selectedDocument, !shuffledOrder.isEmpty else { return }
 
         // Find the next undone page in shuffled order (matching the filter, if filtered navigation is on)
-        guard let nextPN = findNextUndoneInShuffledOrder(from: currentPageNumber, in: document) else {
+        guard let nextPN = findNextUndoneInShuffledOrder(from: selectedPageNumber, in: document) else {
             if isFilteredNavigationActive {
                 announceFilterBoundary(direction: .next)
             }
@@ -294,10 +325,10 @@ final class NavigationState {
 
     private func findNextInFilteredSequentialOrder() -> Int? {
         let filtered = filteredPageNumbers
-        guard let currentPN = currentPageNumber,
+        guard let currentPN = selectedPageNumber,
               let currentFilteredIndex = filtered.firstIndex(of: currentPN) else {
             // Current page not in filter, find first matching page after current position
-            if let currentPN = currentPageNumber {
+            if let currentPN = selectedPageNumber {
                 return filtered.first { $0 > currentPN }
             }
             return filtered.first
@@ -308,10 +339,10 @@ final class NavigationState {
 
     private func findPreviousInFilteredSequentialOrder() -> Int? {
         let filtered = filteredPageNumbers
-        guard let currentPN = currentPageNumber,
+        guard let currentPN = selectedPageNumber,
               let currentFilteredIndex = filtered.firstIndex(of: currentPN) else {
             // Current page not in filter, find last matching page before current position
-            if let currentPN = currentPageNumber {
+            if let currentPN = selectedPageNumber {
                 return filtered.last { $0 < currentPN }
             }
             return nil
@@ -341,6 +372,8 @@ final class NavigationState {
 
     func goToPage(pageNumber: Int) {
         guard selectedDocument != nil else { return }
+        // Choosing a page leaves the Import Status view.
+        showsImportStatus = false
 
         if isRandomized {
             // In shuffled mode, add to history (truncating forward history)
@@ -362,7 +395,7 @@ final class NavigationState {
     // MARK: - Mode Toggle
 
     func toggleRandomization() {
-        let currentPN = currentPageNumber
+        let currentPN = selectedPageNumber
 
         isRandomized.toggle()
 
@@ -394,13 +427,13 @@ final class NavigationState {
 
     /// Whether the current page can be moved up
     var canMoveCurrentPageUp: Bool {
-        guard let page = currentPage, let document = selectedDocument else { return false }
+        guard !isStructureLocked, let page = currentPage, let document = selectedDocument else { return false }
         return document.unwrappedPages.contains { $0.pageNumber == page.pageNumber - 1 }
     }
 
     /// Whether the current page can be moved down
     var canMoveCurrentPageDown: Bool {
-        guard let page = currentPage, let document = selectedDocument else { return false }
+        guard !isStructureLocked, let page = currentPage, let document = selectedDocument else { return false }
         return document.unwrappedPages.contains { $0.pageNumber == page.pageNumber + 1 }
     }
 
@@ -419,7 +452,7 @@ final class NavigationState {
     /// Moves a page one visual slot up (`offset` -1) or down (+1), registering undo: within its chapter, or over the neighboring chapter header when it sits at the chapter's edge (see `ChapterSections`).
     /// Backs the Move Page Up/Down menu commands and thumbnail context menus.
     func movePage(_ page: Page, by offset: Int) {
-        guard let document = selectedDocument else { return }
+        guard let document = selectedDocument, !isStructureLocked else { return }
         let sections = ChapterSections.sections(for: document.sortedPages)
         guard let arrangement = ChapterSections.applyingStep(of: page.persistentModelID, by: offset, in: sections) else { return }
         apply(arrangement, actionName: offset < 0
@@ -433,7 +466,7 @@ final class NavigationState {
 
     /// Applies a drag reorder from a `reorderContainer` (thumbnail sidebar / page grid): the dragged pages move into the chapter section `chapterID` (the reorder collection the drop landed in), in front of the page with `targetID` (nil = to that section's end).
     func applyReorder(of pageIDs: [PersistentIdentifier], toChapter chapterID: PersistentIdentifier? = nil, before targetID: PersistentIdentifier?) {
-        guard let document = selectedDocument, !pageIDs.isEmpty else { return }
+        guard let document = selectedDocument, !pageIDs.isEmpty, !isStructureLocked else { return }
         let sections = ChapterSections.sections(for: document.sortedPages)
         let arrangement = ChapterSections.applyingMove(of: pageIDs, toSection: chapterID, before: targetID, in: sections)
         apply(arrangement, actionName: String(localized: "Reorder Pages"))
@@ -459,7 +492,8 @@ final class NavigationState {
 
     /// Renumbers the document's pages to match `orderedPages` and puts each chapter mark on the page given in `chapterMarks` (every other page ends up unmarked), keeping the export cache and navigation state in sync. The current page stays selected by identity — the viewer keeps showing the same page at its new position, which also leaves the text editor attached so its undo stack survives the reorder. Registers an inverse action with `undoManager` so ⌘Z/⇧⌘Z walk the change — order *and* marks — back and forth.
     private func setPageOrder(_ orderedPages: [Page], chapterMarks: [PersistentIdentifier: ChapterMark], actionName: String) {
-        guard let document = selectedDocument else { return }
+        // Also what stops an undo of an earlier reorder from running into an import.
+        guard let document = selectedDocument, !isStructureLocked else { return }
         let oldOrder = document.unwrappedPages.sorted { $0.pageNumber < $1.pageNumber }
         let oldMarks = ChapterSections.marks(of: oldOrder)
 
@@ -527,10 +561,10 @@ final class NavigationState {
     ///
     /// The single owner of page deletion — the thumbnail context menu and the vertical size class page grid both route here rather than repeating the renumber/cache bookkeeping.
     func deletePage(_ page: Page, modelContext: ModelContext) {
-        guard let document = page.document ?? selectedDocument else { return }
+        guard let document = page.document ?? selectedDocument, !ProjectImportPipeline.shared.isImporting(document) else { return }
 
         let deletedPageNumber = page.pageNumber
-        let wasCurrentPage = currentPageNumber == deletedPageNumber
+        let wasCurrentPage = selectedPageNumber == deletedPageNumber
 
         // A printed-numbering range that starts on this page moves to the page taking its place (before anything is renumbered).
         PageNumbering.pageWillBeDeleted(page, from: document)
@@ -550,8 +584,14 @@ final class NavigationState {
         let scan = page.sharedScan
         let scanIsOrphaned = scan.map { $0.unwrappedPages.allSatisfy { $0.persistentModelID == page.persistentModelID } } ?? false
 
+        // What the project's storage figure loses: this page, its scan if nothing else shows it, and its cache entry. Counted here, from this page alone — recounting the project reads every page's image.
+        var freedBytes = page.storageBytes
+        if scanIsOrphaned { freedBytes += Int64(scan?.imageData?.count ?? 0) }
+        let cacheBytesBefore = Int64(document.textExportCache?.count ?? 0)
+
         // Remove page entry from export cache (also renumbers subsequent pages)
         TextExportCacheService.removeEntry(pageNumber: deletedPageNumber, from: document)
+        freedBytes += cacheBytesBefore - Int64(document.textExportCache?.count ?? 0)
 
         // Decrement pageNumber for all pages after the deleted one
         for otherPage in document.unwrappedPages where otherPage.pageNumber > deletedPageNumber {
@@ -571,7 +611,7 @@ final class NavigationState {
             }
         }
         modelContext.delete(page)
-        document.recalculateStorageSize()
+        document.adjustStorageSize(by: -freedBytes)
 
         // Refresh navigation state
         refreshPageOrder()
@@ -583,7 +623,8 @@ final class NavigationState {
         if newPageNumber > 0 {
             goToPage(pageNumber: newPageNumber)
         } else {
-            currentPageNumber = nil
+            selectedPageNumber = nil
+            trackedPageID = nil
         }
     }
 
@@ -610,6 +651,22 @@ final class NavigationState {
             sequentialIndex = index
         }
         updateCurrentPageNumber()
+    }
+
+    /// The project's pages changed underneath the view — an import inserted a batch, or separated a scan — so page numbers may have moved. Rebuilds the order and stays on the page that was on screen, wherever it is now. With nothing selected yet (the project was opened before its first page arrived), the first page becomes current.
+    func pagesDidChange() {
+        let tracked = trackedPageID
+        refreshPageOrder()
+        if let tracked, selectedDocument?.unwrappedPages.contains(where: { $0.persistentModelID == tracked }) == true {
+            reselectPage(withID: tracked)
+        } else {
+            if isRandomized, visitHistory.isEmpty, let first = shuffledOrder.first {
+                visitHistory = [first]
+                historyIndex = 0
+            }
+            if !isRandomized { sequentialIndex = min(max(sequentialIndex, 0), max(originalOrder.count - 1, 0)) }
+            updateCurrentPageNumber()
+        }
     }
 
     /// Refreshes the page ordering arrays after pages were added, removed, or renumbered.

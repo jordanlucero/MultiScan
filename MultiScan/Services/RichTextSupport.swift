@@ -2,24 +2,20 @@
 //  RichTextSupport.swift
 //  MultiScan
 //
-//  Transferable rich text wrapper for ShareLink / pasteboard / Save As export.
+//  `RichText`: page or project text encoded and ready to leave the app — the payload of the share sheet (`ExportShareSheet.swift`) and of every "copy page text" affordance.
 //
-//  ## What the share sheet gets (2.0 export fix)
-//  The 2.0 share path offered a `FileRepresentation` first. Transferable picks the *first* representation a destination accepts, and almost everything accepts a file URL — so Messages, Notes, and Mail all received a temp file named after a UUID (`SentTransferredFile` keeps the URL's own name; `.suggestedFileName` doesn't rename it). Users wanted the *text*.
+//  It is a **Sendable value**: RTF (and RTFD, when the text carries images) is encoded eagerly, so the export pipeline can build it off the main actor and nothing downstream touches a live `NSAttributedString`.
 //
-//  Now the representations are ordered **data first, file never** for sharing:
-//  1. RTFD data (only when the text has attachments) — rich text with embedded images, for destinations that take rich pasteboard data (Notes, Pages, Mail on macOS).
-//  2. RTF data — rich text for everything else that understands it.
-//  3. Plain text (`ProxyRepresentation` to `String`) — the universal fallback (Messages, search fields, terminals).
-//  Saving to a *file* is an explicit action instead: `RichTextFileDocument` + SwiftUI's `fileExporter`, which lets the user pick the location and gets a real default filename (the project name).
-//
-//  The wrapper is a **Sendable value**: RTF/RTFD are encoded eagerly, so it can cross actor boundaries and export from Transferable's async closures without touching a live `NSAttributedString`.
+//  It is deliberately *not* `Transferable`. Sharing through `ShareLink` meant choosing one order of representations for every destination — file first (Messages got an attachment) or text first (Files got nameless text). The share sheet now decides per destination; see `ExportShareSheet.swift`.
 //
 
 import Foundation
-import CoreTransferable
-import SwiftUI
 import UniformTypeIdentifiers
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 // MARK: - Export Error Types
 
@@ -40,11 +36,10 @@ nonisolated enum RichTextExportError: LocalizedError, CustomLocalizedStringResou
     }
 }
 
-// MARK: - Transferable Rich Text Wrapper
+// MARK: - Rich text payload
 
-/// A Sendable rich text payload that shares RTFD/RTF data with a plain text fallback.
-/// `nonisolated`: Transferable's export closures run off the main actor.
-nonisolated struct RichText: Transferable, Sendable {
+/// Text ready to be shared, copied, or saved: RTF, RTFD when it has images, and plain text, with the name its file should have.
+nonisolated struct RichText: Sendable {
     /// Pre-encoded RTF (attachments dropped). Nil when conversion failed — the RTF representation then throws at share time, and the plain text fallback still works.
     let rtfData: Data?
     /// Pre-encoded flattened RTFD with real image attachments, when the content has any. Nil for text-only content.
@@ -67,25 +62,6 @@ nonisolated struct RichText: Transferable, Sendable {
         self.rtfdData = rtfdData
         self.plainText = plainText
         self.suggestedName = suggestedName
-    }
-
-    static var transferRepresentation: some TransferRepresentation {
-        // 1. Rich text with embedded images — only offered when the content actually has attachments.
-        DataRepresentation(exportedContentType: .rtfd) { richText in
-            guard let rtfd = richText.rtfdData, !rtfd.isEmpty else { throw RichTextExportError.rtfConversionFailed }
-            return rtfd
-        }
-        .exportingCondition { $0.rtfdData != nil }
-
-        // 2. Rich text (data, not a file) for Notes, Pages, Mail, TextEdit…
-        DataRepresentation(exportedContentType: .rtf) { richText in
-            try richText.rtfDataOrThrow()
-        }
-
-        // 3. Plain text: works everywhere.
-        ProxyRepresentation { richText in
-            richText.plainText
-        }
     }
 
     /// Returns the RTF data with proper error handling.
@@ -129,39 +105,5 @@ extension RichText {
         UIPasteboard.general.items = [items]
         UINotificationFeedbackGenerator().notificationOccurred(.success)
         #endif
-    }
-}
-
-// MARK: - Save As… (fileExporter)
-
-/// A `FileDocument` over a `RichText`, so `.fileExporter` can write it with a user-chosen name and location. Write-only: MultiScan never opens these files.
-nonisolated struct RichTextFileDocument: FileDocument {
-    static let readableContentTypes: [UTType] = []
-    static let writableContentTypes: [UTType] = [.rtfd, .rtf, .plainText]
-
-    let richText: RichText
-    let contentType: UTType
-
-    init(richText: RichText, contentType: UTType) {
-        self.richText = richText
-        self.contentType = contentType
-    }
-
-    init(configuration: ReadConfiguration) throws {
-        throw CocoaError(.featureUnsupported)
-    }
-
-    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-        switch contentType {
-        case .rtfd:
-            guard let rtfd = richText.rtfdData else { return FileWrapper(regularFileWithContents: try richText.rtfDataOrThrow()) }
-            // A flattened RTFD *is* a serialized FileWrapper (package). Unflatten so the exporter writes a real .rtfd bundle.
-            if let package = FileWrapper(serializedRepresentation: rtfd) { return package }
-            return FileWrapper(regularFileWithContents: rtfd)
-        case .plainText:
-            return FileWrapper(regularFileWithContents: Data(richText.plainText.utf8))
-        default:
-            return FileWrapper(regularFileWithContents: try richText.rtfDataOrThrow())
-        }
     }
 }

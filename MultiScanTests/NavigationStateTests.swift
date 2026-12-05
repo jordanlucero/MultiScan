@@ -180,4 +180,81 @@ struct NavigationStateTests {
         #expect(state.currentPageNumber == 1)
         #expect(!state.hasNext)
     }
+
+    @Test func deletingAPageKeepsTheStorageFigureExactWithoutRecountingTheProject() {
+        let (state, document) = makeState(["A", "B is a longer page", "C"])
+        document.recalculateStorageSize()
+        let before = document.cachedStorageBytes
+        #expect(before > 0)
+
+        state.deletePage(Fixtures.sortedPages(of: document)[1], modelContext: container.mainContext)
+
+        let kept = document.cachedStorageBytes
+        #expect(kept < before)
+        document.recalculateStorageSize()
+        #expect(kept == document.cachedStorageBytes)
+    }
+
+    // MARK: A project that changes while it is open
+
+    @Test func importStatusStandsInForThePageAndChoosingAPageLeavesIt() {
+        let (state, _) = makeState(["A", "B", "C"])
+        state.goToPage(pageNumber: 2)
+
+        state.showImportStatus()
+        #expect(state.showsImportStatus)
+        #expect(state.currentPageNumber == nil)
+        #expect(state.currentPage == nil)
+        #expect(!state.hasNext && !state.hasPrevious)
+        // Previous/Next do nothing while there is no page on screen.
+        state.nextPage()
+        #expect(state.showsImportStatus)
+
+        // Leaving it comes back to the page it stood in for.
+        state.hideImportStatus()
+        #expect(state.currentPageNumber == 2)
+
+        state.showImportStatus()
+        state.goToPage(pageNumber: 3)
+        #expect(!state.showsImportStatus)
+        #expect(state.currentPageNumber == 3)
+    }
+
+    @Test func pagesInsertedBeforeTheCurrentPageDoNotChangeWhatIsOnScreen() throws {
+        let (state, document) = makeState(["A", "B", "C"])
+        state.goToPage(pageNumber: 2)
+        let onScreen = try #require(state.currentPage)
+
+        // What an import does when pages are inserted at the front: the existing pages move up, and the new ones arrive waiting to be read.
+        for page in document.unwrappedPages { page.pageNumber += 2 }
+        for number in 1...2 {
+            let page = Page(pending: number, imageData: nil, originalFileName: nil)
+            page.document = document
+            document.pages?.append(page)
+        }
+        document.totalPages = 5
+
+        state.pagesDidChange()
+
+        #expect(state.currentPage === onScreen)
+        #expect(state.currentPageNumber == 4)
+        #expect(state.totalPageCount == 5)
+        state.previousPage()
+        #expect(state.currentPageNumber == 3)
+    }
+
+    @Test func aProjectOpenedBeforeItsFirstPageArrivesShowsTheFirstPageOnceItDoes() {
+        let (state, document) = makeState([])
+        #expect(state.currentPageNumber == nil)
+
+        for number in 1...2 {
+            let page = Page(pending: number, imageData: nil, originalFileName: nil)
+            page.document = document
+            document.pages?.append(page)
+        }
+        state.pagesDidChange()
+
+        #expect(state.currentPageNumber == 1)
+        #expect(state.hasNext)
+    }
 }

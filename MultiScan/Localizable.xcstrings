@@ -43,29 +43,6 @@
         }
       }
     },
-    "· p. %@" : {
-      "comment" : "Printed page number next to the project page number",
-      "localizations" : {
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "machine_translated",
-            "value" : "· pág. %@"
-          }
-        }
-      }
-    },
-    "“%@” can’t be imported. MultiScan imports images and PDFs." : {
-      "comment" : "Alert message; placeholder is a filename",
-      "extractionState" : "stale",
-      "localizations" : {
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "machine_translated",
-            "value" : "No se puede importar “%@”. MultiScan importa imágenes y archivos PDF."
-          }
-        }
-      }
-    },
     "“%@” couldn’t be added. %@" : {
       "comment" : "Alert message; placeholders are a filename and the reason it couldn't be read",
       "localizations" : {
@@ -951,6 +928,9 @@
         }
       }
     },
+    "Add text" : {
+
+    },
     "Add visual separation" : {
       "localizations" : {
         "es-419" : {
@@ -960,6 +940,9 @@
           }
         }
       }
+    },
+    "Add…" : {
+
     },
     "Adding pages" : {
       "localizations" : {
@@ -990,6 +973,9 @@
           }
         }
       }
+    },
+    "Adjust" : {
+
     },
     "All" : {
       "localizations" : {
@@ -1173,6 +1159,9 @@
         }
       }
     },
+    "Being processed" : {
+
+    },
     "Black" : {
       "comment" : "Viewer background option: black color",
       "localizations" : {
@@ -1344,6 +1333,12 @@
         }
       }
     },
+    "Choose a Model" : {
+
+    },
+    "Choose a page" : {
+      "comment" : "Text panel placeholder when no page is selected"
+    },
     "Choose the + button in the toolbar to start a project from your photos or files." : {
       "localizations" : {
         "es-419" : {
@@ -1435,35 +1430,8 @@
         }
       }
     },
-    "Copied" : {
-      "localizations" : {
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "machine_translated",
-            "value" : "Copiado"
-          }
-        }
-      }
-    },
-    "Copy" : {
-      "localizations" : {
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "machine_translated",
-            "value" : "Copiar"
-          }
-        }
-      }
-    },
-    "Copy exported text" : {
-      "localizations" : {
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "machine_translated",
-            "value" : "Copiar texto exportado"
-          }
-        }
-      }
+    "Copy Text" : {
+
     },
     "Copy the Current Page's Text" : {
       "comment" : "Copy Page Text button on “Page x of x” RichTextSidebar header",
@@ -1472,16 +1440,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Copiar el texto de la página actual."
-          }
-        }
-      }
-    },
-    "Copy the exported text to the clipboard" : {
-      "localizations" : {
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "machine_translated",
-            "value" : "Copiar el texto exportado al portapapeles"
           }
         }
       }
@@ -1834,6 +1792,9 @@
         }
       }
     },
+    "Downloading from iCloud" : {
+
+    },
     "Draft" : {
       "localizations" : {
         "es-419" : {
@@ -1974,6 +1935,9 @@
           }
         }
       }
+    },
+    "Enter the number printed on %@. The pages after it count on from there. Use Roman numerals (xii) for front matter." : {
+
     },
     "Error" : {
       "localizations" : {
@@ -2600,6 +2564,29 @@
         }
       }
     },
+    "Import Page %lld of %lld" : {
+      "comment" : "A page's position in the project, as opposed to the number printed on it",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Import Page %1$lld of %2$lld"
+          }
+        }
+      }
+    },
+    "Import Status" : {
+
+    },
+    "Importing" : {
+
+    },
+    "Importing. Activate to open the pages that are ready." : {
+
+    },
+    "In queue" : {
+      "comment" : "Text panel: this page is waiting its turn to be read"
+    },
     "Increase Black Point" : {
       "comment" : "“Black Point” as a term is typically translated",
       "localizations" : {
@@ -2988,6 +2975,17 @@
         }
       }
     },
+    "MultiScan couldn’t read %lld pages of “%@”. They were added without text." : {
+      "comment" : "Alert message; placeholders are a number of pages and a project name",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "MultiScan couldn’t read %1$lld pages of “%2$@”. They were added without text."
+          }
+        }
+      }
+    },
     "MultiScan didn't find two facing pages in this scan." : {
       "localizations" : {
         "es-419" : {
@@ -3047,6 +3045,9 @@
           }
         }
       }
+    },
+    "MultiScan will use it to read the pages you’re importing." : {
+
     },
     "Name" : {
       "localizations" : {
@@ -3161,16 +3162,6 @@
         }
       }
     },
-    "No Page Selected" : {
-      "localizations" : {
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "No hay ninguna página seleccionada"
-          }
-        }
-      }
-    },
     "No Projects" : {
       "localizations" : {
         "es-419" : {
@@ -3211,6 +3202,18 @@
         }
       }
     },
+    "No Text" : {
+
+    },
+    "No text was found on this page." : {
+
+    },
+    "Not recognized yet" : {
+
+    },
+    "Not Recognized Yet" : {
+
+    },
     "Not reviewed" : {
       "comment" : "Accessibility value for unreviewed page",
       "localizations" : {
@@ -3243,6 +3246,12 @@
           }
         }
       }
+    },
+    "Number" : {
+
+    },
+    "Number These Pages Again" : {
+
     },
     "Numbers (1, 2, 3)" : {
       "comment" : "Printed page numbering style",
@@ -3450,6 +3459,9 @@
         }
       }
     },
+    "Page %@" : {
+      "comment" : "Page label showing the number printed on the physical page, e.g. Page vii"
+    },
     "Page %lld" : {
       "comment" : "Page title in App Intents/Spotlight\nThumbnail label with page number",
       "localizations" : {
@@ -3494,17 +3506,6 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "La página %lld muestra dos páginas enfrentadas."
-          }
-        }
-      }
-    },
-    "Page %lld Text" : {
-      "comment" : "Preview title for single page export",
-      "localizations" : {
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Texto de la página %lld"
           }
         }
       }
@@ -3675,6 +3676,9 @@
         }
       }
     },
+    "Pages you marked as unnumbered are left out of the count. Mark or unmark a page from its menu in the sidebar." : {
+
+    },
     "Paper" : {
       "comment" : "Digest theme",
       "localizations" : {
@@ -3758,6 +3762,9 @@
         }
       }
     },
+    "Preparing…" : {
+      "comment" : "Import status before the first page is being read"
+    },
     "Preview" : {
       "localizations" : {
         "es-419" : {
@@ -3778,27 +3785,8 @@
         }
       }
     },
-    "Printed page %@" : {
-      "comment" : "Context menu header: the number printed on the physical page",
-      "localizations" : {
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "machine_translated",
-            "value" : "Página impresa %@"
-          }
-        }
-      }
-    },
-    "Processing %@" : {
-      "extractionState" : "stale",
-      "localizations" : {
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Procesando %@"
-          }
-        }
-      }
+    "Printed Page Number" : {
+
     },
     "Processing %lld pages. This will take a few moments." : {
       "localizations" : {
@@ -3840,16 +3828,6 @@
         }
       }
     },
-    "Processing in progress" : {
-      "localizations" : {
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Procesando en progreso"
-          }
-        }
-      }
-    },
     "Processing is %@ done." : {
       "comment" : "VoiceOver announcement when OCR progress passes the halfway point",
       "localizations" : {
@@ -3860,6 +3838,20 @@
           }
         }
       }
+    },
+    "Processing Page %lld of %lld…" : {
+      "comment" : "Import status: the page being read and the number of pages in the project",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Processing Page %1$lld of %2$lld…"
+          }
+        }
+      }
+    },
+    "Processing…" : {
+      "comment" : "Text panel: this page is being read right now"
     },
     "Progress" : {
       "localizations" : {
@@ -4042,6 +4034,9 @@
         }
       }
     },
+    "Recognize Text" : {
+
+    },
     "Recognize Text Again…" : {
       "localizations" : {
         "es-419" : {
@@ -4053,7 +4048,7 @@
       }
     },
     "Recognized by %@" : {
-      "comment" : "Context menu header: OCR engine that produced the page text",
+      "comment" : "Scan submenu: OCR engine that produced the page text",
       "localizations" : {
         "es-419" : {
           "stringUnit" : {
@@ -4490,26 +4485,6 @@
         }
       }
     },
-    "Save exported text to Files" : {
-      "localizations" : {
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "machine_translated",
-            "value" : "Guardar el texto exportado en Archivos"
-          }
-        }
-      }
-    },
-    "Save the exported text as a file" : {
-      "localizations" : {
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "machine_translated",
-            "value" : "Guardar el texto exportado como archivo"
-          }
-        }
-      }
-    },
     "Scan" : {
       "localizations" : {
         "es-419" : {
@@ -4616,16 +4591,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Buscar proyectos"
-          }
-        }
-      }
-    },
-    "Select a page from the sidebar to view and edit its text." : {
-      "localizations" : {
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Seleccione una página en la barra lateral para ver y editar su texto."
           }
         }
       }
@@ -4797,6 +4762,12 @@
         }
       }
     },
+    "Set" : {
+
+    },
+    "Set Printed Page Number…" : {
+
+    },
     "Settings" : {
       "localizations" : {
         "es-419" : {
@@ -4827,6 +4798,9 @@
         }
       }
     },
+    "Share exported text" : {
+
+    },
     "Share Page Text…" : {
       "localizations" : {
         "es-419" : {
@@ -4836,6 +4810,9 @@
           }
         }
       }
+    },
+    "Share, save, or copy the exported text" : {
+
     },
     "Share…" : {
       "localizations" : {
@@ -4918,6 +4895,9 @@
         }
       }
     },
+    "Shows which page is being read" : {
+
+    },
     "Shuffled" : {
       "localizations" : {
         "es-419" : {
@@ -4998,6 +4978,9 @@
         }
       }
     },
+    "Some Pages Couldn’t Be Read" : {
+
+    },
     "Some scans couldn't be separated." : {
       "localizations" : {
         "es-419" : {
@@ -5048,6 +5031,9 @@
         }
       }
     },
+    "Start Numbers Here (1, 2, 3)" : {
+
+    },
     "Start Project" : {
       "localizations" : {
         "es-419" : {
@@ -5057,6 +5043,9 @@
           }
         }
       }
+    },
+    "Start Roman Numerals Here (i, ii, iii)" : {
+
     },
     "Starting at" : {
       "localizations" : {
@@ -5301,22 +5290,8 @@
         }
       }
     },
-    "Text Editor, Page %lld of %lld. Select to copy the page text." : {
-      "comment" : "Accessibility label on RichTextSidebar header",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "Text Editor, Page %1$lld of %2$lld. Select to copy the page text."
-          }
-        },
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Editor de texto, página %1$lld de %2$lld. Seleccione para copiar el texto de la página."
-          }
-        }
-      }
+    "Text Editor, %@. Select to copy the page text." : {
+
     },
     "Text formatting: Bold, Italic, Underline, Strikethrough" : {
       "localizations" : {
@@ -5415,6 +5390,12 @@
         }
       }
     },
+    "The model spent its whole output limit thinking and wrote no text. Turn its thinking off, or raise the limit." : {
+
+    },
+    "The model started repeating itself and was stopped." : {
+
+    },
     "The model was skipped after repeated failures (%@)." : {
       "localizations" : {
         "es-419" : {
@@ -5424,6 +5405,9 @@
           }
         }
       }
+    },
+    "The model's answer was cut off at its output limit." : {
+
     },
     "The on-device model can't run: %@" : {
       "localizations" : {
@@ -5538,18 +5522,6 @@
     "These files aren’t images or PDFs.\n\n%@" : {
       "comment" : "Alert message; placeholder is a list of filenames, one per line"
     },
-    "These files can’t be imported. MultiScan imports images and PDFs.\n\n%@" : {
-      "comment" : "Alert message; placeholder is a list of filenames, one per line",
-      "extractionState" : "stale",
-      "localizations" : {
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "machine_translated",
-            "value" : "No se pueden importar estos archivos. MultiScan importa imágenes y archivos PDF.\n\n%@"
-          }
-        }
-      }
-    },
     "This page has been edited or reviewed. Its current text will be replaced." : {
       "localizations" : {
         "es-419" : {
@@ -5569,6 +5541,9 @@
           }
         }
       }
+    },
+    "This page’s text hasn’t been read. If the project is still being imported on another device, it will arrive from there." : {
+
     },
     "This PDF is empty." : {
       "localizations" : {
@@ -5681,34 +5656,18 @@
         }
       }
     },
+    "Unnumbered Page" : {
+
+    },
+    "Unnumbered pages" : {
+
+    },
     "Unreviewed" : {
       "localizations" : {
         "es-419" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Sin revisar"
-          }
-        }
-      }
-    },
-    "Unsupported File" : {
-      "extractionState" : "stale",
-      "localizations" : {
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "machine_translated",
-            "value" : "Archivo no compatible"
-          }
-        }
-      }
-    },
-    "Unsupported Files" : {
-      "extractionState" : "stale",
-      "localizations" : {
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "machine_translated",
-            "value" : "Archivos no compatibles"
           }
         }
       }
@@ -5770,6 +5729,7 @@
       }
     },
     "Using %@" : {
+      "comment" : "Import status: the OCR engine or model reading the pages",
       "localizations" : {
         "es-419" : {
           "stringUnit" : {

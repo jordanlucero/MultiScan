@@ -4,6 +4,8 @@
 //
 //  Searchable page grid presented as a sheet in the compact (iPhone) layout.
 //
+//  While the project is being imported into, the bottom bar carries an **Import Status** button (spinner + label) that goes back to the status view — a toolbar item, not a cell of the grid, for the same reason the sidebar pins its entry outside the list. Pages waiting to be read show a spinner beside their label.
+//
 //  2.0: feature parity with the thumbnail sidebar — the grid filters by review status (the same `PageFilterOption` stored in `@AppStorage(DefaultsKey.filterOption)`) as well as by text, syncs both into `NavigationState` so Previous/Next honor the filter, and shows pages in the same collapsible chapter sections (`ChapterDisclosureHeader`, fold state shared through `NavigationState.collapsedChapters`) with the same collection-aware drag reordering (see `ThumbnailPageList`). The search field sits in the bottom bar with the status filter next to it (`DefaultToolbarItem(kind: .search, placement: .bottomBar)` + a `ToolbarItem` — the iOS 26 Mail/Messages arrangement), so the sheet's top bar keeps just the title and the add/done actions.
 //
 
@@ -30,6 +32,9 @@ struct SlideGridView: View {
 
     @AppStorage(DefaultsKey.filterOption) private var filterOptionString = "all"
     @State private var searchText = ""
+    /// What the cells' context menus have asked for (delete confirmation, chapter and printed-number alerts, share).
+    @State private var menuRequests = PageMenuRequests()
+    private let pipeline = ProjectImportPipeline.shared
     @State private var selectedPhotos: [PhotosPickerItem] = []
     @State private var showPhotoPicker = false
     @State private var showFileImporter = false
@@ -88,6 +93,12 @@ struct SlideGridView: View {
         result.viewOriginalScan = forwarding(actions.viewOriginalScan)
         result.recognizeAgain = forwarding(actions.recognizeAgain)
         result.restoreVisionText = forwarding(actions.restoreVisionText)
+        if let openPageNumbering = actions.openPageNumbering {
+            result.openPageNumbering = {
+                dismiss()
+                openPageNumbering()
+            }
+        }
         return result
     }
 
@@ -95,7 +106,8 @@ struct SlideGridView: View {
         let pages = filteredPages
         let sections = ChapterSections.sections(for: pages)
         let collapsed = navigationState.collapsedChapters
-        let printedLabels = document.printedPageLabels()
+        let labels = document.pageLabels()
+        let activity = pipeline.activity(for: document)
 
         NavigationStack {
             ScrollView {
@@ -113,11 +125,12 @@ struct SlideGridView: View {
                                         SlideGridCell(
                                             page: page,
                                             isSelected: currentPageNumber == page.pageNumber,
-                                            printedLabel: printedLabels[page.pageNumber]
+                                            label: labels[page.pageNumber],
+                                            activity: activity
                                         )
                                     }
                                     .buttonStyle(.plain)
-                                    .pageContextMenu(for: page, in: document, navigationState: navigationState, actions: cellActions)
+                                    .pageContextMenu(for: page, in: document, navigationState: navigationState, actions: cellActions, requests: menuRequests)
                                 }
                                 .reorderable(collectionID: section.id)
                             }
@@ -138,7 +151,7 @@ struct SlideGridView: View {
                 .padding()
                 .animation(.easeInOut(duration: 0.3), value: navigationState.pageOrderVersion)
                 .animation(.snappy(duration: 0.25), value: collapsed)
-                .reorderContainer(for: Page.self, in: PersistentIdentifier.self, isEnabled: !isAnyFilterActive) { difference in
+                .reorderContainer(for: Page.self, in: PersistentIdentifier.self, isEnabled: !isAnyFilterActive && activity == nil) { difference in
                     let targetID: PersistentIdentifier?
                     switch difference.destination.position {
                     case .before(let id): targetID = id
@@ -148,8 +161,14 @@ struct SlideGridView: View {
                 }
 
                 if pages.isEmpty {
-                    ContentUnavailableView.search(text: searchText)
-                        .padding(.top, 40)
+                    if isAnyFilterActive {
+                        ContentUnavailableView.search(text: searchText)
+                            .padding(.top, 40)
+                    } else if activity != nil {
+                        // A project opened in the first moments of its import: the pages are on their way in. (Not "No Results" — nothing was searched for.)
+                        AddingPagesIndicator()
+                            .padding(.top, 40)
+                    }
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -159,6 +178,9 @@ struct SlideGridView: View {
                 }
             }
             .animation(.default, value: isAddingPages)
+            .pageMenuDialogs(menuRequests, navigationState: navigationState)
+            // The "which model?" question for pages added from this sheet: it is the frontmost presenter while it is up.
+            .engineChoiceAlert()
             .searchable(text: $searchText, prompt: "Search")
             .navigationTitle("Pages")
             .navigationBarTitleDisplayMode(.inline)
@@ -193,6 +215,17 @@ struct SlideGridView: View {
                         Image(systemName: "checkmark")
                     }
                     .buttonStyle(.glassProminent)
+                }
+
+                // Back to the Import Status view, for as long as there is an import to look at.
+                if activity != nil {
+                    ToolbarItem(placement: .bottomBar) {
+                        ImportStatusButton {
+                            navigationState.showImportStatus()
+                            dismiss()
+                        }
+                    }
+                    ToolbarSpacer(.fixed, placement: .bottomBar)
                 }
 
                 // Search + status filter share the bottom bar, like Mail.
@@ -241,11 +274,12 @@ struct SlideGridView: View {
 
 // MARK: - Thumbnail Cell
 
-/// Its own View type so a grid cell re-decodes its thumbnail only when that page or its selection changes — not on every search keystroke or reorder.
+/// Its own View type so a grid cell is re-evaluated only when that page or its selection changes — not on every search keystroke or reorder. The thumbnail is decoded off the main actor and cached (`PageThumbnailImage`).
 struct SlideGridCell: View {
     let page: Page
     let isSelected: Bool
-    var printedLabel: String?
+    let label: PageDisplayLabel
+    var activity: ImportActivity?
 
     var body: some View {
         VStack(spacing: 6) {
@@ -255,12 +289,7 @@ struct SlideGridCell: View {
                     RoundedRectangle(cornerRadius: 6)
                         .fill(Color.gray.opacity(0.1))
 
-                    if let thumbData = page.thumbnailData,
-                       let thumbnail = PlatformImage.from(data: thumbData, userRotation: page.rotation) {
-                        thumbnail
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                    }
+                    PageThumbnailImage(page: page)
                 }
                 .aspectRatio(8.5/11, contentMode: .fit)
                 .clipShape(RoundedRectangle(cornerRadius: 6))
@@ -280,12 +309,64 @@ struct SlideGridCell: View {
                 }
             }
 
-            // Label: "Page 5" with the printed number when the project has one.
-            PageLabelText(page: page, isSelected: isSelected, printedLabel: printedLabel, font: .caption2)
+            // "Page 5", the printed number when the project has one, and a spinner while the page is waiting to be read.
+            PageLabelText(page: page, isSelected: isSelected, label: label, activity: activity, font: .caption2)
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(page.title)
+        .accessibilityLabel(label.short)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
+}
+
+#Preview("Page grid") {
+    let container = previewContainer()
+    let document = Document(name: "Sample Document", totalPages: 7)
+    container.mainContext.insert(document)
+    let pages = (1...7).map { Page(pageNumber: $0, text: "Page \($0)", imageData: nil, originalFileName: "page\($0).jpg") }
+    pages[1].isDone = true
+    pages[3].sectionTitle = "Chapter Two"
+    for page in pages { page.document = document }
+    document.pages = pages
+    try? container.mainContext.save()
+    PageNumbering.startNumbering(at: pages[0], style: .roman, in: document)
+    PageNumbering.startNumbering(at: pages[3], style: .arabic, in: document)
+
+    let navigationState = NavigationState()
+    navigationState.setupNavigation(for: document)
+
+    return SlideGridView(document: document, navigationState: navigationState, onAddPhotos: { _, _ in }, onAddFiles: { _, _ in })
+        .modelContainer(container)
+}
+
+/// Cells of a project that is still importing: read, being read, queued.
+#Preview("Grid cells — importing") {
+    let container = previewContainer()
+    let document = Document(name: "Sample Document", totalPages: 3)
+    container.mainContext.insert(document)
+    let first = Page(pageNumber: 1, text: "Read", imageData: nil, originalFileName: "page1.jpg")
+    let waiting = (2...3).map { Page(pending: $0, imageData: nil, originalFileName: "page\($0).jpg") }
+    let pages = [first] + waiting
+    for page in pages { page.document = document }
+    document.pages = pages
+    try? container.mainContext.save()
+
+    let activity = ImportActivity(
+        documentID: document.persistentModelID,
+        isNewProject: true,
+        phase: .reading,
+        queuedPageIDs: Set(waiting.map(\.persistentModelID)),
+        currentPageID: waiting[0].persistentModelID,
+        completedCount: 1,
+        totalCount: 3
+    )
+    let labels = document.pageLabels()
+
+    return HStack(alignment: .top, spacing: 12) {
+        ForEach(pages) { page in
+            SlideGridCell(page: page, isSelected: page.pageNumber == 1, label: labels[page.pageNumber], activity: activity)
+        }
+    }
+    .padding()
+    .modelContainer(container)
 }
 #endif

@@ -97,6 +97,9 @@ struct MultiScanApp: App {
                 guard recoveryState == nil, !AppModelContainer.isRunningTests else { return }
                 if let newerVersion = await AppModelContainer.performPostLoadMaintenance() {
                     recoveryState = .incompatible(version: newerVersion)
+                } else {
+                    // After validation and self-healing: imports this device was in the middle of carry on.
+                    ProjectImportPipeline.shared.resumeInterruptedImports()
                 }
             }
             .environment(AppRouter.shared)

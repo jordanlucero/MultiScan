@@ -42,7 +42,7 @@ nonisolated struct TextExportResult: @unchecked Sendable {
 
     static let empty = TextExportResult(attributedText: NSAttributedString(), rtfData: nil, rtfdData: nil, plainText: "", draftReminders: [], documentName: "")
 
-    /// Sendable share wrapper for ShareLink / Copy / Save As.
+    /// The Sendable payload the share sheet takes (`ExportShareSheet.swift`), named after the project.
     var richText: RichText {
         RichText(rtfData: rtfData, rtfdData: rtfdData, plainText: plainText, suggestedName: documentName.isEmpty ? String(localized: "Exported Text", comment: "Default export file name") : documentName)
     }
@@ -73,6 +73,8 @@ nonisolated enum TextExporter {
         var sectionTitle: String? = nil
         /// Printed page label ("iv", "17") when the project has printed numbering configured.
         var printedLabel: String? = nil
+        /// What the page is called in a separator — the same label the sidebar shows, at full length (`PageDisplayLabel.full`): "Page 7 of 180", "Page vii", "Import Page 7 of 180". `nil` (snapshots built without a project) falls back to "Page N of M".
+        var displayLabel: String? = nil
         var captures: [CaptureSnapshot] = []
     }
 
@@ -89,12 +91,16 @@ nonisolated enum TextExporter {
     static func snapshots(for document: Document, options: ExportOptions = .simple(separatePages: false)) -> [PageSnapshot] {
         let pages = document.sortedPages
         let pagesByNumber = Dictionary(pages.map { ($0.pageNumber, $0) }, uniquingKeysWith: { first, _ in first })
+        // The numbering plan is resolved once for the whole export. (Asking each page for its own label resolves the plan — and sorts the project's pages — once per page.)
+        let labels = document.pageLabels()
 
         func decorate(_ snapshot: PageSnapshot) -> PageSnapshot {
             var result = snapshot
             guard let page = pagesByNumber[snapshot.pageNumber] else { return result }
+            let label = labels[page.pageNumber]
             result.sectionTitle = page.sectionTitle
-            result.printedLabel = page.printedPageLabel
+            result.printedLabel = label.printedLabel
+            result.displayLabel = label.full
             result.captures = page.unwrappedCaptures.compactMap { capture in
                 guard let id = capture.uuid else { return nil }
                 return CaptureSnapshot(
@@ -102,7 +108,7 @@ nonisolated enum TextExporter {
                     imageData: options.includeCaptures ? capture.imageData : nil,
                     isDraft: capture.isDraft,
                     caption: capture.caption,
-                    reminder: capture.reminderDescription
+                    reminder: PageCapture.reminderDescription(pageNumber: page.pageNumber, printedLabel: label.printedLabel)
                 )
             }
             return result
@@ -169,6 +175,7 @@ nonisolated enum TextExporter {
             if index > 0 || options.createVisualSeparation {
                 let separator = separatorString(
                     pageNumber: snapshot.pageNumber,
+                    pageLabel: snapshot.displayLabel,
                     fileName: snapshot.fileName,
                     wordCount: snapshot.wordCount ?? TextStatistics.wordCount(of: pageText.string),
                     charCount: snapshot.charCount ?? TextStatistics.characterCount(of: pageText.string),
@@ -286,8 +293,10 @@ nonisolated enum TextExporter {
     }
 
     /// Builds the separator text between pages (empty string = no separator).
+    /// - Parameter pageLabel: what the page is called on screen (`PageSnapshot.displayLabel`); `nil` writes "Page N of M".
     static func separatorString(
         pageNumber: Int,
+        pageLabel: String? = nil,
         fileName: String?,
         wordCount: Int,
         charCount: Int,
@@ -302,7 +311,8 @@ nonisolated enum TextExporter {
         var components: [String] = []
 
         if options.includePageNumber {
-            components.append(String(localized: "Page \(pageNumber) of \(totalPages)", comment: "Page number indicator in export separator"))
+            // The label the page goes by in the app: its printed number where the project has numbering ("Page vii"), its place in the import where it has none.
+            components.append(pageLabel ?? String(localized: "Page \(pageNumber) of \(totalPages)", comment: "Page number indicator in export separator"))
         }
 
         if options.includeFilename, let filename = fileName {

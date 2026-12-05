@@ -159,13 +159,86 @@ struct RecognitionTests {
 
         data: {"choices":[{"delta":{"content":" ignored after DONE"}}]}
         """
-        let text = try await ModelServerTranscriber.collect(stream(events), contentType: "text/event-stream")
-        #expect(text == "# Title\nBody")
+        let completion = try await ModelServerTranscriber.collect(stream(events), contentType: "text/event-stream")
+        #expect(completion.text == "# Title\nBody")
+        #expect(completion.finishReason == "stop")
+        #expect(!completion.stoppedForRepetition)
+    }
+
+    /// The shape LM Studio streams for a reasoning model: thinking arrives as `reasoning_content`, the last event carries only the token counts.
+    @Test func reasoningIsCountedButNeverPartOfTheAnswer() async throws {
+        let events = """
+        data: {"choices":[{"delta":{"role":"assistant","reasoning_content":"The header reads"}}]}
+
+        data: {"choices":[{"delta":{"reasoning_content":" KEEPER"}}]}
+
+        data: {"choices":[{"delta":{"content":"# Keeper"}}]}
+
+        data: {"choices":[{"delta":{},"finish_reason":"length"}]}
+
+        data: {"choices":[],"usage":{"prompt_tokens":44,"completion_tokens":2500,"total_tokens":2544,"completion_tokens_details":{"reasoning_tokens":2498}}}
+
+        data: [DONE]
+        """
+        let completion = try await ModelServerTranscriber.collect(stream(events), contentType: "text/event-stream")
+        #expect(completion.text == "# Keeper")
+        #expect(completion.reasoningCharacters == "The header reads KEEPER".count)
+        #expect(completion.finishReason == "length")
+        #expect(completion.usage == ModelServerTranscriber.Usage(promptTokens: 44, completionTokens: 2500, reasoningTokens: 2498))
+
+        // Ollama calls the field `reasoning`; a buffered answer carries the same parts on `message`.
+        let buffered = #"{"choices":[{"message":{"role":"assistant","content":"","reasoning":"thinking"},"finish_reason":"length"}],"usage":{"prompt_tokens":10,"completion_tokens":20}}"#
+        let whole = try await ModelServerTranscriber.collect(stream(buffered), contentType: "application/json")
+        #expect(whole.text.isEmpty)
+        #expect(whole.reasoningCharacters == 8)
+        #expect(whole.finishReason == "length")
+        #expect(whole.usage?.completionTokens == 20)
+    }
+
+    @Test func anErrorInsideTheStreamIsTheServersError() async {
+        let events = """
+        data: {"choices":[{"delta":{"content":"Partial"}}]}
+
+        data: {"error":{"message":"Context length exceeded","type":"invalid_request_error"}}
+        """
+        await #expect(throws: ModelTranscriptionError.self) {
+            _ = try await ModelServerTranscriber.collect(stream(events), contentType: "text/event-stream")
+        }
+    }
+
+    @Test func aLoopingAnswerIsStoppedEarly() async throws {
+        // Ordinary prose, a ruled table, and a short run of dot leaders are not loops.
+        let prose = (1...400).map { "Line \($0) of the page says something different each time." }.joined(separator: "\n")
+        #expect(!ModelTranscriber.endsInRepetitionLoop(prose))
+        let table = "| Year | Total |\n| --- | --- |\n" + (1...150).map { "| \(1800 + $0) | \($0 * 37) |" }.joined(separator: "\n")
+        #expect(!ModelTranscriber.endsInRepetitionLoop(table))
+        #expect(!ModelTranscriber.endsInRepetitionLoop("Contents\nChapter One " + String(repeating: ".", count: 300) + " 12"))
+        // A paragraph that honestly appears five times on a page (longer than the longest unit looked for).
+        let paragraph = String((1...12).map { "Sentence number \($0) of a long paragraph that a page repeats. " }.joined())
+        #expect(paragraph.utf8.count > 400)
+        #expect(!ModelTranscriber.endsInRepetitionLoop(String(repeating: paragraph, count: 6)))
+
+        // One line over and over is.
+        let stuck = prose + "\n" + String(repeating: "The lamp had burned for eleven nights.\n", count: 80)
+        #expect(ModelTranscriber.endsInRepetitionLoop(stuck))
+        #expect(ModelTranscriber.endsInRepetitionLoop("Total" + String(repeating: " ", count: 2500)))
+        // …but not before there is enough of it to be sure.
+        #expect(!ModelTranscriber.endsInRepetitionLoop(prose + String(repeating: "The lamp had burned for eleven nights.\n", count: 20)))
+
+        // The stream is abandoned at that point: what follows is never read.
+        var events = ""
+        for _ in 0..<200 {
+            events += #"data: {"choices":[{"delta":{"content":"again and again, "}}]}"# + "\n\n"
+        }
+        events += #"data: {"choices":[{"delta":{"content":"THE END"}}]}"# + "\n\ndata: [DONE]\n"
+        let completion = try await ModelServerTranscriber.collect(stream(events), contentType: "text/event-stream")
+        #expect(completion.stoppedForRepetition)
+        #expect(!completion.text.contains("THE END"))
     }
 
     @Test func aServerThatIgnoresStreamingStillWorks() async throws {
         let body = #"{"choices":[{"message":{"role":"assistant","content":"Plain answer"}}]}"#
-        #expect(try await ModelServerTranscriber.collect(stream(body), contentType: "application/json") == "Plain answer")
+        #expect(try await ModelServerTranscriber.collect(stream(body), contentType: "application/json").text == "Plain answer")
     }
 
     @Test func serverErrorsAreReportedInTheServersWords() async {
@@ -187,6 +260,120 @@ struct RecognitionTests {
             #expect(ModelServerTranscriber.endpoint("chat/completions", base: URL(string: base)!).absoluteString == expected)
         }
         #expect(ModelServerPreset.ollama.baseURL.absoluteString == "http://localhost:11434")
+    }
+
+    // MARK: What the server has loaded
+
+    /// LM Studio's `GET /api/v1/models`, as its server answers (trimmed): one vision model loaded twice, one not loaded, one embedding model.
+    private static let lmStudioModels = #"""
+    {"models":[
+      {"type":"llm","publisher":"google","key":"google/gemma-4-26b-a4b-qat","display_name":"Gemma 4 26B","architecture":"gemma4",
+       "loaded_instances":[
+         {"id":"google/gemma-4-26b-a4b-qat","engine":"mlx-llm","config":{"context_length":8192,"parallel":4},"remaining_ttl_seconds":3539},
+         {"id":"google/gemma-4-26b-a4b-qat:2","engine":"mlx-llm","config":{"context_length":32768,"parallel":4}}],
+       "max_context_length":262144,"format":"mlx",
+       "capabilities":{"vision":true,"trained_for_tool_use":true,"reasoning":{"allowed_options":["off","on"],"default":"on"}}},
+      {"type":"llm","key":"qwen/qwen3-vl-8b","loaded_instances":[],"max_context_length":32768,
+       "capabilities":{"vision":true,"trained_for_tool_use":false}},
+      {"type":"llm","key":"text-only/model","loaded_instances":[],"max_context_length":4096,
+       "capabilities":{"vision":false,"trained_for_tool_use":false,"reasoning":{"allowed_options":["on"],"default":"on"}}},
+      {"type":"embedding","key":"text-embedding-nomic-embed-text-v1.5","loaded_instances":[],"max_context_length":2048,"format":"gguf"}
+    ]}
+    """#
+
+    @Test func lmStudiosModelListSaysWhatIsLoadedAndHow() throws {
+        let catalog = try #require(ModelServerAPI.decodeCatalog(Data(Self.lmStudioModels.utf8)))
+        #expect(catalog.managesModels)
+        #expect(catalog.models.count == 4)
+
+        let gemma = try #require(catalog.model(for: "google/gemma-4-26b-a4b-qat"))
+        #expect(gemma.supportsVision == true)
+        #expect(gemma.maxContextLength == 262_144)
+        #expect(gemma.loadedInstances.map(\.contextLength) == [8192, 32_768])
+        #expect(gemma.canTurnReasoningOff == true)
+        #expect(gemma.reasonsByDefault)
+        // The copy carrying the model's own name is the one requests go to.
+        #expect(gemma.preferredInstance?.id == "google/gemma-4-26b-a4b-qat")
+
+        // A model with no reasoning switch isn't sent one; one that can only think can't be told not to.
+        #expect(catalog.model(for: "qwen/qwen3-vl-8b")?.canTurnReasoningOff == false)
+        #expect(catalog.model(for: "qwen/qwen3-vl-8b")?.reasonsByDefault == false)
+        #expect(catalog.model(for: "text-only/model")?.canTurnReasoningOff == false)
+
+        // What an import can be read with: no embedding model, no text-only model, loaded first.
+        #expect(catalog.transcriptionModels.map(\.id) == ["google/gemma-4-26b-a4b-qat", "qwen/qwen3-vl-8b"])
+
+        // Anything else isn't a catalog (the OpenAI list, an error page).
+        #expect(ModelServerAPI.decodeCatalog(Data(#"{"data":[{"id":"m"}],"object":"list"}"#.utf8)) == nil)
+        #expect(ModelServerAPI.nativeEndpoint("models/load", base: URL(string: "http://localhost:1234/v1/")!).absoluteString == "http://localhost:1234/api/v1/models/load")
+    }
+
+    @Test func aLoadedModelIsUsedAsItIsAndAnUnloadedOneIsLoadedFirst() throws {
+        let catalog = try #require(ModelServerAPI.decodeCatalog(Data(Self.lmStudioModels.utf8)))
+
+        // Loaded: its instance, with the context it was loaded with — never a second load.
+        #expect(catalog.plan(for: "google/gemma-4-26b-a4b-qat") == .use(ModelServerTarget(
+            requestModel: "google/gemma-4-26b-a4b-qat", modelName: "google/gemma-4-26b-a4b-qat", contextLength: 8192, canTurnReasoningOff: true
+        )))
+        // Naming one copy reaches that copy.
+        #expect(catalog.plan(for: "google/gemma-4-26b-a4b-qat:2") == .use(ModelServerTarget(
+            requestModel: "google/gemma-4-26b-a4b-qat:2", modelName: "google/gemma-4-26b-a4b-qat", contextLength: 32_768, canTurnReasoningOff: true
+        )))
+        // No model named: the one that is loaded.
+        #expect(catalog.plan(for: "") == catalog.plan(for: "google/gemma-4-26b-a4b-qat"))
+
+        // Not loaded: MultiScan loads it (with its own context length) instead of leaving it to the server.
+        guard case .load(let model) = catalog.plan(for: "qwen/qwen3-vl-8b") else {
+            Issue.record("An unloaded model should be loaded before the first page")
+            return
+        }
+        #expect(model.id == "qwen/qwen3-vl-8b")
+        #expect(model.maxContextLength == 32_768)
+
+        // A name the server doesn't list is sent as typed; the server answers for itself.
+        #expect(catalog.plan(for: "someone/else") == .use(ModelServerTarget(requestModel: "someone/else", modelName: "someone/else")))
+
+        // Nothing loaded, nothing named: one vision model is unambiguous, two are not.
+        var unloaded = catalog
+        unloaded.models[0].loadedInstances = []
+        #expect(unloaded.plan(for: "") == .use(ModelServerTarget(requestModel: nil, modelName: nil)))
+        unloaded.models.remove(at: 1)
+        guard case .load(let only) = unloaded.plan(for: "") else {
+            Issue.record("The only vision model should be loaded")
+            return
+        }
+        #expect(only.id == "google/gemma-4-26b-a4b-qat")
+
+        // A server without LM Studio's API: names only, nothing to load.
+        let plain = ModelServerCatalog(models: [ServerModel(id: "llava")], managesModels: false)
+        #expect(plain.plan(for: "llava") == .use(ModelServerTarget(requestModel: "llava", modelName: "llava")))
+        #expect(plain.plan(for: "") == .use(ModelServerTarget(requestModel: nil, modelName: nil)))
+        #expect(plain.transcriptionModels.map(\.id) == ["llava"])
+    }
+
+    @Test func theServerOptionsAreStoredAndReachTheConfiguration() {
+        let defaults = Fixtures.defaults("engine-options-\(UUID().uuidString)")
+        let settings = OCREngineSettings(defaults: defaults)
+        // Out of the box: room for a page, a bounded answer, no thinking.
+        #expect(settings.configuration.serverContextLength == ModelServerTranscriber.defaultContextLength)
+        #expect(settings.configuration.serverMaxOutputTokens == ModelServerTranscriber.defaultMaxOutputTokens)
+        #expect(!settings.configuration.serverAllowsReasoning)
+        #expect(settings.configuration.serverImageMaxPixelSize == 2048)
+
+        settings.serverContextLength = 65_536
+        settings.serverMaxOutputTokens = 0
+        settings.serverAllowsReasoning = true
+        settings.serverImageMaxPixelSize = 3072
+        let reloaded = OCREngineSettings(defaults: defaults)
+        #expect(reloaded.configuration.serverContextLength == 65_536)
+        // 0 is a choice ("no limit" / "the server's default"), not "never set".
+        #expect(reloaded.serverMaxOutputTokens == 0)
+        #expect(reloaded.configuration.serverMaxOutputTokens == nil)
+        #expect(reloaded.configuration.serverAllowsReasoning)
+        #expect(reloaded.configuration.serverImageMaxPixelSize == 3072)
+
+        reloaded.serverContextLength = 0
+        #expect(OCREngineSettings(defaults: defaults).configuration.serverContextLength == nil)
     }
 
     @Test func transcriptsLoseReasoningAndWholeAnswerFences() {

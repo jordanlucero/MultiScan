@@ -54,13 +54,6 @@ struct MultiScanCommands: Commands {
 
     // MARK: - File
 
-    /// The current page's text as a share payload (live editor content when the panel has focus, stored text otherwise), named after the project and page.
-    private var currentPageRichText: RichText? {
-        guard let page = currentPage else { return nil }
-        let text = TextExporter.exportableText(for: page, liveText: textController?.attributedTextForExport)
-        return RichText(text, suggestedName: "\(document?.name ?? "") — \(page.title)")
-    }
-
     private var fileCommands: some Commands {
         CommandGroup(after: .newItem) {
             Divider()

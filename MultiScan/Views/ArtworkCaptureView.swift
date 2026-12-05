@@ -90,6 +90,7 @@ nonisolated enum CaptureService {
     @discardableResult
     static func store(_ crop: CropResult, rect: CGRect, isDraft: Bool, on page: Page, replacing existing: PageCapture?) -> PageCapture {
         let capture: PageCapture
+        let bytesBefore = existing?.storageBytes ?? 0
         if let existing {
             capture = existing
             capture.imageData = crop.imageData
@@ -105,7 +106,7 @@ nonisolated enum CaptureService {
             page.captures?.append(capture)
         }
         page.document?.lastModified = Date()
-        page.document?.recalculateStorageSize()
+        page.document?.adjustStorageSize(by: capture.storageBytes - bytesBefore)
         try? page.modelContext?.save()
         return capture
     }

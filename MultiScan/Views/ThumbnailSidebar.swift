@@ -1,3 +1,16 @@
+//
+//  ThumbnailSidebar.swift
+//  MultiScan
+//
+//  The page list beside the viewer (macOS, iPad, wide iPhone): thumbnails in chapter sections, with the filter bar and — while the project is being imported into — the Import Status entry.
+//
+//  ## How the list is put together
+//  The scrolling list is a `LazyVStack` of chapter `Section`s inside one reorder container (`ThumbnailPageList`). Three rules keep it cheap and stable:
+//  - **Only pages are rows.** Everything that isn't a page is pinned outside the scroll view with `safeAreaInset`: the Import Status entry and (on iOS) the filter bar at the top, the "Adding pages…" spinner and (on the Mac) the filter bar at the bottom. A non-page row inside the lazy, reorderable stack would have to be excluded from reordering, sectioning, and scroll-to-page one by one.
+//  - **A cell does no work beyond showing its page.** Its inputs are values the list resolved once (label, selection, whether the page has draft illustrations); its thumbnail is decoded off the main actor and cached (`PageThumbnailImage`); its context menu is a view whose body runs only when the menu opens, and the dialogs the menu leads to are declared once for the list (`pageMenuDialogs`).
+//  - **What changes often is read where it is shown.** The spinner beside a page's label reads the import's activity itself (`PageReadingIndicator`), so a page being read re-evaluates a few indicators, not the list.
+//
+
 import SwiftUI
 import SwiftData
 
@@ -20,6 +33,11 @@ struct ThumbnailSidebar: View {
     @AppStorage(DefaultsKey.filterOption) private var filterOptionString = "all"
     @State private var searchText = ""
     @State private var textFilterAnnounceTask: Task<Void, Never>?
+
+    /// What the page context menus of this list have asked for (delete confirmation, chapter and printed-number alerts, share).
+    @State private var menuRequests = PageMenuRequests()
+
+    private let pipeline = ProjectImportPipeline.shared
 
     private var filterOption: PageFilterOption {
         PageFilterOption(rawValue: filterOptionString) ?? .all
@@ -80,6 +98,7 @@ struct ThumbnailSidebar: View {
     var body: some View {
         // Filter once per body evaluation. Reading `filteredPages` from the ForEach, the visible-page count, and the scroll-to handler ran the whole filter three times on every keystroke and page change.
         let pages = filteredPages
+        let activity = pipeline.activity(for: document)
 
         ScrollViewReader { proxy in
             ScrollView {
@@ -87,10 +106,14 @@ struct ThumbnailSidebar: View {
                     pages: pages,
                     document: document,
                     navigationState: navigationState,
-                    isReorderEnabled: !isAnyFilterActive,
-                    actions: actions
+                    // The import owns the page structure while it runs (see `NavigationState.isStructureLocked`).
+                    isReorderEnabled: !isAnyFilterActive && activity == nil,
+                    activity: activity,
+                    actions: actions,
+                    menuRequests: menuRequests
                 )
             }
+            .pageMenuDialogs(menuRequests, navigationState: navigationState)
             .onChange(of: navigationState.currentPageNumber) { _, newValue in
                 // The selection must never sit inside a folded chapter.
                 navigationState.revealCurrentPage()
@@ -118,6 +141,19 @@ struct ThumbnailSidebar: View {
                     totalPageCount: totalPageCount
                 )
             }
+            // Import Status: pinned above the list for as long as the project is being imported into. Declared last, so it is the outermost inset — above the filter bar where that is at the top too (iOS).
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if activity != nil {
+                    ImportStatusRow(isSelected: navigationState.showsImportStatus) {
+                        navigationState.showImportStatus()
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+                    .padding(.bottom, 4)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                }
+            }
+            .animation(.default, value: activity == nil)
             .onChange(of: filterOptionString) { _, _ in
                 // Announce immediately when status filter changes
                 announceFilterChange()
@@ -200,14 +236,21 @@ struct ThumbnailPageList: View {
     let document: Document
     let navigationState: NavigationState
     let isReorderEnabled: Bool
+    /// The import running in this project, for the indicators beside page labels.
+    var activity: ImportActivity?
     var actions = PageActions()
+    let menuRequests: PageMenuRequests
+
+    /// Every draft illustration, in one query, instead of each cell faulting in its page's captures to look for one.
+    @Query(filter: #Predicate<PageCapture> { $0.isDraft }) private var draftCaptures: [PageCapture]
 
     var body: some View {
         let currentPageNumber = navigationState.currentPageNumber
         let sections = ChapterSections.sections(for: pages)
         let collapsed = navigationState.collapsedChapters
-        // One resolution of the numbering plan for the whole list (see `Document.printedPageLabels`).
-        let printedLabels = document.printedPageLabels()
+        // One resolution of the numbering plan for the whole list (see `Document.pageLabels`).
+        let labels = document.pageLabels()
+        let pagesWithDrafts = Set(draftCaptures.compactMap { $0.page?.persistentModelID })
 
         LazyVStack(spacing: 10) {
             ForEach(sections) { section in
@@ -217,11 +260,13 @@ struct ThumbnailPageList: View {
                             ThumbnailView(
                                 page: page,
                                 isSelected: currentPageNumber == page.pageNumber,
-                                printedLabel: printedLabels[page.pageNumber]
+                                label: labels[page.pageNumber],
+                                hasDraftCaptures: pagesWithDrafts.contains(page.persistentModelID),
+                                activity: activity
                             ) {
                                 navigationState.goToPage(pageNumber: page.pageNumber)
                             }
-                            .pageContextMenu(for: page, in: document, navigationState: navigationState, actions: actions)
+                            .pageContextMenu(for: page, in: document, navigationState: navigationState, actions: actions, requests: menuRequests)
                             .id(page.persistentModelID)  // Use stable model ID for animation
                         }
                         .reorderable(collectionID: section.id)
@@ -320,28 +365,71 @@ struct AddingPagesIndicator: View {
 
 // MARK: - Page label
 
-/// "Page 5" plus the printed page number ("p. iv") when the project has printed numbering configured. Shared by the sidebar and the compact grid.
+/// What a page is called, under its thumbnail: "Page 5", the printed number once the project has numbering ("Page iv"), or "Import Page 5 of 180" for a page the numbering leaves out — with a spinner to its left while the page is waiting to be read. Shared by the sidebar and the compact grid.
 struct PageLabelText: View {
     let page: Page
     let isSelected: Bool
-    /// The printed page number, resolved once for the whole list by the caller (`Document.printedPageLabels()`), not per cell.
-    var printedLabel: String?
+    /// Resolved once for the whole list by the caller (`Document.pageLabels()`), not per cell.
+    let label: PageDisplayLabel
+    var activity: ImportActivity?
     var font: Font = .caption
 
     var body: some View {
         HStack(spacing: 4) {
-            Text(page.title)
+            PageReadingIndicator(page: page, activity: activity)
+            Text(label.short)
                 .lineLimit(1)
                 .truncationMode(.middle)
-            if let printed = printedLabel {
-                Text("· p. \(printed)", comment: "Printed page number next to the project page number")
-                    .lineLimit(1)
-                    .foregroundStyle(.tertiary)
-            }
+                .accessibilityHidden(true)
         }
         .font(font)
         .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-        .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Thumbnail image
+
+/// A page's thumbnail, decoded off the main actor and kept in `ThumbnailCache`, with the page's rotation and display adjustments applied. Shows nothing while the first decode is under way (a few milliseconds), and the "no image" symbol for a page that has no thumbnail at all.
+struct PageThumbnailImage: View {
+    let page: Page
+
+    @State private var decoded: CGImage?
+
+    var body: some View {
+        let data = page.thumbnailData
+        let key = ThumbnailCache.Key(page: page.persistentModelID, byteCount: data?.count ?? 0)
+
+        Group {
+            if let image = ThumbnailCache.shared.image(for: key) ?? decoded {
+                Image(decorative: image, scale: 1, orientation: PlatformImage.combinedOrientation(exif: .up, userRotation: page.rotation))
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .contrast(page.increaseContrast ? 1.3 : 1.0)
+                    .brightness(page.increaseBlackPoint ? -0.1 : 0.0)
+            } else if data == nil {
+                // Placeholder for pages without thumbnails
+                Image("custom.document.badge.questionmark")
+                    .font(.largeTitle)
+                    .foregroundStyle(Color.secondary)
+            } else {
+                // Something must be here while the first decode runs: a task attached to no view at all never starts.
+                Color.clear
+            }
+        }
+        .task(id: key) {
+            guard let data else {
+                decoded = nil
+                return
+            }
+            if let cached = ThumbnailCache.shared.image(for: key) {
+                decoded = cached
+                return
+            }
+            let image = await ThumbnailCache.decode(data)
+            guard !Task.isCancelled else { return }
+            if let image { ThumbnailCache.shared.store(image, for: key) }
+            decoded = image
+        }
     }
 }
 
@@ -351,14 +439,11 @@ struct PageLabelText: View {
 struct ThumbnailView: View {
     let page: Page
     let isSelected: Bool
-    var printedLabel: String?
+    let label: PageDisplayLabel
+    /// Whether the page has illustrations still flagged as drafts — resolved by the list in one query.
+    var hasDraftCaptures = false
+    var activity: ImportActivity?
     let action: () -> Void
-
-    /// Cross-platform thumbnail using PlatformImage helper with user rotation applied
-    private var thumbnail: Image? {
-        guard let data = page.thumbnailData else { return nil }
-        return PlatformImage.from(data: data, userRotation: page.rotation)
-    }
 
     var body: some View {
         VStack(spacing: 4) {
@@ -371,19 +456,8 @@ struct ThumbnailView: View {
                                 .stroke(isSelected ? Color.accentColor : Color.clear, lineWidth: 3)
                         )
 
-                    if let thumbnail {
-                        thumbnail
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .contrast(page.increaseContrast ? 1.3 : 1.0)
-                            .brightness(page.increaseBlackPoint ? -0.1 : 0.0)
-                            .padding(4)
-                    } else {
-                        // Placeholder for pages without thumbnails
-                        Image("custom.document.badge.questionmark")
-                            .font(.largeTitle)
-                            .foregroundStyle(Color.secondary)
-                    }
+                    PageThumbnailImage(page: page)
+                        .padding(4)
 
                     if page.isDone {
                         VStack {
@@ -400,7 +474,7 @@ struct ThumbnailView: View {
                     }
 
                     // Draft illustrations on this page: the reviewer's cue that a rescan is pending.
-                    if page.unwrappedCaptures.contains(where: \.isDraft) {
+                    if hasDraftCaptures {
                         VStack {
                             Spacer()
                             HStack {
@@ -419,14 +493,14 @@ struct ThumbnailView: View {
                 .aspectRatio(8.5/11, contentMode: .fit)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(page.title)
+            .accessibilityLabel(label.short)
             .accessibilityValue(page.isDone
                 ? String(localized: "Reviewed", comment: "Accessibility value for reviewed page")
                 : String(localized: "Not reviewed", comment: "Accessibility value for unreviewed page"))
             .accessibilityAddTraits(isSelected ? .isSelected : [])
             .accessibilityHint(String(localized: "Opens this page", comment: "Accessibility hint for page thumbnail button"))
 
-            PageLabelText(page: page, isSelected: isSelected, printedLabel: printedLabel)
+            PageLabelText(page: page, isSelected: isSelected, label: label, activity: activity)
         }
     }
 }
@@ -486,3 +560,71 @@ struct ThumbnailView: View {
         .modelContainer(container)
         .frame(width: 220, height: 420)
 }
+
+/// A project that is still importing: Import Status pinned on top (selected), the first page read, the second being read, the rest queued.
+#Preview("Importing") {
+    let container = previewContainer()
+    let document = Document(name: "Sample Document", totalPages: 4)
+    container.mainContext.insert(document)
+    let first = Page(pageNumber: 1, text: "Here's to the crazy ones.", imageData: nil, originalFileName: "page1.jpg")
+    let waiting = (2...4).map { Page(pending: $0, imageData: nil, originalFileName: "page\($0).jpg") }
+    let pages = [first] + waiting
+    for page in pages { page.document = document }
+    document.pages = pages
+    try? container.mainContext.save()
+
+    let navigationState = NavigationState()
+    navigationState.setupNavigation(for: document)
+    navigationState.showImportStatus()
+
+    // The sidebar asks the pipeline for the project's activity; in a preview there is none, so the list is shown directly with one.
+    let activity = ImportActivity(
+        documentID: document.persistentModelID,
+        isNewProject: true,
+        phase: .reading,
+        queuedPageIDs: Set(waiting.map(\.persistentModelID)),
+        currentPageID: waiting[0].persistentModelID,
+        completedCount: 1,
+        totalCount: 4
+    )
+
+    return ScrollView {
+        ThumbnailPageList(
+            pages: document.sortedPages,
+            document: document,
+            navigationState: navigationState,
+            isReorderEnabled: false,
+            activity: activity,
+            menuRequests: PageMenuRequests()
+        )
+    }
+    .safeAreaInset(edge: .top, spacing: 0) {
+        ImportStatusRow(isSelected: navigationState.showsImportStatus) {}
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+    }
+    .modelContainer(container)
+    .frame(width: 220, height: 620)
+}
+
+/// Printed numbering: Roman front matter, an unnumbered plate, then the body counting from 1.
+#Preview("Printed page numbers") {
+    let container = previewContainer()
+    let document = Document(name: "Sample Document", totalPages: 5)
+    container.mainContext.insert(document)
+    let pages = (1...5).map { Page(pageNumber: $0, text: "Page \($0)", imageData: nil, originalFileName: "page\($0).jpg") }
+    for page in pages { page.document = document }
+    document.pages = pages
+    try? container.mainContext.save()
+    PageNumbering.startNumbering(at: pages[0], style: .roman, in: document)
+    PageNumbering.startNumbering(at: pages[3], style: .arabic, in: document)
+    PageNumbering.setUnnumbered(true, page: pages[2], in: document)
+
+    let navigationState = NavigationState()
+    navigationState.setupNavigation(for: document)
+
+    return ThumbnailSidebar(document: document, navigationState: navigationState)
+        .modelContainer(container)
+        .frame(width: 220, height: 760)
+}
+

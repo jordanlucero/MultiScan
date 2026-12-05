@@ -23,6 +23,8 @@ struct PageNumberingSettingsView: View {
     @State private var frontMatterStyle: PrintedNumberingStyle
     @State private var additionalRanges: [ResolvedPrintedNumbering.Range]
     @State private var showAdditionalRanges = false
+    /// Pages marked "Unnumbered Page" from a page's menu (project page numbers). The sheet doesn't edit them one by one, but it must carry them through Save — and can clear them.
+    @State private var unnumberedPages: Set<Int>
 
     init(document: Document) {
         self.document = document
@@ -34,6 +36,7 @@ struct PageNumberingSettingsView: View {
         _frontMatterStyle = State(initialValue: front == .arabic ? .roman : front)
         _additionalRanges = State(initialValue: plan?.additionalRanges ?? [])
         _showAdditionalRanges = State(initialValue: !(plan?.additionalRanges.isEmpty ?? true))
+        _unnumberedPages = State(initialValue: plan?.unnumberedPages ?? [])
     }
 
     private var totalPages: Int { max(document.totalPages, 1) }
@@ -42,7 +45,7 @@ struct PageNumberingSettingsView: View {
     private var draftPlan: ResolvedPrintedNumbering {
         var plan = ResolvedPrintedNumbering.simple(startPage: startPage, startValue: startValue, frontMatter: frontMatterStyle)
         plan.ranges.append(contentsOf: additionalRanges.filter { $0.startPage > startPage })
-        return ResolvedPrintedNumbering(ranges: plan.ranges)
+        return ResolvedPrintedNumbering(ranges: plan.ranges, unnumberedPages: unnumberedPages)
     }
 
     var body: some View {
@@ -76,6 +79,15 @@ struct PageNumberingSettingsView: View {
                                 Text(draftPlan.label(forProjectPage: page) ?? "—")
                                     .monospacedDigit()
                             }
+                        }
+                    }
+
+                    if !unnumberedPages.isEmpty {
+                        Section {
+                            LabeledContent("Unnumbered pages", value: unnumberedPages.sorted().map(String.init).formatted(.list(type: .and, width: .narrow)))
+                            Button("Number These Pages Again") { unnumberedPages = [] }
+                        } footer: {
+                            Text("Pages you marked as unnumbered are left out of the count. Mark or unmark a page from its menu in the sidebar.")
                         }
                     }
 
@@ -126,7 +138,7 @@ struct PageNumberingSettingsView: View {
     /// A handful of representative pages: the first, the ones around each range start, and the last.
     private var previewPages: [Int] {
         var pages: Set<Int> = [1, totalPages]
-        for start in [startPage] + additionalRanges.map(\.startPage) {
+        for start in [startPage] + additionalRanges.map(\.startPage) + unnumberedPages.sorted().prefix(2) {
             for page in (start - 1)...(start + 1) where page >= 1 && page <= totalPages { pages.insert(page) }
         }
         return pages.sorted().prefix(10).map { $0 }

@@ -86,8 +86,11 @@ final class SharedImportCoordinator {
 
             let chosenName = batch.name ?? prepared.suggestedName
             let name = chosenName ?? ProjectImportPipeline.defaultProjectName()
-            try await pipeline.createProject(named: name, images: prepared.images, allowsAutomaticTitle: chosenName == nil)
+            // The app is in front for a share-sheet import, so it can ask which model to use (when Settings says to).
+            try await pipeline.createProject(named: name, images: prepared.images, allowsAutomaticTitle: chosenName == nil, engine: pipeline.makeEngineChoice())
             AccessibilityNotification.Announcement(String(localized: "Scan complete. \(prepared.images.count) pages ready for review.")).post()
+        } catch is CancellationError {
+            // The project was deleted while it was being read: that is the user stopping the import, not a failure to report.
         } catch {
             errorMessage = error.localizedDescription
         }

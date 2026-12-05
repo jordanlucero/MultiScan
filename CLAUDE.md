@@ -28,14 +28,16 @@ MultiScan is a multiplatform SwiftUI application (macOS, iOS, iPadOS) that uses 
 8. **Services/AppModelContainer.swift / ProjectStore.swift / SpotlightIndexer.swift / AppRouter.swift**: process-wide container (+ post-load maintenance), read-side model actor, Spotlight reconciler, deep-link router
 9. **Services/ProjectImportPipeline.swift / DroppedFiles.swift / OCRService.swift / PDFImportService.swift / PlatformImage.swift**: the one import path (file/folder/Photos scanning lives in the pipeline, and so does Home's import queue — how many projects an input makes, one at a time, with notices for what couldn't be read), the drop loader (every item provider of a drop → file URLs), OCR and PDF rendering as stateless `nonisolated enum`s with `@concurrent` work, and the single image codec/orientation utility (HEIC/JPEG encoding, thumbnails, EXIF + rotation)
 10. **Services/Preferences.swift**: `DefaultsKey` (the `@AppStorage` keys shared across files) plus the `@Observable` UserDefaults-backed `ExportSettings` (→ `ExportOptions` value) and `NavigationSettings`
-11. **2.0 OCR layer** — `Services/OCREngine.swift` (`OCREngineKind`, `OCREngineConfiguration`, `ModelServerPreset`, `OCREngineSettings.shared`), `Services/VisionDocumentRecognizer.swift` (`RecognizeDocumentsRequest` → `VisionDocumentLayout`, whole-page pass + detail bands), `Services/ModelTranscriber.swift` (Core AI / model-server transcribers, `GuardedTranscriber`), `Services/MarkdownTranscriptConverter.swift` (model markdown → attributed text), `Services/PageSplitter.swift` (Smart Separate's decision), `SharedScan.swift` (`@Model`: the scan two separated pages share) + `Services/PageSeparationService.swift` (separate / rejoin after import, `PageRecognitionService` to read a page again) + `Views/SmartSeparateSheet.swift` (`SmartSeparateModel` + sheet) + `Views/OriginalScanView.swift` (the whole scan behind a separated page), `Services/NormalizedGeometry.swift`. See "OCR Engines & Smart Separate (2.0)".
+11. **2.0 OCR layer** — `Services/OCREngine.swift` (`OCREngineKind`, `OCREngineConfiguration`, `ModelServerPreset`, `OCREngineSettings.shared`), `Services/VisionDocumentRecognizer.swift` (`RecognizeDocumentsRequest` → `VisionDocumentLayout`, whole-page pass + detail bands), `Services/ModelTranscriber.swift` (Core AI / model-server transcribers, `GuardedTranscriber`), `Services/ModelServerCatalog.swift` (what a model server has loaded and with which context; LM Studio load/unload), `Services/MarkdownTranscriptConverter.swift` (model markdown → attributed text), `Services/PageSplitter.swift` (Smart Separate's decision), `SharedScan.swift` (`@Model`: the scan two separated pages share) + `Services/PageSeparationService.swift` (separate / rejoin after import, `PageRecognitionService` to read a page again) + `Views/SmartSeparateSheet.swift` (`SmartSeparateModel` + sheet) + `Views/OriginalScanView.swift` (the whole scan behind a separated page), `Services/NormalizedGeometry.swift`. See "OCR Engines & Smart Separate (2.0)".
 12. **2.0 structure** — `PageCapture.swift` (artwork captures, `@Model`), `Services/InlineAttachments.swift` (capture/table reference attachments, `TextTableModel`), `Views/TextKit/AttachmentViewProviders.swift` (TextKit 2 view providers + `CaptureImageStore`), `Views/ArtworkCaptureView.swift` (crop overlay + `CaptureService`), `Services/ChapterSections.swift` (chapters as sections; reorder semantics), `Services/ChapterDetector.swift` (**on hold**), `Services/PageNumbering.swift` (+ `Views/PageNumberingSettingsView.swift`), `Services/ProjectTitleSuggester.swift` (Foundation Models), `Views/DigestView.swift` (reading mode), `Views/PageStatusFilterMenu.swift` (shared filter control)
+13. **Import as it happens** — `Services/ImportActivity.swift` (`ImportActivity`: one project's import as views observe it; `EngineChoice`; `ImportJournal`), `Views/ImportStatusView.swift` (the status view, the sidebar row and grid button, the spinner beside a page label, the text panel's placeholders, the "which model?" alert), `Services/CloudSyncMonitor.swift` (is CloudKit downloading right now), `Views/ExportShareSheet.swift` (the one share sheet, both platforms). See "Importing while the project is open" and "Sharing".
 
 ### Data Models
 - **Document**: Container for pages with metadata (name, emoji, storage size). Uses optional `pages` relationship with `unwrappedPages` accessor for CloudKit compatibility.
 - **Page**: Individual page with image, rich text, thumbnails, and display settings. All properties have default values for CloudKit sync.
 - **PageCapture** (2.0): an artwork/illustration crop of a page image placed inline in that page's text — pixels (external storage), 400 px thumbnail, source rect (four scalars), `isDraft`, caption. `Page.captures` cascades. The page text carries only a tiny *reference* attachment; see "Inline Attachments (2.0)".
 - **SharedScan** (2.0): the original image behind pages Smart Separate split apart — bytes (external storage) stored **once**, `pages` (the two halves), `document` (cascade from `Document.sharedScans`). A separated page has `imageData == nil`, `sharedScan` set, and `imageCrop` (four scalars) saying which region it shows. **Readers never touch `Page.imageData` directly — they use `Page.imageSource` / `sourceImageData`**, or separated pages show nothing. See "Smart Separate".
+- **`Page.recognitionState`** (`recognitionStateRaw: Int`, additive): `recognized` (0, the default — every page from before this field), `pending` (the page is in the project, its text hasn't been read), `empty` (read, nothing found). It says *where the text stands*, not what is happening now: whether something is reading a pending page is `ImportActivity`'s runtime state. A pending page has `richTextData == nil`; the `attributedText` setter moves `empty` → `recognized` the first time non-empty text is written, and never back — a page the user empties by hand keeps its editor.
 - **2.x additive fields** (no schema-version bump): `Document.uuid`, `Document.lastModified`, `Page.uuid`, `Page.plainText` (stored mirror of the RTF, replaces the old computed decode), `Page.plainTextUpdatedAt`. See "Storage additions (2.x)".
 - **2.0 (schema 3) additive fields**: `Page.visionLayoutData` / `visionTranscript` / `ocrEngine` / `sectionTitle` / `sectionTitleIsAutomatic` / `splitPosition` / `sharedScan` / `cropX…cropHeight` / `captures`; `Document.printedNumberingData` / `isAutoTitled` / `sharedScans`. See "Storage additions (2.x)".
 
@@ -46,7 +48,7 @@ MultiScan is a multiplatform SwiftUI application (macOS, iOS, iPadOS) that uses 
 - `NavigationState` (`@Observable`, one per review view) for page navigation state; `AppRouter` (`@Observable`, one per process) for app-level navigation requests (deep links, search)
 - **All observation is `@Observable`** — there is no `ObservableObject`/`@Published`/`@ObservedObject`/`@StateObject` anywhere in the project, and none should be reintroduced. Owners use `@State`, consumers take a plain `let`, and two-way access uses `@Bindable`/`Bindable(_:)`.
 - `NavigationSettings.shared` is a **single** app-wide instance. It caches its values in stored properties and only writes through to UserDefaults, so separate instances would silently diverge until relaunch — `NavigationState` (its `init(settings:)` default) and the Settings UI both use `.shared`; only tests pass their own `NavigationSettings(defaults:)`.
-- **`NavigationState.currentPageNumber` is the only copy of the current page.** The thumbnail sidebar, page grid, rotors, and deep links all read it / call `goToPage`; there is no mirrored `selectedPageNumber` `@State` in the review views (there used to be, kept in sync by `onChange` handlers in both directions). Likewise `ReviewView`'s split-view `columnVisibility` is a `Binding` derived from `@AppStorage("showThumbnails")`, not a second piece of state.
+- **`NavigationState.currentPageNumber` is the only copy of the current page — and it is `nil` while Import Status is showing** (`showsImportStatus`; the page it stands in for is kept privately and comes back with `hideImportStatus()` / `goToPage`). A view that needs "the page on screen" must cope with none. The thumbnail sidebar, page grid, rotors, and deep links all read it / call `goToPage`; there is no mirrored `selectedPageNumber` `@State` in the review views (there used to be, kept in sync by `onChange` handlers in both directions). Likewise `ReviewView`'s split-view `columnVisibility` is a `Binding` derived from `@AppStorage("showThumbnails")`, not a second piece of state.
 - `ContentView` gives the review view `.id(document.persistentModelID)`, so a deep link that switches straight from one open project to another gets fresh `@State` (navigation, controllers) for the new document.
 - **`FocusedValues` entries use `@Entry`** (`MultiScanApp.swift`) — the macro synthesizes the key type and accessors. Don't reintroduce hand-written `FocusedValueKey` conformances. Every entry must be `Optional` with no initializer, since a focused value always defaults to `nil`.
 
@@ -58,14 +60,12 @@ Both targets build with **`SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor`** and **`S
 - **Mark `nonisolated` what must run off the main actor or satisfy framework protocols**: the `@Model` classes (`ProjectStore` reads them on its model actor), pure helpers (`RichTextArchiver`, `PageTextStyle`, `TextManipulationService`, `TextStatistics`, `PlatformImage`, `OCRService`, `PDFImportService`, `SharedImportInbox`, `SchemaVersioning`), and every `Sendable`/`Codable`/`Transferable` value type that crosses actors (`TextExportCache`, `PageCacheEntry`, `TextExportResult`, `ExportOptions`, `RichText`, the search hits, the query filters…). Actors (`ProjectStore`, `SpotlightIndexer`) keep their own isolation; their statics and nested types are marked `nonisolated` explicitly so the actor can use them synchronously.
 - **App Intents types are the exception that stays main-actor isolated.** `nonisolated` on an intent/entity/query *type* is rejected by the compiler because it propagates onto the `@Parameter`/`@Property`/`@Dependency` storage ("'nonisolated' cannot be applied to mutable stored properties"). So those structs take the default. Members that witness the framework's nonisolated requirements are inferred `nonisolated` (the explicit `nonisolated` on `init()`, `title`, `supportedModes`, `parameterSummary`, `displayRepresentation`, `attributeSet`, `transferRepresentation` just makes that visible) — **which includes `perform()`**, so every `perform()` that touches `AppRouter`, the main context, or the pipeline must be written `@MainActor func perform()`; without it the body is nonisolated and those calls fail. A `nonisolated` member that needs a `@Property` value reads it through the backing storage (`_name.wrappedValue`), a plain Sendable stored property readable from any isolation (SE-0434). In a `nonisolated init`, assign the plain stored properties *before* the wrapped ones: a wrapped-property assignment counts as a use of `self`. `MultiScanShortcuts` has no wrappers and is simply `nonisolated`.
 - **`nonisolated` on a type does not reach its extensions.** Members declared in `extension SomeNonisolatedType { … }` get the main-actor default, so an extension whose members run off the main actor must be written `nonisolated extension` (the filter/sort extensions in `EntityQueries.swift`, `PlatformFont`, `ProjectTextExport`, the `String` helpers in `ProjectStore`).
-- **Background work is `@concurrent`**, never `Task.detached` (the one exception is the fire-and-forget donation cleanup in `ProjectMaintenance`): `OCRService.processImageData`, `PDFImportService.renderPDF`, `ProjectImportPipeline.scan`, `TextExporter.buildResult`, `SmartCleanupModel.computeOptions`, `ImageViewer.decode`, `PlatformImage.heicReencodingInBackground`, `TextExportCacheService.decodeCacheInBackground`, `CreateProjectIntent.stageFiles`. Under approachable concurrency a plain `nonisolated async` function runs on its *caller's* actor, which is what `OCRService.processImages` and `TextExporter.export` rely on: they take non-Sendable arguments (a progress closure, a `Document`) and only hand `Sendable` snapshots to the `@concurrent` stage.
+- **Background work is `@concurrent`**, never `Task.detached` (the one exception is the fire-and-forget donation cleanup in `ProjectMaintenance`): `OCRService.readLayout` / `primaryText` / `thumbnails` / `optimizedCopy`, `ThumbnailCache.decode`, `PDFImportService.renderPDF`, `ProjectImportPipeline.scan`, `TextExporter.buildResult`, `SmartCleanupModel.computeOptions`, `ImageViewer.decode`, `PlatformImage.heicReencodingInBackground`, `TextExportCacheService.decodeCacheInBackground`, `CreateProjectIntent.stageFiles`. Under approachable concurrency a plain `nonisolated async` function runs on its *caller's* actor, which is what `TextExporter.export` relies on: it takes a non-Sendable argument (a `Document`) and only hands `Sendable` snapshots to the `@concurrent` stage.
 - **`@Model` objects never cross actors.** `ProjectStore` returns `Sendable` snapshots; the main actor passes `PersistentIdentifier`s or value snapshots the other way.
-
-## Development Commands
 
 ## Testing
 
-`MultiScanTests` is a Swift Testing unit-test bundle hosted by the app (`TEST_HOST`), so tests `@testable import MultiScan` and exercise the real types — SwiftData models in in-memory containers (`Fixtures.makeProject`, `TestSupport.swift`), `NavigationState`, `PageTextController` without a text view, `SmartCleanupModel` edits, the export cache and exporter, `RichTextArchiver`, `TextManipulationService`, `PlatformImage`, `ProjectStore` (its own `ModelActor` over the test container), `SchemaValidationService`, `AppRouter`, the preference objects, and (2.0) `PageSplitter`, `PageNumbering` (page-anchored plans, reorder/insert/delete, the version-1 conversion), `ChapterSections` (container semantics, undo of marks, fold state), import planning (`ImportPlanTests`: how an input divides into projects, filename order through `prepare`, unreadable PDFs, generic-filename detection, notice text; `ImportQueueTests`: one import end to end into the hosted app's in-memory store), page separation (geometry, the crop-aware image pipeline, and **separate → rejoin → read again on a synthetic open-book image through the real Vision pipeline** — `Fixtures.spreadImage()`), recognition (the Vision band merge, small print under body text through real Vision, the model-server client's stream parsing, the circuit breaker), inline attachments + RTFD round trips + capture insertion, `MarkdownTranscriptConverter`, and the title suggester's dossier. (`ChapterDetector`'s tests are parked with the feature.) Run with ⌘U or:
+`MultiScanTests` is a Swift Testing unit-test bundle hosted by the app (`TEST_HOST`), so tests `@testable import MultiScan` and exercise the real types — SwiftData models in in-memory containers (`Fixtures.makeProject`, `TestSupport.swift`), `NavigationState`, `PageTextController` without a text view, `SmartCleanupModel` edits, the export cache and exporter, `RichTextArchiver`, `TextManipulationService`, `PlatformImage`, `ProjectStore` (its own `ModelActor` over the test container), `SchemaValidationService`, `AppRouter`, the preference objects, and (2.0) `PageSplitter`, `PageNumbering` (page-anchored plans, reorder/insert/delete, the version-1 conversion), `ChapterSections` (container semantics, undo of marks, fold state), import planning (`ImportPlanTests`: how an input divides into projects, filename order through `prepare`, unreadable PDFs, generic-filename detection, notice text; `ImportQueueTests`: one import end to end into the hosted app's in-memory store), page separation (geometry, the crop-aware image pipeline, and **separate → rejoin → read again on a synthetic open-book image through the real Vision pipeline** — `Fixtures.spreadImage()`), recognition (the Vision band merge, small print under body text through real Vision, the model-server client's stream parsing — reasoning, cut-off answers, loops — LM Studio's model list and the use-or-load plan, the server options, the circuit breaker), inline attachments + RTFD round trips + capture insertion, `MarkdownTranscriptConverter`, and the title suggester's dossier. (`ChapterDetector`'s tests are parked with the feature.) `ImportProgressTests` covers the import as it happens: pages exist before they are read and are read in turn, a blank page ends `empty`, pages added mid-project land in place, a spread is separated while it is read, the project is prepared while the engine is still being chosen, deleting a project mid-import stops the import, plus `ImportActivity` statuses, the journal, and the cache's `reconcile`/`shiftEntries`. Tests that recognize text pass `configuration: .default` / `EngineChoice(configuration: .default)` — **never the default argument, which is the developer's own Debug OCR Engine setting**. Run with ⌘U or:
 
 ```bash
 xcodebuild -scheme MultiScan -destination 'platform=macOS' test
@@ -100,11 +100,9 @@ xcodebuild -scheme MultiScan clean
 
 ## Key Implementation Details
 
-- **App Sandbox**: Enabled with read-only user file access (`com.apple.security.files.user-selected.read-only`). **Outgoing network (`com.apple.security.network.client`) is granted to Debug builds only** (`ENABLE_OUTGOING_NETWORK_CONNECTIONS[config=Debug]`), for the Debug-only model-server OCR engine; Release keeps the tighter sandbox. `Info.plist` carries `NSAllowsLocalNetworking` (ATS exception for local `http://` only) and `NSLocalNetworkUsageDescription`.
+- **App Sandbox**: Enabled with read/write user-selected file access (`ENABLE_USER_SELECTED_FILES = readwrite` → `com.apple.security.files.user-selected.read-write`). Read/write is for the share sheet's **Save As…** only: with the read-only entitlement AppKit refuses to show a save panel at all ("needs User Selected File Read/Write"). MultiScan still never writes to a file it was given to import. **Outgoing network (`com.apple.security.network.client`) is granted to Debug builds only** (`ENABLE_OUTGOING_NETWORK_CONNECTIONS[config=Debug]`), for the Debug-only model-server OCR engine; Release keeps the tighter sandbox. `Info.plist` carries `NSAllowsLocalNetworking` (ATS exception for local `http://` only) and `NSLocalNetworkUsageDescription`.
 - **Minimum Deployment**: macOS 27.0, iOS/iPadOS 27.0
-- **SwiftData Container**: Automatically manages SQLite database for Item model
-- **Navigation**: Split view pattern suitable for document-based or list-detail interfaces
-- **CloudKit Sync**: Enabled via `.private("iCloud.co.jservices.MultiScan")` container
+- **CloudKit Sync**: Optional and off by default; when the user turns it on, the `.private("iCloud.co.jservices.MultiScan")` container
 
 ## Multiplatform Architecture (2.0)
 
@@ -125,7 +123,7 @@ ReviewView (owns NavigationState, PageTextController, SmartCleanupModel, all she
 - **The toolbar is declared once** (`reviewToolbar`) and attached to the detail content in both layouts. Back + Previous/Next carry `.visibilityPriority(.high)` so they outlast everything else when a window narrows (iOS 27 / macOS 26.1 overflow); the page-grid button is `.hidden(!isCompact)`; only the per-OS item sets (`macToolbarItems` vs. `moreMenu`) are split with `#if os`. Inside `moreMenu`, Smart Cleanup appears only on compact (iPad has the inspector pane) and the text-panel toggle only on regular.
 - **Digest has exactly two entry points.** The menu bar's View ▸ Read in Digest (⌘⇧D; macOS and iPadOS) — on the Mac that is the *only* one — and, on iOS/iPadOS in every size class, a toolbar button carrying `.visibilityPriority(.low)` so it is the first item to fold into the toolbar's overflow menu. There is no Digest button in the thumbnail sidebar or the More menu; don't add one back.
 - **The thumbnail sidebar has no project-action row** (the Digest button and the ellipsis menu were removed). It is the page list and the filter bar. Page Numbering and Smart Separate Pages live in the File menu and, on iOS, the More menu's Project section.
-- **`body` is composed in three functions** (`focusedValues`, `presentations`, `lifecycle`): as one modifier chain it exceeds what the type checker solves in a single expression. Add a modifier to the function it belongs to rather than growing one of them without bound.
+- **`body` is composed in five functions** (`focusedValues`, `presentations`, `dialogs`, `lifecycle`, `importFollowing`): as one modifier chain it exceeds what the type checker solves in a single expression. Add a modifier to the function it belongs to rather than growing one of them without bound.
 - **Back button placement**: `.navigation` on macOS, `.topBarLeading` on iOS. `.navigation` is swallowed by the sidebar toggle in an iPadOS split-view detail column — that was the long-standing missing Back button on iPad and regular-width iPhones.
 - **Session ownership**: `ReviewView` creates the `PageTextController` on every page switch (`loadTextController`, which detaches the outgoing controller first) and the `SmartCleanupModel` once. `RichTextSidebar` only displays them, so it serves as inspector and as bottom sheet unchanged, and the compact "More" menu edits through the same controller (Remove Line Breaks and Smart Cleanup get undo on iPhone too). After a batch Smart Cleanup rewrites the current page behind the editor, `reloadTextController()` rebuilds it.
 - **Compact sheet choreography**: the text sheet (`interactiveDismissDisabled`) steps aside while the page grid, export panel, Smart Separate sheet, or progress popover is up (`onChange` handlers clear `showTextSheet`, `onDismiss`/`onChange` restore it) — iOS allows one presented sheet per host. **The same goes for confirmation dialogs and alerts declared on `ReviewView`** (`isShowingDialog`: the pending page operation, its error alert, the chapter editor, the delete confirmation): with the text sheet up they simply never appear (checked in the simulator), so the sheet steps aside for them too. A new dialog on `ReviewView` must be added to `isShowingDialog`.
@@ -135,34 +133,55 @@ ReviewView (owns NavigationState, PageTextController, SmartCleanupModel, all she
 
 | View | macOS | iOS/iPadOS |
 |------|-------|------------|
-| `ReviewView` toolbar | Back + Prev/Next, then discrete icon buttons (order / review / progress / inspector). No Digest button — View ▸ Read in Digest only | Back + Prev/Next + page grid (compact only) + "More" (ellipsis) menu containing Smart Cleanup (compact only), review, image, scan (separate / rejoin / read again), chapter, project (Page Numbering, Smart Separate Pages), panel (regular only), export actions, statistics + a low-priority **Read in Digest** button (all size classes; overflows first); progress popover attaches to the "More" menu button (can't anchor to a menu item), so it opens below it on iPad and as a sheet on iPhone; no navigation title on iOS/iPadOS (macOS keeps title + page-count subtitle) |
-| `pageContextMenu` (thumbnails + page grid) | Info (incl. printed page + OCR engine), share/copy, capture artwork, chapter, scan (Separate into Two Pages… / Rejoin Separated Pages…, Recognize Text Again…, Restore Apple Vision Text…), rotation, adjustments, move, delete | Same, plus "Insert Pages Before/After" (insert-at-position is deliberately iOS-only; `ReviewView` passes the actions on both platforms, the menu shows them under `#if os(iOS)`) |
+| `ReviewView` toolbar | Back + Prev/Next, then discrete icon buttons (order / review / progress / inspector). No Digest button — View ▸ Read in Digest only | Back + Prev/Next + page grid (compact only) + "More" (ellipsis) menu containing Smart Cleanup (compact only), review, **Page** (the same page-number / Share Page Text… / Scan ▸ / Adjust ▸ items as the page context menu, plus Capture Artwork…, which the context menu no longer has), chapter, project (Page Numbering, Smart Separate Pages), panel (regular only), export actions, statistics + a low-priority **Read in Digest** button (all size classes; overflows first); progress popover attaches to the "More" menu button (can't anchor to a menu item), so it opens below it on iPad and as a sheet on iPhone; no navigation title on iOS/iPadOS (macOS keeps title + page-count subtitle) |
+| `pageContextMenu` (thumbnails + page grid) | Page-number submenu (its label is what the page is called), Share Page Text…, chapter, **Scan ▸**, **Adjust ▸**, move, delete — see "Page Context Menu" | Same, plus "Insert Pages Before/After" (insert-at-position is deliberately iOS-only; `ReviewView` passes the actions on both platforms, the menu shows them under `#if os(iOS)`) |
 | Chapter headers (sidebar + page grid) | `ChapterDisclosureHeader`: native disclosure triangle, title, page count when folded | Same view; the `DisclosureGroup` is tinted `.primary` because iOS otherwise draws its label in the accent color |
 | `SlideGridView` (iPhone page grid) | — | 2.0: status filter (shared `PageStatusFilterMenu`) beside the search field in the **bottom bar** (`DefaultToolbarItem(kind: .search, placement: .bottomBar)` + `ToolbarSpacer` + `ToolbarItem(.bottomBar)`), synced into `NavigationState` like the sidebar; collapsible chapter sections with the same reorder container as the sidebar; forwards review-view page actions after dismissing itself (`PageActions.deferred(by:)`) |
 | `PageStatusFilterMenu` | Borderless menu button in the glass filter bar | Bottom-bar item. Active state = filled symbol variant + accent tint (Mail/Files convention); no custom capsule background (2.0 fix) |
 | Inline tables | Native `NSTextTable` in the editor, export preview, Digest, and RTF export (`TextTableRendering`) | Read-only `TableAttachmentView`; export flattens to tab-separated text |
-| `RichTextSidebar` header | Page # + copy button, B/I/U/S + remove-line-breaks toolbar | Page # + copy button only (see formatting note below); Remove Line Breaks moves into the Smart Cleanup pane (iPad) or the More menu (iPhone) |
-| `ExportPanelView` | Two-pane HStack (preview left, options right), radio-group picker | Vertical NavigationStack sheet (preview top, options below), segmented picker, share/dismiss in the nav bar |
+| `RichTextSidebar` header | The page's label ("Page 7 of 180" / "Page vii" / "Import Page 7 of 180") + copy button; B/I/U/S + remove-line-breaks toolbar **only while an editor is showing** (not for a page waiting to be read, a "No Text" page, or no page) | The label + copy button only (see formatting note below); Remove Line Breaks moves into the Smart Cleanup pane (iPad) or the More menu (iPhone) |
+| `ExportPanelView` | Two-pane HStack (preview left, options right), radio-group picker; Cancel + **Share…** (the only way out — the share sheet carries Save As… and Copy Text) | Vertical NavigationStack sheet (preview top, options below), segmented picker, one share button + dismiss in the nav bar |
 | `HomeView` | Bare content in the window toolbar | Wrapped in NavigationStack, "MultiScan" title, gear (Settings) + plus toolbar; grid is fixed 2 columns on iPhone portrait, adaptive otherwise |
-| Adding pages to an open project | Pickers close at once; `AddingPagesIndicator` (spinner, no percentage) is pinned to the bottom of the thumbnail sidebar, above the filter bar | Same indicator at the bottom of the sidebar (iPad) or of the `SlideGridView` sheet (iPhone) |
-| `DocumentCard` | Double-click opens | Single tap opens |
+| Adding pages to an open project | Pickers close at once; `AddingPagesIndicator` is pinned to the bottom of the thumbnail sidebar only until the pages are in the project. From then on they are pages waiting to be read: spinner beside each label, **Import Status** pinned above the list | Same in the sidebar (iPad); on iPhone the indicator sits at the bottom of the `SlideGridView` sheet and Import Status is a button in its bottom bar |
+| `DocumentCard` | Double-click opens — also while the project is importing; force click on the name starts a rename (`ForceClickDetector`, an `NSEvent` pressure monitor confined to the card) | Single tap opens — also while importing |
 | Settings | Custom Settings `Window` scene (workaround) | `SettingsSheetView` sheet from the Home gear button → Import & Storage / Viewer panes. All in `Views/SettingsView.swift`; the two panes are shared across platforms |
 
 ### ⚠️ Text Formatting on iOS — Do Not "Fix"
 
 The iOS text panel header intentionally has **no Bold/Italic/Underline/Strikethrough buttons**. This is not apparent from the code: the editor's `UITextView` has `allowsEditingTextAttributes = true`, so the **system provides formatting controls in the edit menu / keyboard bar** (and the Format menu commands work for iPad hardware keyboards via `FocusedValues.pageTextController`). Do not add in-app formatting buttons on iOS.
 
-### Undo
+### Importing while the project is open
 
-Typing undo is native to the platform text views on **both** platforms (macOS `allowsUndo`; iOS automatic, including shake-to-undo and three-finger swipe). Programmatic edits (formatting, Remove Line Breaks, Smart Cleanup) register snapshot undo through `PageTextController.performEdit`, joining the same undo stack. Undo history is cleared when a page loads into the editor.
+A project exists — and can be opened — from the moment its import starts. Nothing about a project on screen may assume its page list is settled.
+
+**The pipeline works page by page** (`ProjectImportPipeline`, one job at a time through `schedule`): it inserts the `Document` with its final `totalPages`, inserts every page as `pending` (image + thumbnail, in batches of 16 with a save and a yield between), then for each page runs **stage 1** `OCRService.readLayout` (Apple Vision: layout, transcript, the Smart Separate decision — a spread becomes two pending pages sharing a `SharedScan` right here) and **stage 2** `OCRService.primaryText` (the engine's text), saving after each page. `finish` reconciles the export cache once (`TextExportCacheService.reconcile`), adds the bytes it wrote to `cachedStorageBytes`, and removes the journal entry.
+
+**`ImportActivity`** (`@Observable`, `pipeline.activity(for:)`, `nil` when nothing is importing into the project) is what every view reads: `phase` (`.adding` / `.reading`), `currentPageID`, `queuedPageIDs`, `completedCount` / `totalCount` / `fraction`, `engineName`, and `structureVersion` (bumped whenever the import inserts pages or separates a scan). Views read as little of it as they need — `DocumentGridItem` reads only whether there is one; the fraction is read inside the card's thumbnail — so a page being read doesn't re-evaluate lists.
+
+**What `ReviewView` does about it:**
+- A *new* project opens on **Import Status** (`NavigationState.showImportStatus()`): `ImportStatusView` takes the viewer's place and the text panel says "Choose a page" with no header. Choosing a page leaves it; `ImportStatusRow` (pinned above the thumbnail list with `safeAreaInset`, **never a row of the lazy reorderable stack**) or the page grid's `ImportStatusButton` returns to it. When the import ends it goes away by itself.
+- `.onChange(of: activity?.structureVersion)` → `NavigationState.pagesDidChange()`: re-reads the page order and stays on the page that was showing (tracked by `PersistentIdentifier`, since its number may have moved).
+- **A pending page has no `PageTextController`** (`makeTextController` returns `nil`): the import is about to write its text, and a controller holding the empty text could save it back over the new. `.onChange(of: currentPage?.recognitionState)` creates the controller the moment the page is read.
+- The text panel shows, by `recognitionState`: `pending` → `PageTextStatusView` ("Processing…" / "In queue" with a spinner; "Not Recognized Yet" + **Recognize Text** when no import has the page — an interrupted import, or a project still importing on another device); `empty` → `EmptyPageTextView` ("No Text" + **Add…**, which only flips the state to `recognized`); `recognized` → the editor. **The header always shows the page's label; the formatting buttons appear only with an editor.** Statistics and Smart Cleanup panes stay if enabled.
+- **Structure is locked while a project imports** (`NavigationState.isStructureLocked`): reorder, delete, separate/rejoin, and read-again are disabled. The pipeline owns page numbers until it finishes; rename, review marks, navigation, and editing pages that have been read all work.
+
+**"Which model?"** (`EngineChoice`): with Settings ▸ OCR Engine ▸ *Always ask which model to use* on (`OCREngineSettings.asksEachImport`; **Debug builds only**, like the rest of that pane — Release has Apple Vision alone), `pipeline.makeEngineChoice()` returns a choice that asks when the import starts. `engineOptions()` offers Apple Vision, the Core AI model if one is set, and **at most three** of the server's models (`maximumServerModels`, the configured one first — there is a TODO to revisit the cap). When Vision is all there is, nothing is asked. The project, its pages, and stage 1 all proceed while the alert is up; only stage 2 waits (`session.engine.value()`). The alert is `engineChoiceAlert()`, attached to Home, `ReviewView` (inactive while the page grid is up), and `SlideGridView` — whichever is in front. `answerEngineRequest` always clears the request, so the alert can't reappear on the next view.
+
+**Deleting a project stops its import.** Delete… on a `DocumentCard` is enabled while the project imports — it is the way to cancel one; there is no separate Stop control. `HomeView.deleteDocument` (and `ProjectMaintenance.deleteProjects`, for the Delete intent) call `pipeline.cancelImport(of:)` and then delete **in the same main-actor turn**. `cancelImport` cancels the job's reading task (`cancellable(for:)` wraps the insert-and-read part of every job — new project, added pages, a resumed import — and registers how to stop it), which drops the model server's request so the model stops generating (or stops loading), removes the journal entry, and clears the activity. The job then unwinds and finds the project gone: every place it comes back to after an `await` checks `isLive(page)` / the document before touching a model, `fail` and `discard` included — **keep it that way; reading a deleted model after the save traps in SwiftData.** A cancelled job never posts a failure notice (`SharedImportCoordinator` swallows the `CancellationError` too). A project that has no `Document` yet (its PDF is still rendering; Home shows a placeholder card) has no menu and can't be stopped this way.
+
+**Failure and interruption:** a page whose recognition fails becomes an `empty` page (`ocrEngine = "vision(failed: …)"`) and the import goes on; one notice at the end says how many. An import that can't produce anything, or is cancelled, discards a *new* project — `AppRouter.closeRequest` closes it first if it is open. **Interrupted imports resume**: `ImportJournal` (UserDefaults, project uuid → engine, Smart Separate, optimize; deliberately local, not synced, so a second device never picks up the same import) is read by `resumeInterruptedImports()` after post-load maintenance, and the pending pages are read where they were left. On another device those pages simply arrive `pending`. **An import is picked up again at most `maximumAutomaticResumes` (2) times** (`Entry.resumeCount`): if reading a page took the app down, resuming at every launch would take it down at every launch — the share inbox's "attempted at most once" rule, for the same reason. After that the pages stay "Not Recognized Yet" with their own Recognize Text button. A new project interrupted before any page went in (the scans were only in memory) is deleted at the next launch.
+
+**⚠️ Blocking image work on the cooperative pool is bounded.** `OCRService.thumbnails` decodes three scans at a time, and `ThumbnailCache.decode` goes through an actor (one at a time). A HEIC decode blocks its thread waiting on the video decoder's own workers; sixteen side by side parked every pool thread in `VTTileDecompressionSessionDecodeTile` and the import stopped at 0 % CPU (seen in the simulator, found with `sample`). Don't fan image decodes out across a whole batch.
+
+**`DocumentCard`** opens, renames, changes emoji, and deletes (which stops the import) during an import (export and optimize wait). Its thumbnail area shows the existing spinner over `ImportProgressFill` — a `Color.primary.opacity(0.26)` level that rises from the bottom with the fraction (`.easeInOut`), contrasting with the card in light and dark, and fading into the thumbnail when the import ends. The page count is right from the first moment (`Document(totalPages:)`). The small spinner after the reviewed percentage means *this project* is still arriving from iCloud: `CloudSyncMonitor.shared.isDownloading` (an `NSPersistentCloudKitContainer` import event in flight) **and** `Document.isAwaitingCloudData` (fewer pages here than `totalPages`, or a separated page without its scan).
 
 ### Adding pages to an open project
 
-`ReviewView.addPages(fileURLs:)` / `addPages(photos:)` return immediately: the work is queued (`enqueueAddition`, one addition at a time — each numbers its pages from where the project ends *when it starts*, so two running together would hand out the same numbers) and `isAddingPages` drives the pinned `AddingPagesIndicator` in `ThumbnailSidebar` / `SlideGridView`. There is deliberately **no progress bar or percentage** for additions, and the Photos sheet closes as soon as photos are chosen. New pages arrive in filename order (`prepare` sorts images and PDFs as one list). A PDF that can't be opened is reported through `operationError` (on iPhone the page grid closes first — the alert can't appear over it) and the rest of the selection is still added. An open project is **not** a drop target; only Home accepts drops.
+`ReviewView.addPages(fileURLs:)` / `addPages(photos:)` return immediately. Preparing the files (reading, PDF rendering) is queued per view (`enqueueAddition`) and shows the pinned `AddingPagesIndicator`; once the pages are in the project they get **the same live treatment as a new import** — pending pages with spinners, the Import Status entry — and **the view stays on the page it was on** (it no longer jumps to the first new page). The pipeline queues the reading itself, so two additions never hand out the same page numbers. There is deliberately **no progress bar or percentage** for additions, and the Photos sheet closes as soon as photos are chosen. New pages arrive in filename order (`prepare` sorts images and PDFs as one list). A PDF that can't be opened is reported through `operationError` (on iPhone the page grid closes first — the alert can't appear over it) and the rest of the selection is still added. An open project is **not** a drop target; only Home accepts drops.
 
 ### Insert Pages at Position (iOS only)
 
-`ReviewView.addPages(images:insertAfter:)` → `ProjectImportPipeline.addPages(to:images:insertAfter:in:)` supports inserting after a specific page number: existing pages/cache entries at or beyond the insertion point are shifted, then `TextExportCacheService.insertEntries(for:in:shiftingFrom:by:)` updates the cache in memory (no external-storage rebuild). Appending (the only path reachable on macOS) still uses `addEntries`. After either, navigation refreshes with `refreshPageOrder()` (not `setupNavigation`, which would reset to page 1) and jumps to the first new page.
+`ReviewView.addPages(images:insertAfter:)` → `ProjectImportPipeline.addPages(to:images:insertAfter:in:)` supports inserting after a specific page number (appending is the only path reachable on macOS). Existing pages and cache entries at or beyond the insertion point are shifted *up front* (`TextExportCacheService.shiftEntries`), the new pages go in pending, and navigation follows through `pagesDidChange()` (not `setupNavigation`, which would reset to page 1) — the page on screen stays on screen.
 
 ### Save Protection beyond the debounce
 
@@ -183,12 +202,14 @@ The `.commands` block is shared across platforms — iPadOS renders them in its 
 
 The app uses SwiftData with CloudKit for automatic iCloud sync across devices.
 
-### ModelContainer Configuration (`MultiScanApp.swift`)
+### ModelContainer Configuration (`Services/AppModelContainer.swift`)
 ```swift
 let modelConfiguration = ModelConfiguration(
-    schema: schema,
     isStoredInMemoryOnly: false,
-    cloudKitDatabase: .private("iCloud.co.jservices.MultiScan")
+    groupContainer: .none,   // load-bearing — see "Share sheet"
+    cloudKitDatabase: iCloudSyncEnabled
+        ? .private("iCloud.co.jservices.MultiScan")
+        : .none
 )
 ```
 
@@ -413,7 +434,7 @@ Text handling is built directly on **TextKit 2** with `NSAttributedString` as th
 | File | Role |
 |------|------|
 | `Services/RichTextArchiver.swift` | Persistence format (RTF), legacy migration, font normalization, `PageTextStyle` fonts |
-| `Services/RichTextSupport.swift` | `RichText` Transferable wrapper (Sendable, pre-encoded RTF + plain text) |
+| `Services/RichTextSupport.swift` | `RichText`: the Sendable share payload (pre-encoded RTF/RTFD + plain text + a name) — see "Sharing" |
 | `Views/TextKit/PageTextView.swift` | `NSTextView`/`UITextView` subclasses on an explicit TextKit 2 stack |
 | `Views/TextKit/PageTextEditor.swift` | `NSViewRepresentable`/`UIViewRepresentable` hosting the editor |
 | `Views/TextKit/PageTextController.swift` | `@Observable` editing controller (load/save/format/cleanup/find/statistics); `TextStatistics` lives with the text algorithms in `Services/TextManipulationService.swift` |
@@ -458,33 +479,38 @@ Page text is persisted as **RTF `Data` with `@Attribute(.externalStorage)`** —
 ```swift
 @Model
 final class Page {
-    /// RTF data (current) or legacy JSON-encoded AttributedString (pre-2.0)
+    /// RTF (text only), flattened RTFD (text + inline attachments), or legacy JSON-encoded AttributedString (pre-2.0)
     @Attribute(.externalStorage)
     var richTextData: Data?
+
+    /// Stored plain-text mirror of `richTextData` — search, filters, statistics, Spotlight
+    @Attribute(.allowsCloudEncryption)
+    var plainText: String = ""
 
     var attributedText: NSAttributedString {
         get { RichTextArchiver.attributedString(from: richTextData) }
         set {
-            richTextData = RichTextArchiver.rtfData(from: newValue)
-            lastModified = Date()
+            richTextData = RichTextArchiver.richTextData(from: newValue)   // RTF, or RTFD with attachments
+            plainText = InlineAttachments.searchablePlainText(of: newValue)
+            if recognitionState == .empty, newValue.length > 0 { recognitionState = .recognized }
+            let now = Date()
+            lastModified = now
+            plainTextUpdatedAt = now
+            document?.lastModified = now
         }
-    }
-
-    /// Plain text accessor for search/statistics
-    var plainText: String {
-        RichTextArchiver.plainText(from: richTextData)
     }
 }
 ```
 
 **Key points:**
-- Stored property is still `richTextData: Data?` — same name/type as 1.x, so the SwiftData/CloudKit schema did not change. The **format** inside the blob changed, which is why `SchemaVersioning.currentVersion` is 2.
+- Stored property is still `richTextData: Data?` — same name/type as 1.x, so the SwiftData/CloudKit schema did not change. The **format** inside the blob changed twice: JSON → RTF was schema version 2, RTFD for pages with attachments is version 3 (`SchemaVersioning.currentVersion`).
+- `plainText` is a **stored** column, not a decode of the RTF — see "Storage additions (2.x)". The setter is the single funnel that keeps it, `plainTextUpdatedAt`, and `Document.lastModified` in step.
 - `lastModified` updates in the `attributedText` setter, so it only fires on local writes — remote CloudKit sync writes directly to `richTextData` and won't bump the timestamp. `init` encodes directly into `richTextData` for the same reason.
 - Callers snapshot `attributedText` once per page (`PageTextController` does this) rather than reading it repeatedly — decode happens on every get.
 
 ### RichTextArchiver (`Services/RichTextArchiver.swift`)
 The single owner of the persistence format:
-- `rtfData(from:)` — encode via `NSAttributedString.data(from:documentAttributes:)`
+- `richTextData(from:)` — what writes call: `rtfData(from:)` (encode via `NSAttributedString.data(from:documentAttributes:)`) for text-only pages, `rtfdData(from:)` when the text has attachments
 - `attributedString(from:)` — **format-sniffing decode**: RTF data always starts with `{\rtf`; anything else goes through the legacy JSON path
 - `decodeLegacyJSON(_:)` — decodes pre-2.0 Codable `AttributedString` and maps old SwiftUI attributes (`inlinePresentationIntent`, SwiftUI `Font` bold/italic, underline/strikethrough) onto platform fonts/attributes
 - `normalizedForStorage(_:)` / `normalizedForDisplay(_:)` — font normalization (below)
@@ -498,23 +524,25 @@ Fonts are normalized at the pipeline boundaries so content is portable and each 
 - **Display font**: platform body font (`PageTextStyle.displayFont`), applied when loading text into the editor.
 - `RichTextArchiver.normalizing(_:to:baseSizeOfExisting:)` swaps each run's font for the base font carrying that run's bold/italic traits **and relative size** (headings from markdown engines / chapter titles are `PageTextStyle.headingFont(level:base:)`: bold + 1.6×/1.35×/1.15×, which survives both directions), strips display-only colors (pasted content!), and passes every other attribute — attachments included — through untouched.
 
-## Share Sheet / Transferable Architecture
+## Sharing (`Views/ExportShareSheet.swift`, `Services/RichTextSupport.swift`)
 
-`RichText` (`Services/RichTextSupport.swift`) conforms to `Transferable`. It is a **Sendable value**: RTF (and RTFD, when the content has attachments) is encoded eagerly at init (`RichText(_: NSAttributedString, suggestedName:)`) or supplied pre-encoded (`RichText(rtfData:rtfdData:plainText:suggestedName:)`), so the wrapper can cross actor boundaries and export from Transferable's async closures without touching a live `NSAttributedString`.
+**One share sheet, and it is the only way text leaves the app.** There are no separate Copy / Save As… / Share buttons anywhere: the export panel, "Share Page Text…" (page context menu, iOS More menu), and the Digest all present the same sheet for a `RichText`.
 
-### Transfer Representations (Priority Order) — 2.0
-```swift
-static var transferRepresentation: some TransferRepresentation {
-    // 1. RTFD data (only when the content has images) — exportingCondition gates it
-    DataRepresentation(exportedContentType: .rtfd) { ... }.exportingCondition { $0.rtfdData != nil }
-    // 2. RTF data — rich text for Notes, Pages, Mail, TextEdit…
-    DataRepresentation(exportedContentType: .rtf) { ... }
-    // 3. Plain text fallback - works everywhere (Messages)
-    ProxyRepresentation { $0.plainText }
-}
-```
+`RichText` is a plain **Sendable value** — RTF (and RTFD, when the content has attachments) encoded eagerly at init, plus plain text and a `suggestedName`. It is **not `Transferable`** and nothing uses `ShareLink`: Transferable hands a destination the *first* representation it accepts, so it cannot give Messages text and Files a file from one item, and it named files after a UUID.
 
-**No `FileRepresentation` in the share path (2.0 export fix).** Transferable hands a destination the *first* representation it accepts, and nearly everything accepts a file URL — so 2.0's share sheet delivered a temp file named after a UUID (`SentTransferredFile` keeps the URL's own name; `.suggestedFileName` doesn't rename it). Sharing now delivers *text*. Saving a file is explicit: **Save As…** in the export panel uses `RichTextFileDocument` (a write-only `FileDocument`) with `.fileExporter`, defaulting to the project name and to `.rtfd` when illustrations are embedded (the flattened RTFD is un-flattened back into a real package via `FileWrapper(serializedRepresentation:)`), `.rtf` otherwise. **Copy** (`RichText.copyToPasteboard()`) puts RTFD + RTF + plain text on the pasteboard; every "copy page text" affordance routes through it.
+**What each destination gets** — text where text is what you'd paste, the file everywhere else:
+
+| Destination | Receives |
+|-------------|----------|
+| Messages, Notes, Reminders, Copy (iOS), social posts | The text (attributed where the destination takes it) |
+| Mail, Files / Save to Files, AirDrop, other apps | A file named after the project (`<name>.rtf`, or `.rtfd` when illustrations are embedded) |
+
+- **iOS/iPadOS**: `UIActivityViewController` with an `UIActivityItemSource` (`ExportItemSource`) that answers per `activityType`; `LPLinkMetadata` gives the sheet's header the project's name.
+- **macOS**: `NSSharingServicePicker` on the file URL. Its delegate swaps the text destinations (matched by title — a proposed `NSSharingService` identifies itself no other way) for stand-ins that perform the real service with the attributed string, and appends **Save As…** (an `NSSavePanel` named after the project — this is why the sandbox entitlement is read/write) and **Copy Text** (RTFD + RTF + plain text; the picker's own "Copy" below the divider copies the *file*).
+- The file is written by `ExportFile` into a temp folder (`MultiScan Export <uuid>/`, so the file itself carries the project's name); folders older than an hour are removed. A flattened RTFD is un-flattened into a real package (`FileWrapper(serializedRepresentation:)`).
+- **`ExportItemSource` is `nonisolated`**: the share sheet asks it for the item on a background queue, and a main-actor-isolated `@objc` method there traps in Swift's executor check (it crashed every iOS share until this was marked).
+- Callers: `ExportShareButton(richText:label:)` (export panel), or a `Binding<ExportShareItem?>` + `.exportShareSheet(item:)` when the payload is built on demand — `PageMenuRequests.share(_:in:)` encodes a page's text **only when Share is chosen**. Never build a `RichText` in a view body or a menu's content: that is what made the thumbnail sidebar hang (see "Page Context Menu").
+- `RichText.copyToPasteboard()` remains for the text panel's copy button and ⌘⇧C.
 
 ### Error Handling
 ```swift
@@ -523,22 +551,7 @@ enum RichTextExportError: LocalizedError {
     case emptyContent         // Nothing to export
 }
 ```
-`rtfDataOrThrow()` throws at share time if encoding failed; the plain text fallback still works.
-
-### ShareLink Usage Locations
-- `PageMenuControls.swift` — page context menu "Share Page Text…" / "Copy Page Text"
-- `ExportPanelView.swift` — Share… (plus Copy and Save As…) for the full project (uses `TextExportResult.richText`)
-- `MultiScanCommands.swift` — File ▸ Share Page Text… / Copy Page Text (⌘⇧C)
-- `DigestView.swift` — Share the composed Digest
-
-### App Compatibility
-| App | Behavior |
-|-----|----------|
-| Notes | Receives RTF file, renders with formatting |
-| TextEdit | Full RTF support |
-| Pages | Imports RTF (may simplify formatting) |
-| Messages | Plain text only (uses ProxyRepresentation) |
-| Finder/Save to Files | Creates .rtf file |
+`rtfDataOrThrow()` throws if encoding failed; the plain text is still shared.
 
 ## Rich Text Editing Architecture
 
@@ -587,7 +600,7 @@ Every save also updates `Page.plainText`/`plainTextUpdatedAt` and `Document.last
 ### Important Notes
 - No separate "view mode" vs "edit mode" — always editable
 - **Colors are display-only, never stored.** Platform text views render runs *without* a `.foregroundColor` attribute in default black regardless of appearance (view-level `textColor` only covers text present when it's set, plus typing attributes). So every display path stamps the dynamic label color via `RichTextArchiver.applyingDisplayColor(_:)` — `normalizedForDisplay` does it for the editor, `RichTextPreview` does it for the export preview — and `normalizedForStorage` strips it on save
-- Formatting toolbar always visible in header when page selected (macOS only — iOS uses the system-provided controls; see Multiplatform Architecture)
+- Formatting toolbar shows in the header whenever an editor is showing — not for a page waiting to be read or a "No Text" page (macOS only — iOS uses the system-provided controls; see Multiplatform Architecture)
 - `modelContext.save()` on app quit ensures synchronous disk write before termination (`NSApplication`/`UIApplication` `willTerminateNotification` per platform; `scenePhase == .background` saves too)
 
 ## Storage additions (2.x, additive)
@@ -598,14 +611,15 @@ Every save also updates `Page.plainText`/`plainTextUpdatedAt` and `Document.last
 | `Page.plainText: String` | Stored mirror of the RTF, set by the `attributedText` setter and `init`. Replaces the old computed property (which decoded RTF on every call), so the per-document page filters, `#Predicate` full-text search (`localizedStandardContains`), and Spotlight `textContent` never touch external storage. **`@Attribute(.allowsCloudEncryption)`** — see "Field Encryption". Never add `#Index` to it. |
 | `Page.plainTextUpdatedAt: Date?` | Staleness guard: if `nil` or older than `lastModified` (a build without the column wrote the RTF), the backfill re-derives `plainText` — from the export cache when it matches, otherwise one RTF decode. |
 | `Document.lastModified: Date?` | Bumped on rename/emoji (`DocumentCard`) and by every page text write (`Page.attributedText` setter). `lastModifiedDate` is the max of this, page dates, and `createdAt`. |
+| `Page.recognitionStateRaw: Int` (2.0) | Where the page's text stands — see `Page.recognitionState` under "Data Models". Default 0 (`recognized`), so every existing page and every build without the column reads correctly. |
 | `Page.visionLayoutData: Data?` (2.0, external) | Binary-plist `VisionDocumentLayout`: paragraphs → lines, tables (cells with row/column ranges), lists, Vision's title, languages, all with **upper-left-origin normalized boxes** (Vision's lower-left origin is flipped once, in the recognizer). Written by **every** import regardless of the primary OCR engine. Derived data: regenerable by re-running Vision. |
 | `Page.visionTranscript: String?` (2.0) | Vision's plain transcript, kept even when a transformer engine wrote `richTextData`, so both reads survive side by side. |
-| `Page.ocrEngine: String?` (2.0) | Provenance of `richTextData`: `vision`, `coreai:<model>`, `lmstudio:<model>`, or `vision(fallback: <reason>)`. Shown in the page context menu header when not Vision. |
+| `Page.ocrEngine: String?` (2.0) | Provenance of `richTextData`: `vision`, `coreai:<model>`, `server:<model>` (`lmstudio:<model>` on pages read while the engine was called LM Studio), `vision(fallback: <reason>)`, or `vision(failed: <reason>)` — `OCREngineKind.provenanceIdentifier`. Shown in the page context menu header when not Vision. |
 | `Page.sectionTitle: String?` + `sectionTitleIsAutomatic` (2.0) | Chapter/section start marker and heading. Manual titles (`isAutomatic == false`) are never touched by `ChapterDetector`. |
 | `Page.splitPosition: Int` (2.0) | Smart Separate: 0 whole scan, 1/2 first/second page of a separated scan. |
 | `Page.sharedScan: SharedScan?` + `cropX/cropY/cropWidth/cropHeight: Double` (2.0) | A separated page's image: the scan it shares with its facing page, and the region of it this page shows — normalized, upper-left origin, on the **EXIF-upright image before the user's `rotation`** (defaults 0,0,1,1 = whole image; use `Page.imageCrop`). Four scalars, like `PageCapture`'s rectangle. |
 | `Document.sharedScans: [SharedScan]?` (2.0) | Cascade owner of the shared scans, so deleting a project removes them. |
-| `Document.printedNumberingData: Data?` (2.0) | JSON `PrintedNumberingPlan` (plan version 2): `PrintedNumberingRange`s (anchor `startPageID` = the `Page.uuid` the range starts on, or absent = "the first page of the project"; style arabic/roman/none; start value), each in force until the next begins. One blob so a CloudKit merge can't mix two devices' half-plans. Plan version 1 (position-based, development builds only) is read and converted. See "Printed page numbers". |
+| `Document.printedNumberingData: Data?` (2.0) | JSON `PrintedNumberingPlan` (plan version 2; also `unnumbered`: the `Page.uuid`s marked "Unnumbered Page", an optional key older plans simply lack): `PrintedNumberingRange`s (anchor `startPageID` = the `Page.uuid` the range starts on, or absent = "the first page of the project"; style arabic/roman/none; start value), each in force until the next begins. One blob so a CloudKit merge can't mix two devices' half-plans. Plan version 1 (position-based, development builds only) is read and converted. See "Printed page numbers". |
 | `Document.isAutoTitled: Bool` (2.0) | The name came from `ProjectTitleSuggester`; cleared by a manual rename so the model never overwrites a user's title. |
 
 Backfill runs per document, decoding `textExportCache` once (no per-page external reads), saving per document with `Task.yield()` between. Two 2.x devices may assign different UUIDs to the same pre-existing row when iCloud sync is on; CloudKit converges (last writer wins) and the Spotlight reconcile self-heals.
@@ -665,7 +679,7 @@ The `.system` domain has **no entity schemas**, so the entities are plain `AppEn
 - The per-document filters in `ThumbnailSidebar`, `SlideGridView`, and `NavigationState` still use `page.plainText` — now the stored column, so they no longer decode RTF per keystroke.
 
 ### Import pipeline (`Services/ProjectImportPipeline.swift`)
-`@Observable` singleton (main actor) owning the in-flight state (`processingDocumentIDs`, `progress`, `pendingProjects`, `notices`) and the whole input path: `prepare(urls:toleratingFailures:onEstimate:)` holds security-scoped access to the picked items, scans files/folders on the cooperative pool (`@concurrent scan` — reads images, notes PDFs and their page counts, sorts **everything by filename as one list** so a PDF's pages sit where its name puts it among the images, names the project after a single picked folder), then renders PDFs via `PDFImportService` (a PDF that can't be read throws by default; with `toleratingFailures` it is left out and listed in `PreparedImport.failures`); `loadPhotos(_:)` loads Photos picker items; `createProject(named:images:onPageProgress:)` inserts the `Document`, runs `OCRService.processImages` (progress mirrored into `progress`; the engine configuration and the optimize-images setting are snapshotted once per batch in `runOCR`), fills pages — creating one `SharedScan` per separated scan — builds the export cache, and returns the project `uuid` (deleting the document on failure); `addPages(to:images:insertAfter:in:)` appends or inserts into an existing project. `HomeView`, `ReviewView`, `SharedImportCoordinator`, and `CreateProjectIntent` all use it, so every import shows the same progress card.
+`@Observable` singleton (main actor) owning the in-flight state (`activities` — one `ImportActivity` per project being imported into — `progress`, `pendingProjects`, `notices`, `engineRequest`) and the whole input path: `prepare(urls:toleratingFailures:onEstimate:)` holds security-scoped access to the picked items, scans files/folders on the cooperative pool (`@concurrent scan` — reads images, notes PDFs and their page counts, sorts **everything by filename as one list** so a PDF's pages sit where its name puts it among the images, names the project after a single picked folder), then renders PDFs via `PDFImportService` (a PDF that can't be read throws by default; with `toleratingFailures` it is left out and listed in `PreparedImport.failures`); `loadPhotos(_:)` loads Photos picker items; `createProject(named:images:allowsAutomaticTitle:engine:onPageProgress:)` and `addPages(to:images:insertAfter:in:engine:)` put the pages into the project *pending* and read them one at a time — see "Importing while the project is open" for the stages, the activity, the engine choice, and resuming. Both return when the last page has been read (`createProject` returns the project `uuid`, discarding the project if nothing could be read). `HomeView`, `ReviewView`, `SharedImportCoordinator`, and `CreateProjectIntent` all use it, so every import shows the same progress card.
 
 **Home's import queue** (`importProjects(from:)`, `importProject(fromPhotos:)`) — what the file picker, a drop, or the Photos picker hands Home:
 - **How many projects** (`ImportPlan`, built by the `@concurrent` `plan(for:)` from file metadata only): every PDF picked or dropped *directly* is its own project, in filename order; all images and folders in the selection go into one project together. **A folder stays whole** — PDFs inside it are pages of the folder's project, not projects of their own. Photos picker selections are always one project.
@@ -716,7 +730,7 @@ Cross-platform image loading that combines EXIF orientation with user rotation:
 ### Main Viewer Pipeline (`ImageViewer` → `ZoomableImageView`)
 1. `ImageViewer` builds an `ImageRequest` (page persistentModelID + rotation + adjustments) from `navigationState.currentPage`; `.task(id: imageRequest)` decodes off the main actor via `PlatformImage.processedCGImage` and auto-cancels stale loads
 2. The result is a `ProcessedPageImage` (CGImage + `ContentID`). The `ContentID` (pageID + rotation) tells the platform view when to reset zoom: page switch/rotation → re-fit; contrast/black point tweak → swap pixels in place, zoom and scroll preserved
-3. Thumbnails (`ThumbnailSidebar`, `SlideGridView`) still use `PlatformImage.from` + SwiftUI `.contrast()`/`.brightness()` modifiers
+3. Thumbnails (`ThumbnailSidebar`, `SlideGridView`) are `PageThumbnailImage`: the stored thumbnail is decoded **off the main actor** (`ThumbnailCache.decode`) and kept in `ThumbnailCache.shared` (an `NSCache` keyed by page + byte count), then shown with the page's rotation as an image orientation and SwiftUI `.contrast()`/`.brightness()`. Don't go back to decoding in `body` — every scroll step decoded a JPEG/HEIC on the main thread
 
 ## Zoomable Image Viewer (`Views/ZoomableImageView.swift`)
 
@@ -756,7 +770,7 @@ Why not "the mark travels with the page": dragging a chapter's opening page woul
 - ReviewView wires the environment `\.undoManager` into `NavigationState.undoManager` (weak)
 - `setPageOrder` registers an inverse action capturing only Sendable values — the page order as `PersistentIdentifier`s and the chapter marks as `[PersistentIdentifier: ChapterMark]` — so undo restores **both**; undo/redo resolve pages by ID at fire time and no-op if pages were added/deleted since
 - Action names: "Move Page Up/Down", "Reorder Pages" (localized)
-- macOS caveat: the window undo manager is shared with the text editor, and `PageTextController.attach()` clears it on page switch — so reorder undo history survives reorders (current page identity is stable) but not manual page navigation
+- Reorder undo lives on the window's undo manager; the macOS text editor has its own (`PageTextController.editorUndoManager`), so clearing typing history when a page loads leaves reorder history intact — it survives both reorders and page navigation
 
 ### NavigationState Methods
 ```swift
@@ -785,6 +799,8 @@ func reselectPage(withID:)  // After pages were inserted/removed around the curr
 5. Refresh navigation state
 6. Navigate to adjacent page if deleted page was current
 
+**The storage figure is adjusted, never recounted**: `deletePage` subtracts `Page.storageBytes` (+ the scan, + the cache's shrinkage) with `Document.adjustStorageSize(by:)`. `Document.recalculateStorageSize()` reads *every page's full-size image* from external storage on the calling actor — it used to run after every deletion, separation, rejoin, and capture change, which froze large projects. It is now only for operations that touch every image anyway (Optimize Images). Deletion is refused while the project is importing (`isStructureLocked`).
+
 `NavigationState.deletePage` also keeps three things intact: a printed-numbering range anchored to the page moves to its successor (`PageNumbering.pageWillBeDeleted`), a chapter mark on it moves to its successor, and a `SharedScan` is deleted once its last reader is.
 
 ### Safeguards
@@ -792,25 +808,34 @@ func reselectPage(withID:)  // After pages were inserted/removed around the curr
 - Cannot delete if document has only one page
 - Warning that deletion is permanent (not moved to trash)
 
-### NavigationState Method
+### NavigationState Methods
 ```swift
-func deleteCurrentPage(modelContext: ModelContext)
+func deletePage(_ page: Page, modelContext: ModelContext)   // the single owner of page deletion (menus, grid, commands)
+func deleteCurrentPage(modelContext: ModelContext)          // -> deletePage(currentPage, …)
 ```
 
 ## Page Context Menu
 
-`pageContextMenu(for:in:navigationState:actions:)` (`PageMenuControls.swift`) is the one per-page menu, attached to thumbnails in `ThumbnailSidebar` and to cells in the iPhone `SlideGridView`. It also owns the delete confirmation state. `actions` is a `PageActions` — optional closures for everything the review view performs on a page's behalf (insert, capture, separate, rejoin, read again, restore Vision text); an item appears only where its closure is set.
+`pageContextMenu(for:in:navigationState:actions:requests:)` (`PageMenuControls.swift`) is the one per-page menu, attached to thumbnails in `ThumbnailSidebar` and to cells in the iPhone `SlideGridView`. `actions` is a `PageActions` — optional closures for everything the review view performs on a page's behalf; an item appears only where its closure is set.
 
-| Section | Options |
-|---------|---------|
-| **Header** | "Page X of Y" + filename (non-interactive) |
-| **Export** | Export Page Text… (ShareLink) |
-| **Scan** | Separate into Two Pages… (whole scans) / Rejoin Separated Pages… (separated pages), View Original Scan… (separated pages), Recognize Text Again…, Restore Apple Vision Text… (only when a model wrote the text) |
-| **Rotation** | Rotate Clockwise, Rotate Counterclockwise |
-| **Adjustments** | Increase Contrast (toggle), Increase Black Point (toggle) |
+| Item | Contents |
+|------|----------|
+| **Page-number submenu** (`PageNumberMenu`) | Its *label* is what the page is called: "Page 7 of 180" with no numbering, the printed label ("Page vii") with it. Inside: "Import Page 7 of 180" (when numbered), Start Numbers Here (1, 2, 3), Start Roman Numerals Here (i, ii, iii), Set Printed Page Number…, Unnumbered Page (toggle), Page Numbering… |
+| **Share Page Text…** | The share sheet for this page (see "Sharing") |
+| **Chapter** | Mark Chapter Start… / Edit Chapter Title… / Remove |
+| **Scan ▸** (`PageScanMenu`) | File name and "Recognized by …" (labels), Separate into Two Pages… / Rejoin Separated Pages…, View Original Scan…, Recognize Text Again…, Restore Apple Vision Text… |
+| **Adjust ▸** (`PageAdjustMenu`) | Rotate Clockwise / Counterclockwise, Increase Contrast, Increase Black Point |
 | **Reordering** | Move Page Up, Move Page Down |
 | **Insert** (iOS only) | Insert Pages Before / After → From Photos… / From Files… |
 | **Delete** | Delete Page… (with confirmation) |
+
+"Adjust" has no ellipsis: a submenu title opens nothing that needs more input (HIG). **Capture Artwork… is not in this menu** — it is in Edit (⌘⇧A), the viewer's own context menu, and the iOS More menu. The menu bar's Edit/Image menus are unchanged and identical on macOS and iPadOS; the iOS More menu's **Page** section uses the same `PageNumberMenu` / `PageScanMenu` / `PageAdjustMenu`.
+
+**⚠️ Two rules that keep the page lists fast — both were measured hangs:**
+- **The menu's content is a `View` type (`PageContextMenuItems`), not inline builder code.** `contextMenu { … }` evaluates its builder for every cell as the cell is created; a view's `body` runs only when the menu opens. The old inline menu built a `ShareLink(item: RichText(TextExporter.exportableText(for: page)))` per cell — decoding and re-encoding each visible page's RTF from external storage on the main thread while scrolling (measured: 11 exports and ~300 label resolutions just opening a 180-page project; now 0).
+- **Dialogs live at list level, not per cell.** A cell's menu only records a request in `PageMenuRequests` (`pageToDelete`, `chapterPage`, `printedNumberPage`, `shareItem`); the list applies `.pageMenuDialogs(_:navigationState:)` once. Hundreds of cells each carrying four alert modifiers was the other half of the scrolling cost.
+
+**What a page is called** (`PageDisplayLabel`, from `Document.pageLabels()` — resolve it **once per list/export**, never per cell; `Page.displayLabel` is for a single page such as the text panel header): `.plain` → "Page 7" / "Page 7 of 180"; `.printed` → "Page vii"; `.unnumbered` (a page the numbering leaves out) → "Import Page 7 of 180", worded so it can't be taken for a printed number. The sidebar and grid show `short`, the text panel header and export separators `full`. "of N" is `max(totalPages, pages here)`, so it is right while an import or a sync is still delivering pages.
 
 ## Menu Bar Commands
 
@@ -836,7 +861,7 @@ The per-page Smart Separate commands are a submenu of Edit; the page context men
 | Recognize Text Again… / Restore Apple Vision Text… | (current page; `PageRecognitionMenuItems`) |
 | Move Page Up | ⌘⌥↑ |
 | Move Page Down | ⌘⌥↓ |
-| Delete Page… | (none) |
+| Delete Page… | ⌘⌫ |
 
 ### FocusedValues for Menu Bar
 All commands live in `MultiScanCommands` (`MultiScanCommands.swift`) and read the focused window through these entries (declared in `MultiScanApp.swift`):
@@ -897,22 +922,23 @@ The cache is updated whenever page data changes:
 
 | Event | Cache Action | Location |
 |-------|--------------|----------|
-| Document created (after OCR) | `buildInitialCache()` | `HomeView.updateDocument()` |
-| Page text saved | `updateEntry()` | `PageTextController.saveNow()` |
-| Page added to document | `addEntries()` | `ReviewView.addPagesToDocument()` |
-| Page deleted | `removeEntry()` | `NavigationState.deleteCurrentPage()`, `ThumbnailSidebar.deletePage()` |
+| Import finished (new project or added pages) | `reconcile()` — one write: keeps entries that still match their page, uses the entries the import built as it went, builds the rest; leaves out pages still `pending` | `ProjectImportPipeline.finish` |
+| Pages inserted mid-project | `shiftEntries(from:by:)` up front, then `reconcile()` | `ProjectImportPipeline.importAdditionalPages` |
+| Page text saved | `updateEntry()` — which **does not rebuild a missing cache while the project is importing** (the cache is written once, at the end) | `PageTextController.saveNow()` |
+| Page deleted | `removeEntry()` | `NavigationState.deletePage(_:modelContext:)` |
+| Scan separated into two pages | `insertEntries()` | `PageSeparationService` |
 | Page reordered | `renumberEntries()` | `NavigationState.setPageOrder()` (Move Up/Down, drag reorder, undo) |
 
 #### Key Methods
 ```swift
-// Build initial cache (call after OCR while data is in memory)
+// Build the whole cache from pages (behind rebuildCache and the test fixtures; imports use reconcile)
 static func buildInitialCache(for document: Document, from pages: [Page])
 
 // Update single page entry (call after page text edit).
 // pageLastModified is the freshness fingerprint — read it off the page AFTER the write.
 static func updateEntry(pageNumber: Int, attributedText: NSAttributedString, pageLastModified: Date?, in document: Document)
 
-// Add new page entries (call after adding pages to existing document)
+// Append entries for new pages (imports no longer call this — they reconcile once at the end)
 static func addEntries(for pages: [Page], to document: Document)
 
 // Remove page entry (call after page deletion)
@@ -984,7 +1010,7 @@ Print-panel-style sheet with live preview:
 - Options pane: visual separation toggle, separator style, mods
 - Shows spinner during async export
 - Debounces setting changes by 300ms
-- ShareLink uses the pre-encoded `TextExportResult.richText` (no re-encoding at share time)
+- One `ExportShareButton` with the pre-encoded `TextExportResult.richText` (no re-encoding at share time) — see "Sharing"
 
 ### Content options (2.0)
 `ExportOptions.includeChapterHeadings` (a `Page.sectionTitle` becomes a level-2 heading before that page's text), `includeCaptures` (embed capture images → RTFD; off → `[Illustration]` notes), `includeDraftReminders` (inline `[Draft — rescan this illustration]` markers plus an "Illustrations to rescan" list at the end; `TextExportResult.draftReminders` feeds the panel's orange notice). `PageSnapshot` carries `sectionTitle`, `printedLabel`, and `captures` (image bytes read only when `includeCaptures`).
@@ -995,6 +1021,8 @@ Print-panel-style sheet with live preview:
 - **Hyphenated Divider**: 40 hyphens + metadata below
 
 First page special case: Line break style with no mods returns empty separator (no leading whitespace).
+
+**The page number in a separator is the page's on-screen label** (`PageSnapshot.displayLabel` = `PageDisplayLabel.full`): `[Page 7 of 180]` without numbering, `[Page vii]` with it, `[Import Page 9 of 180]` for an unnumbered page. `snapshots(for:)` resolves `document.pageLabels()` once for the whole export.
 
 ### Localization
 Exported text respects user's system language via `String(localized:)`:
@@ -1021,7 +1049,7 @@ PDF File → PDFImportService → [HEIC images per page] → OCRService → Page
 2. `ProjectImportPipeline.scan` (`@concurrent`) notes the PDF URL and its page count (`PDFImportService.pageCount(for:)`) alongside the image files
 3. `prepare` reports the estimated page count (`onEstimate`) for the VoiceOver announcement before any rendering
 4. `PDFImportService.renderPDF(at:)` (`@concurrent`) renders pages to images in parallel, while `prepare` still holds security-scoped access to the picked items (so PDFs inside a picked folder stay readable)
-5. Rendered images feed into `OCRService.processImages()`
+5. Rendered images go into the project as pending pages and are read one at a time (`ProjectImportPipeline`)
 6. Each PDF page becomes a `Page` with thumbnails and OCR text
 
 ### PDFImportService (`Services/PDFImportService.swift`)
@@ -1067,7 +1095,7 @@ enum PDFImportError: LocalizedError {
 ## OCR Engines & Smart Separate (2.0)
 
 ### Vision always runs — and reads every page more than once
-`OCRService.processImageData` (`@concurrent`) decodes the bitmap, turns it upright (EXIF), and runs `VisionDocumentRecognizer.recognize` — the Swift Vision API's `RecognizeDocumentsRequest` (26+). The result is a `VisionDocumentLayout` (paragraphs/lines/tables/lists/title, upper-left-origin normalized boxes) stored on `Page.visionLayoutData`, plus `visionTranscript`. This happens for every page whatever the primary engine, because Smart Separate, inline tables, and the title suggester all read the geometry/transcript.
+`OCRService.readLayout` (`@concurrent`; stage 1 of every page's import) decodes the bitmap, turns it upright (EXIF), and runs `VisionDocumentRecognizer.recognize` — the Swift Vision API's `RecognizeDocumentsRequest` (26+). The result is a `VisionDocumentLayout` (paragraphs/lines/tables/lists/title, upper-left-origin normalized boxes) stored on `Page.visionLayoutData`, plus `visionTranscript`. This happens for every page whatever the primary engine, because Smart Separate, inline tables, and the title suggester all read the geometry/transcript.
 
 **⚠️ Vision silently drops small text, and the recognizer works around it. Don't "simplify" this back to one request.** Vision reads at a fixed working resolution, so what it sees depends on text size *relative to the image*. Measured on macOS 27 (synthetic 2550×3300 page): text at 1/90 of the image height reads completely; at 1/110 about 14 % of the words are missing; at 1/140 the request returns **nothing, with no error**; footnotes under normal body text vanish the same way (260 of 420 words). Upscaling changes nothing; cropping reads the same text perfectly. So `recognize` runs the whole image (for structure) **plus two or three overlapping horizontal bands** concurrently and `merging(whole:bands:)` adds every band line the whole pass has no counterpart for — it only ever adds, so a page that read completely comes back unchanged. On a Mac the three passes together took about the wall-clock time of one. Bands are horizontal only (a vertical cut would slice every line). `minimumTextHeightFraction` is 0, and `recognitionLanguages` lists the user's languages before English (language detection stays on). Tested with real Vision in `RecognitionTests.smallPrintUnderBodyTextIsRead`.
 
@@ -1076,15 +1104,22 @@ Recognition always reads the pixels as imported; "Optimize images on import" re-
 `VisionDocumentLayout.recognizedAtRotation` records the user rotation that was already applied to the bitmap (nil at import). A page read again after the user turned it has display-space geometry; consumers compare it with `Page.rotation` and re-run Vision when they differ (`PageSeparationService.candidate`).
 
 ### Engines (`OCREngine.swift`)
-`OCREngineKind`: `.vision` (default; the only option in Release builds), `.coreAI` (an exported `.aimodel` folder loaded via `CoreAILanguageModel(resourcesAt:)` into a Foundation Models `LanguageModelSession`, prompted with `Attachment(image, orientation:)` — compiled only under `#if canImport(CoreAILanguageModels)`, i.e. once the `apple/coreai-models` package is added; otherwise `CoreAIUnavailableTranscriber` throws and the page falls back to Vision), `.modelServer` (macOS only: any server speaking the OpenAI chat-completions dialect — `ModelServerPreset` fills in LM Studio's or Ollama's default address, "Other" takes any URL; optional API key kept in the keychain via `ModelServerCredentialStore`). Transformer engines return **markdown**; `MarkdownTranscriptConverter` (Foundation's `AttributedString(markdown:)` with `.full` syntax → runs grouped by `presentationIntent`) produces the stored attributed string: headings → `PageTextStyle.headingFont`, lists → `• ` / `1. ` prefixes, tables → `TextTableModel` attachments. Failures/timeouts (`ModelTranscriber.withTimeout`) fall back to Vision's transcript and record `vision(fallback: …)` in `Page.ocrEngine`. `OCREngineSettings.shared.configuration` is snapshotted **once per import** in `ProjectImportPipeline.runOCR`. The picker lives in Settings ▸ **OCR Engine (DEBUG only)**; downloadable models (Background Assets) are out of scope.
+`OCREngineKind`: `.vision` (default; the only option in Release builds), `.coreAI` (an exported `.aimodel` folder loaded via `CoreAILanguageModel(resourcesAt:)` into a Foundation Models `LanguageModelSession`, prompted with `Attachment(image, orientation:)` — compiled only under `#if canImport(CoreAILanguageModels)`, i.e. once the `apple/coreai-models` package is added; otherwise `CoreAIUnavailableTranscriber` throws and the page falls back to Vision), `.modelServer` (macOS only: any server speaking the OpenAI chat-completions dialect — `ModelServerPreset` fills in LM Studio's or Ollama's default address, "Other" takes any URL; optional API key kept in the keychain via `ModelServerCredentialStore`). Transformer engines return **markdown**; `MarkdownTranscriptConverter` (Foundation's `AttributedString(markdown:)` with `.full` syntax → runs grouped by `presentationIntent`) produces the stored attributed string: headings → `PageTextStyle.headingFont`, lists → `• ` / `1. ` prefixes, tables → `TextTableModel` attachments. Failures/timeouts (`ModelTranscriber.withTimeout`) fall back to Vision's transcript and record `vision(fallback: …)` in `Page.ocrEngine`. The engine is decided **once per import** (`EngineChoice`: the configured engine, or the user's answer when "Always ask which model to use" is on) and recorded in the import's journal entry so a resumed import reads with the same one. The picker lives in Settings ▸ **OCR Engine (DEBUG only)**; downloadable models (Background Assets) are out of scope.
 
-**The model-server client (`ModelServerTranscriber`)** — what makes it work and keep working:
+**The model-server client (`ModelServerTranscriber`, one per import)** — what makes it work and keep working:
 - **Sandbox + ATS.** It needs App Sandbox ▸ Outgoing Connections (Debug-only build setting, see "Key Implementation Details") and `NSAllowsLocalNetworking`. Without the first, every request failed inside the sandbox — that was the state before.
-- **Streaming** (`stream: true`, server-sent events assembled by `collect`). A buffered response leaves the connection silent while the model works and trips `URLSession`'s idle timeout long before the per-page deadline. A server that ignores `stream` and returns one JSON document is handled.
-- **One deadline**: `withTimeout` (the "timeout per page" setting) bounds the exchange; the request's idle timeout sits just above it. `max_tokens` bounds a repetition loop.
+- **⚠️ MultiScan finds or loads the model itself; it never leaves that to the request** (`ModelServerCatalog.swift`). The OpenAI dialect has no notion of loading: ask LM Studio for a model that isn't in memory and it loads it with *LM Studio's* default context (8,192 tokens), whatever the person last picked in its load dialog, and unloads it after an idle hour. That was the "MultiScan sets a low context limit" report — MultiScan never sent a context size at all. Now, before the first page, `ModelServerAPI.catalog` asks LM Studio's own API (`GET /api/v1/models`: loaded instances with their context, vision, reasoning options) and `ModelServerCatalog.plan(for:)` decides: **a loaded model is used as it is, with the context it was loaded with; one that isn't is loaded by MultiScan** (`POST /api/v1/models/load`) with Settings ▸ Context length (default 16,384; empty = the server's default). Requests name the loaded *instance*. **Loading a model that is already loaded makes a second copy in memory ("model:2") — only load from a plan that found none.** The import never unloads or reloads; only the Settings buttons (Load Model Now / Reload with This Context Length / Unload) do. Servers without that API (Ollama, llama.cpp…) get the plain `/v1/models` list and set their own context.
+- **Reasoning is off unless Settings turns it on** (`reasoning_effort: "none"` — the form LM Studio honors; `reasoning: "off"` is ignored there). Measured with Gemma 4 on one page: default reasoning spent 2,498 of 2,500 tokens thinking and returned no text, and a real import ran six minutes a page; with it off, 31 s. Not sent to a model LM Studio says can't switch it off. `reasoning_content` / `reasoning` deltas are counted, never kept.
+- **Streaming** (`stream: true`, server-sent events assembled by `collect` into a `Completion`: text, reasoning length, `finish_reason`, token usage). A buffered response leaves the connection silent while the model works and trips `URLSession`'s idle timeout long before the per-page deadline. A server that ignores `stream` and returns one JSON document is handled.
+- **One deadline**: `withTimeout` (the "timeout per page" setting) bounds the exchange, a first-page model load included; the request's idle timeout sits just above it.
+- **A cut-off answer is never stored.** `max_tokens` is Settings ▸ Output limit (default 8,192; empty = none). `finish_reason: "length"` — the limit or the context window — throws `outputLimitReached`, so the page keeps Vision's complete text and `Page.ocrEngine` says why. Don't "keep what there is": half a page that looks whole is the worse result.
+- **Loops are stopped when they start**: `ModelTranscriber.endsInRepetitionLoop` (the last 2,000 bytes are one unit of ≤ 400 bytes repeated) abandons the stream, which stops the model, instead of letting it write to its limit. Deliberately hard to trigger; tested against prose, tables, dot leaders, and a paragraph that honestly repeats.
+- **`reasoning_effort` and `stream_options` are optional extras**: a server that answers 400 gets the request again without them, and the rest of the import uses that form.
 - **`ModelTranscriber.cleanedTranscript`** drops a reasoning model's `<think>…</think>` and a code fence around the *whole* answer (fences inside the page are content).
-- **Errors people can act on** ("Couldn't reach the model server at … Is it running?", the server's own error message).
+- **Errors people can act on** ("Couldn't reach the model server at … Is it running?", the server's own error message, "The model spent its whole output limit thinking…").
 - **`GuardedTranscriber`** (circuit breaker, one per import): after three consecutive failures the rest of the import skips the model and keeps Vision's text, instead of timing out on every remaining page.
+- **Settings ▸ OCR Engine ▸ Model options**: the selected model's status ("Loaded with a context of 16,384 tokens" / "Not loaded"), context length, the load buttons (LM Studio only), output limit, page image size (longest side sent to the model, default 2,048 px), and "Let the model think before answering". The model picker and the "which model?" alert list only models that can read a page (`transcriptionModels`: no embedding models, none LM Studio says are text-only), loaded ones first.
+- **Checking it for real**: the client logs each page under `co.jservices.MultiScan` / `ModelTranscriber` (seconds, finish reason, prompt/answer/reasoning tokens); LM Studio logs every request in `~/.lmstudio/server-logs/`.
 
 **Reading a page again** (`PageRecognitionService`, page context menu / Edit menu / More menu): **Recognize Text Again…** re-reads the page the way it is displayed (its region of the scan, turned by its rotation) with the configured engine — also the fix for a scan that was imported sideways; **Restore Apple Vision Text…** (shown only when a model wrote the text) puts `visionTranscript` back. Both replace the page's text after a confirmation, keep the page's captures (their references are re-appended), and make `ReviewView` rebuild the editor with `reloadTextController(discardingEdits: true)` — `detach()` would save the editor's old text back over the new.
 
@@ -1096,7 +1131,7 @@ Recognition always reads the pixels as imported; "Optimize images on import" re-
 Why not cropped copies (the first implementation): a wrong split couldn't be undone, separating after import would have destroyed the original, and each half was a lossy re-encode.
 
 **When it runs:**
-- *At import* — Settings ▸ Import ▸ Smart Separate (default off). `OCRService` returns two `ProcessedImage`s sharing a `scanID`; `ProjectImportPipeline.insertPages` creates the `SharedScan`. Page numbers are assigned after each input image returns (`processImages`), since one image can yield two pages.
+- *At import* — Settings ▸ Import ▸ Smart Separate (default off). `OCRService.readLayout` returns one region per page it found; for two, `ProjectImportPipeline.apply` moves the image to a `SharedScan`, turns the pending page into the first half and inserts a second pending page after it (later pages move down; `structureVersion` is bumped so an open project follows).
 - *After import* (`PageSeparationService` + `SmartSeparateModel`/`SmartSeparateSheet`) — **Separate into Two Pages…** for a page, **Smart Separate Pages…** for the project (scans every whole-scan page — using the stored layout when it still matches what is displayed, re-reading otherwise — reports what it found, and separates on confirmation; a single page the layout doesn't flag can be split down the middle). The existing page becomes the first half and keeps its identity (uuid, chapter mark, numbering anchor); the second is inserted after it. **Each half is recognized again and its text replaced** — the sheet warns about pages that were edited or reviewed. Captures go with the half they were cut from, re-expressed in its coordinates (`NormalizedGeometry`) and re-appended to its text. The cut is found on the image *as displayed* and converted to upright space for storage.
 - *View Original Scan…* (`Views/OriginalScanView.swift`) — a sheet with the whole scan a separated page was cut from, turned the way the page is displayed, in the same zoomable viewer as the main image. The page's region is highlighted (the rest dimmed, both pages outlined); a toolbar toggle shows the bare scan. The marking is drawn into the bitmap (`PlatformImage.markingRegions`) so it zooms with the picture. Read-only. Disabled for a page that was never separated — its viewer already shows the whole scan. On iPhone the text sheet steps aside for it like for the other sheets.
 - *Rejoin Separated Pages…* — the first page of the pair takes the scan back (`imageData`), the other is deleted; **texts are joined in order, nothing is re-recognized**, so edits survive. The stored layout is dropped (it described a half).
@@ -1107,9 +1142,8 @@ Why not cropped copies (the first implementation): a wrong split couldn't be und
 
 - **Chapters** — `Page.sectionTitle` marks a chapter start; `ChapterSections.sections(for:)` turns the (filtered) page list into sections for `ThumbnailSidebar` and `SlideGridView` (collapsible `ChapterDisclosureHeader`s — see "Page Reordering" for the container semantics and fold state), `TextExporter` emits headings, `DigestComposer` too, and a "Chapters" accessibility rotor exists. Editing is **by hand**: `ChapterMenuItems` + the shared `chapterTitleEditor` alert (page context menu, iPhone More menu, Edit ▸ Mark Chapter Start… ⌘⌥B).
   **⏸ Automatic chapter detection is on hold.** `ChapterDetector`'s heuristic implementation (explicit chapter lines, running-header runs from Smart Cleanup's analysis, Vision titles) is commented out in `ChapterDetector.swift`, with its tests, and nothing calls it: no post-import pass, no "Detect chapters" setting (`DefaultsKey.autoDetectChapters` is commented out), no "Detect Chapters" command. The feature is meant to return built on the on-device foundation model. `Page.sectionTitleIsAutomatic` stays in the schema for that; `ChapterDetector.cleanedTitle` stays live because `ProjectTitleSuggester` uses it. Don't re-enable the heuristics piecemeal.
-- **Printed page numbers** — the plan is stored on `Document.printedNumberingData` as `PrintedNumberingPlan`: ranges **anchored to the page they start on** (`Page.uuid`), because "this page is printed 1" is a fact about the page. Position-based anchors (the first implementation) shifted every label whenever a page was inserted, deleted, reordered, or separated. A range may instead have no anchor = "from the first page of the project, whichever it is" (front matter; a range on page 1 counting from 1). Labels are computed from the plan *resolved* against the current order (`ResolvedPrintedNumbering` — also the form `PageNumberingSettingsView` edits, since the sheet talks in project page numbers; Save re-anchors with `anchored(to:)`). A range whose anchor page is missing (not synced yet) is skipped, not deleted. Deleting an anchor page hands the range to its successor (`PageNumbering.pageWillBeDeleted`). `Page.printedPageLabel` resolves the whole plan per call — lists ask `Document.printedPageLabels()` once per body instead. Labels show as "· p. iv" in thumbnails/grid labels, in context-menu headers, and in capture reminders. The sheet (File ▸ Page Numbering…, iPhone/iPad More menu) shows the two-range common case — front matter style + "project page N is printed page M" — and hides **Additional numbering ranges** (appendix restarting at 1, unnumbered plates) behind a collapsed `DisclosureGroup`, deliberately, because restarting numbering is a confusing idea for most physical documents.
-- **Auto titles never hold up the app.** The project is usable under its date name as soon as the import ends; `ProjectTitleSuggester.suggestAndApply` runs in a `.utility` task. Only `evidence(for:)` (stored columns + one blob read) and the final three-field write touch the main actor; the cache decode, the running-header analysis, the session, and generation are `@concurrent`. Only the project's `uuid` is held across the wait — afterwards the project is re-fetched (it may be gone) and renamed only if it still has its placeholder name. There is a 180 s deadline. **Why this is spelled out:** the header analysis used to run synchronously on the main actor (a `nonisolated async` function runs on its caller's actor here) and its grouping step was quadratic with a full edit-distance per pair — a long project froze the app for tens of minutes. The grouping now uses `TextManipulationService.BoundedEditDistance` (same result, stops early), which also makes Smart Cleanup's own analysis practical on book-length projects. A manual rename clears `isAutoTitled`.
-- **Auto titles** — `ProjectTitleSuggester`: builds a compact dossier (first/second/last page leading lines, Vision titles, repeated headers, chapter titles as negatives, filename) → `SystemLanguageModel` guided generation (`@Generable TitleSuggestion { title, confidence }`, greedy) → renames when confidence ≥ 55 and the name is still the placeholder. Only on **new imports whose name was the date placeholder** (`createProject(..., allowsAutomaticTitle:)` — Home/Photos: true; picked folder, share-sheet title, intent name: false). Gated by `DefaultsKey.autoTitleProjects` (default on) and `SystemLanguageModel.default.availability`. Sets `Document.isAutoTitled`.
+- **Printed page numbers** — the plan is stored on `Document.printedNumberingData` as `PrintedNumberingPlan`: ranges **anchored to the page they start on** (`Page.uuid`), because "this page is printed 1" is a fact about the page. Position-based anchors (the first implementation) shifted every label whenever a page was inserted, deleted, reordered, or separated. A range may instead have no anchor = "from the first page of the project, whichever it is" (front matter; a range on page 1 counting from 1). Labels are computed from the plan *resolved* against the current order (`ResolvedPrintedNumbering` — also the form `PageNumberingSettingsView` edits, since the sheet talks in project page numbers; Save re-anchors with `anchored(to:)`). A range whose anchor page is missing (not synced yet) is skipped, not deleted. Deleting an anchor page hands the range to its successor (`PageNumbering.pageWillBeDeleted`). `Page.printedPageLabel` resolves the whole plan per call — lists ask `Document.printedPageLabels()` once per body instead. **Unnumbered pages** (`PrintedNumberingPlan.unnumberedPageIDs`, by `Page.uuid`): a plate or blank the count steps over — 12, [unnumbered], 13 — which keeps its place in the sidebar and goes by "Import Page N of M". Quick edits from a page's menu go through `PageNumbering.startNumbering(at:style:)`, `setPrintedLabel(_:for:)` (digits → Arabic, a Roman numeral → Roman), and `setUnnumbered(_:page:)` (which turns numbering on from the first page if the project has none); the sheet carries unnumbered pages through Save and can clear them. A page's label **replaces** its project number wherever the page is named (sidebar, grid, text panel header, menus, export separators — see `PageDisplayLabel` under "Page Context Menu"); capture reminders keep both. The sheet (File ▸ Page Numbering…, iPhone/iPad More menu) shows the two-range common case — front matter style + "project page N is printed page M" — and hides **Additional numbering ranges** (appendix restarting at 1, unnumbered plates) behind a collapsed `DisclosureGroup`, deliberately, because restarting numbering is a confusing idea for most physical documents.
+- **Auto titles** — `ProjectTitleSuggester`: builds a compact dossier (first/second/last page leading lines, Vision titles, repeated headers, chapter titles as negatives, filename) → `SystemLanguageModel` guided generation (`@Generable TitleSuggestion { title, confidence }`, greedy) → renames when confidence ≥ 55 and the name is still the placeholder. Only on **new imports whose name was the date placeholder** (`createProject(..., allowsAutomaticTitle:)` — Home/Photos: true; picked folder, share-sheet title, intent name: false). Gated by `DefaultsKey.autoTitleProjects` (default on) and `SystemLanguageModel.default.availability`. Sets `Document.isAutoTitled`; a manual rename clears it. **It never holds up the app:** the project is usable under its date name as soon as the import ends, and `suggestAndApply` runs in a `.utility` task. Only `evidence(for:)` (stored columns + one blob read) and the final three-field write touch the main actor; the cache decode, the running-header analysis, the session, and generation are `@concurrent`. Only the project's `uuid` is held across the wait — afterwards the project is re-fetched (it may be gone). There is a 180 s deadline. **Why this is spelled out:** the header analysis used to run synchronously on the main actor (a `nonisolated async` function runs on its caller's actor here) and its grouping step was quadratic with a full edit-distance per pair — a long project froze the app for tens of minutes. The grouping now uses `TextManipulationService.BoundedEditDistance` (same result, stops early), which also makes Smart Cleanup's own analysis practical on book-length projects.
 - **Digest** — `DigestView` (sheet / full-screen cover) composes the whole project into one continuous text off the main actor (`DigestComposer.compose`, from `TextExporter.snapshots`): pages joined with a single space only when neither side supplies whitespace (compile-time only, never written back), chapter headings, optional page markers, captures rendered by the same view providers, tables flattened. `DigestSettings` (UserDefaults JSON) holds theme (`DigestTheme`: system/paper/sepia/night/high contrast), font (`DigestFontChoice`), size, kerning, line-height multiple. `ThemedRichTextView` is a `RichTextPreview` variant that does not stamp the label color. Entry points: View ▸ Read in Digest (⌘⇧D) in the menu bar — the only one on the Mac — and the low-priority toolbar button on iOS/iPadOS (see "ReviewView: one view, two layouts, one toolbar").
 - **Artwork capture** — `ArtworkCaptureSession` (Identifiable, `@Observable`) → `ArtworkCaptureView` (fitted page image + draggable/resizable rectangle in normalized upper-left coordinates, draft toggle) → `CaptureService.crop` (`@concurrent`) + `CaptureService.store` → `PageTextController.insertCapture` (live editor, undoable) or `CaptureService.appendAttachmentToStoredText` (other pages). Entry points: viewer right-click / long-press "Capture Artwork Here…" (`ZoomableImageView.onCaptureArtwork`, point normalized in the platform scroll view), Edit ▸ Capture Artwork… (⌘⇧A), page context menus, iPhone More menu, and "Recapture…" from an existing capture's menu (`PageTextController.onRecaptureRequested`). `ReviewView` owns the session and presents it as a sheet (regular) or full-screen cover (compact). A capture's rectangle is relative to the page *as displayed* — for a separated page, its half.
 
@@ -1129,7 +1163,7 @@ All matching uses **normalized comparison** (case-insensitive, whitespace-collap
 
 ### Key Files
 - `Services/TextManipulationService.swift`: Analysis algorithms, data types, removal logic (plus `TextStatistics`)
-- `Services/SmartCleanupModel.swift`: `@Observable` per-project model — debounced off-main analysis, the options, and the edits (`applyEdit(toPage:)` / `applyBatchEdit(toPages:)` for non-current pages); owned by `ReviewView`
+- `Services/SmartCleanupModel.swift`: `@Observable` per-project model — debounced off-main analysis, the options, and the edits (`apply(_:currentPageNumber:liveController:)`, which uses the private `applyEdit(toPage:)` / `applyBatchEdit(toPages:)` for non-current pages); owned by `ReviewView`
 - `Views/RichTextSidebar.swift`: the Smart Cleanup pane (macOS/iPad); `ReviewView.moreMenu` shows the same options on iPhone
 - `Views/TextKit/PageTextController.swift`: Current-page removal with undo (`removePageNumberTokens`, `removeLine`)
 
@@ -1175,7 +1209,7 @@ Note: Document-wide section header removal was removed (too many false positives
 - Analysis runs after user lingers on a page for **3 seconds** (debounces rapid page flips)
 - Only runs when the Smart Cleanup pane is visible (macOS/iPad); always runs on iPhone (More menu)
 - After a cleanup action, re-analyzes immediately (no 3s delay)
-- Analysis runs **off the MainActor**: the raw cache `Data` and page fingerprints go to the `@concurrent` `SmartCleanupModel.computeOptions`, which decodes via the nonisolated `TextExportCacheService.decodeCache(from:)`; only the resulting options come back to the main actor. (Off-main work in this project uses `@concurrent nonisolated` functions rather than `Task.detached`; the one remaining `Task.detached` is the fire-and-forget donation cleanup in `ProjectMaintenance`.)
+- Analysis runs **off the MainActor**: the raw cache `Data` and page fingerprints go to the `@concurrent` `SmartCleanupModel.computeOptions`, which decodes via the nonisolated `TextExportCacheService.decodeCache(from:)`; only the resulting options come back to the main actor.
 
 ### Removal Behavior
 
@@ -1193,8 +1227,8 @@ Note: Document-wide section header removal was removed (too many false positives
 Both compute a removal range on plain text (`removalRange(forPageNumberToken:in:)` / `lineRemovalRange(matching:in:stripNumbers:)`) and delete it from an `NSMutableAttributedString` — formatting on surrounding text is preserved automatically (`removePageNumberToken(_:in:)` / `removeLine(matching:in:stripNumbers:)`, both in place).
 
 - **Current page**: Goes through `PageTextController.performEdit` — applied in the live editor **with undo**, then saved
-- **Other single page**: `RichTextSidebar.applyEdit(toPage:)` decodes the cache entry (no page external-storage load), writes page + cache entry
-- **Batch (range/document-wide)**: `applyBatchEdit(toPages:)` loads the cache once, modifies all entries in memory, writes each page's `attributedText`, saves the cache once
+- **Other single page**: `SmartCleanupModel.applyEdit(toPage:)` decodes the cache entry (no page external-storage load), writes page + cache entry
+- **Batch (range/document-wide)**: `SmartCleanupModel.applyBatchEdit(toPages:)` loads the cache once, modifies all entries in memory, writes each page's `attributedText`, saves the cache once
 - After batch modification of the current page, `ReviewView.reloadTextController()` rebuilds the `PageTextController` to refresh the editor
 
 ### Number Parsing (`parseNumericToken`)

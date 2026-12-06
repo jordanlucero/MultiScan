@@ -89,11 +89,7 @@ struct HomeView: View {
             handleDrop(providers: providers)
             return true
         }
-        .photosPicker(
-            isPresented: $showingPhotosPicker,
-            selection: $selectedPhotos,
-            matching: .images
-        )
+        .photoPagesPicker(isPresented: $showingPhotosPicker, selection: $selectedPhotos)
         .fileImporter(
             isPresented: $showingFilePicker,
             allowedContentTypes: [.image, .pdf, .folder],
@@ -333,6 +329,8 @@ struct DocumentsGrid: View {
             // The placeholders are view state, not a query result, so they need their own animation.
             .animation(.default, value: placeholders)
         }
+        // The names suggested while a card is being renamed, drawn above the grid — see RenameSuggestions.swift.
+        .renameSuggestionsOverlay()
     }
 }
 

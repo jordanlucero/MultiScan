@@ -61,7 +61,6 @@ final class FrontProject {
 
 /// A project's review progress, read off its navigation state.
 struct ProjectProgress: Equatable {
-    var name: String
     var donePageCount: Int
     var totalPageCount: Int
 
@@ -69,7 +68,6 @@ struct ProjectProgress: Equatable {
     init?(_ navigationState: NavigationState?) {
         guard let navigationState, let document = navigationState.selectedDocument,
               document.modelContext != nil, !document.isDeleted else { return nil }
-        name = document.name
         donePageCount = navigationState.donePageCount
         totalPageCount = navigationState.totalPageCount
     }
@@ -95,14 +93,11 @@ enum ProgressWindow {
 
     static let placement = WindowPlacement()
 
-    /// How far below the top of the window's content the bar and counts begin (the project's name is above them). Measured by the window; used to put them exactly where a dropped popover had them.
-    fileprivate(set) static var headerHeight: CGFloat = 0
-
     /// A Progress popover was dragged off and let go: the window comes up in its place, and the popover closes once it is there.
     /// - Parameter contentFrame: The popover's content on screen.
     static func takeOver(from popover: DetachablePopoverPresenter, contentFrame: CGRect, openWindow: OpenWindowAction) {
-        // Evaluated when the window is placed, by which time a window that is new has measured its header.
-        placement.place(contentAt: { CGPoint(x: contentFrame.minX, y: contentFrame.maxY + headerHeight) }) {
+        // The window's content is the popover's content, so it goes exactly where the popover had it.
+        placement.place(contentAt: { CGPoint(x: contentFrame.minX, y: contentFrame.maxY) }) {
             popover.close()
         }
         openWindow(id: id)
@@ -116,26 +111,16 @@ final class ProgressWindowState {
     fileprivate(set) var isOpen = false
 }
 
-/// The Progress window's content: the project in front, by name, and the same bar and counts as the popover.
+/// The Progress window's content: the same bar and counts as the popover, for the project in front.
 struct ProgressWindowView: View {
     private let front = FrontProject.shared
 
     var body: some View {
         let progress = ProjectProgress(front.navigationState)
 
-        VStack(alignment: .leading, spacing: 0) {
-            Text(progress?.name ?? String(localized: "No Project Open", comment: "Progress window: shown in place of a project's name when no project is open in any window"))
-                .font(.headline)
-                .foregroundStyle(progress == nil ? .secondary : .primary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .padding([.horizontal, .top])
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { ProgressWindow.headerHeight = $0 }
-
-            ProgressPopover(donePageCount: progress?.donePageCount ?? 0, totalPageCount: progress?.totalPageCount ?? 0)
-                .opacity(progress == nil ? 0.5 : 1)
-        }
-        .frame(minWidth: 220, idealWidth: 280, maxWidth: 520)
+        ProgressPopover(donePageCount: progress?.donePageCount ?? 0, totalPageCount: progress?.totalPageCount ?? 0, hasProject: progress != nil)
+            .opacity(progress == nil ? 0.5 : 1)
+            .frame(minWidth: 220, idealWidth: 280, maxWidth: 520)
         .accessibilityElement(children: .combine)
         .background(WindowPlacementReader(placement: ProgressWindow.placement))
         .onAppear { ProgressWindowState.shared.isOpen = true }

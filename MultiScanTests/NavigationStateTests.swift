@@ -215,6 +215,23 @@ struct NavigationStateTests {
         #expect(!state.hasNext)
     }
 
+    /// A confirmation that came up a second time held the page its first answer had deleted; deleting it "again" took one more off the page count, dropped a live page's cache entry, and gave two pages the same number.
+    @Test func deletingAPageThatIsAlreadyGoneChangesNothing() {
+        let (state, document) = makeState(["A", "B", "C", "D"])
+        let pages = Fixtures.sortedPages(of: document)
+        state.goToPage(pageNumber: 4)
+        state.deletePage(pages[1], modelContext: container.mainContext)
+        let storage = document.cachedStorageBytes
+
+        state.deletePage(pages[1], modelContext: container.mainContext)
+
+        #expect(document.totalPages == 3)
+        #expect(Fixtures.sortedPages(of: document).map(\.pageNumber) == [1, 2, 3])
+        #expect(document.cachedStorageBytes == storage)
+        #expect(state.currentPage?.plainText == "D")
+        #expect(TextExportCacheService.loadFreshCache(from: document)?.pages.map(\.plainText) == ["A", "C", "D"])
+    }
+
     @Test func deletingAPageKeepsTheStorageFigureExactWithoutRecountingTheProject() {
         let (state, document) = makeState(["A", "B is a longer page", "C"])
         document.recalculateStorageSize()

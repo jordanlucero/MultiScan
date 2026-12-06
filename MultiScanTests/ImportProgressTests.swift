@@ -363,12 +363,42 @@ struct ImportActivityTests {
             return server
         })
         #expect(asked.resolved == nil)
-        asked.begin()
-        asked.begin()
         #expect(await asked.value() == server)
         #expect(await asked.value() == server)
         #expect(asked.resolved == server)
         #expect(timesAsked == 1)
+    }
+
+    @Test("The question is asked when the import is queued, not when its turn comes")
+    func anEngineChoiceAsksAsSoonAsItIsMade() async throws {
+        var asked: [String] = []
+        var answers: [String: CheckedContinuation<OCREngineConfiguration, Never>] = [:]
+        func choice(_ name: String) -> EngineChoice {
+            EngineChoice(asking: {
+                await withCheckedContinuation { continuation in
+                    asked.append(name)
+                    answers[name] = continuation
+                }
+            })
+        }
+
+        // Two additions queued one after the other. Nothing has started on either — no job has asked for a value — and both questions are already out.
+        let first = choice("first")
+        let second = choice("second")
+        for _ in 0..<200 where asked.count < 2 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(asked == ["first", "second"])
+        #expect(first.resolved == nil && second.resolved == nil)
+
+        // Answered before its import's turn has come, the answer is simply there when the job wants it.
+        var server = OCREngineConfiguration.default
+        server.kind = .modelServer
+        try #require(answers["second"]).resume(returning: server)
+        try #require(answers["first"]).resume(returning: .default)
+        #expect(await second.value() == server)
+        #expect(await first.value() == .default)
+        #expect(second.resolved == server)
     }
 
     @Test func theJournalRemembersHowAnImportWasBeingRead() {

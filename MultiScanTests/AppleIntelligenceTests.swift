@@ -2,7 +2,7 @@
 //  AppleIntelligenceTests.swift
 //  MultiScanTests
 //
-//  The Quality engine (Apple Intelligence): which engine a device ends up with, asking and the model sheet, the Debug runtime options, what the breaker counts — and, where the system model is there to ask, a page read through it for real, from the picture alone (the default) and with Vision's text (the hybrid fallback, whose tests go when it does).
+//  The Quality engine (Apple Intelligence): which engine a device ends up with, asking and the model sheet, the Debug runtime options, what the breaker counts, the answer that can't be the page — and, where the system model is there to ask, a page read through it for real, from the picture alone (the default; in pictures prepared by `PageImagePlanner` — on trial behind a Debug switch, its own tests in `PageImagePlannerTests`, both marked to go with it) and with Vision's text (the hybrid fallback, whose tests go when it does).
 //
 
 import Foundation
@@ -108,6 +108,66 @@ struct AppleIntelligenceTests {
         #expect(server.preferredOption(kind: .coreAI, serverModelID: "") == nil)
     }
 
+    @Test func aShareSheetQuestionNamesTheProjectsItIsAbout() {
+        // Tests run in the development language, so the sentences can be compared whole.
+        #expect(SharedImportCoordinator.questionSubject(forProjectsNamed: ["Lease"]) == "MultiScan will use this model to read “Lease”.")
+        #expect(SharedImportCoordinator.questionSubject(forProjectsNamed: ["Lease", "Receipts"]) == "MultiScan will use this model to read “Lease” and “Receipts”.")
+        // Several files shared together make a project that has no name yet.
+        #expect(SharedImportCoordinator.questionSubject(forProjectsNamed: [nil]) == "MultiScan will use this model to read the items you shared.")
+        #expect(SharedImportCoordinator.questionSubject(forProjectsNamed: [nil, "  "]) == "MultiScan will use this model to read the items you shared.")
+        #expect(SharedImportCoordinator.questionSubject(forProjectsNamed: ["Lease", nil]) == "MultiScan will use this model to read “Lease” and the other items you shared.")
+
+        // Only that question has a subject; the alert shows a message only when there is one.
+        #expect(ProjectImportPipeline.EngineRequest(options: [option(.vision), option(.appleIntelligence)]).subject == nil)
+    }
+
+    // MARK: The Shortcuts action's Model parameter
+
+    @Test func aModelInAShortcutIsStoredByAnIdentifierThatSaysWhichItIs() throws {
+        let offered = [option(.vision), option(.appleIntelligence), option(.coreAI), option(.modelServer, model: "qwen/qwen3-vl-8b")]
+        let entities = offered.map(RecognitionModelEntity.init(option:))
+        // A storage format: saved shortcuts hold these.
+        #expect(entities.map(\.id) == ["vision", "appleIntelligence", "coreAI", "modelServer:qwen/qwen3-vl-8b"])
+        #expect(entities.map(\.name) == offered.map(\.title))
+
+        // Every identifier comes back as the same model, and finds the option it was made from.
+        for (entity, option) in zip(entities, offered) {
+            let restored = try #require(RecognitionModelEntity(id: entity.id))
+            #expect(restored.id == entity.id)
+            #expect(restored.option(among: offered) == option)
+        }
+        // A model's name may itself hold a colon (Ollama's "llava:13b").
+        #expect(RecognitionModelEntity(id: "modelServer:llava:13b")?.serverModelID == "llava:13b")
+        // The name the server engine had while LM Studio was the only one.
+        #expect(RecognitionModelEntity(id: "lmStudio:gemma")?.id == "modelServer:gemma")
+
+        // Not ours, a server model without a name, a name on an engine that has none.
+        #expect(RecognitionModelEntity(id: "") == nil)
+        #expect(RecognitionModelEntity(id: "gpt") == nil)
+        #expect(RecognitionModelEntity(id: "modelServer") == nil)
+        #expect(RecognitionModelEntity(id: "modelServer:") == nil)
+        #expect(RecognitionModelEntity(id: "vision:fast") == nil)
+    }
+
+    @Test func aModelThatIsNotOnOfferIsStillShownButCannotBeUsed() async throws {
+        // The shortcut was set to a server's model; the server now has another, or isn't running.
+        let saved = try #require(RecognitionModelEntity(id: "modelServer:gone"))
+        #expect(saved.name == "gone")
+        #expect(try await RecognitionModelQuery().entities(for: ["modelServer:gone", "nonsense", "vision"]).map(\.id) == ["modelServer:gone", "vision"])
+        #expect(saved.option(among: [option(.vision), option(.modelServer, model: "other")]) == nil)
+        #expect(saved.option(among: [option(.vision)]) == nil)
+
+        // Apple Intelligence where it is switched off: not among the options, so not usable.
+        let quality = try #require(RecognitionModelEntity(id: "appleIntelligence"))
+        let defaults = Fixtures.defaults("ai-entity-\(UUID().uuidString)")
+        // A server address nothing listens on, so only the on-device engines are in play.
+        defaults.set("http://127.0.0.1:9", forKey: "ocrLMStudioBaseURL")
+        let without = await OCREngineSettings(defaults: defaults, appleIntelligenceAvailability: { false }).engineOptions()
+        #expect(quality.option(among: without) == nil)
+        let with = await OCREngineSettings(defaults: defaults, appleIntelligenceAvailability: { true }).engineOptions()
+        #expect(quality.option(among: with)?.configuration.kind == .appleIntelligence)
+    }
+
     @Test func aChoiceIsReadWithTheOptionsAsTheyStandWhenItIsMade() {
         let settings = OCREngineSettings(defaults: Fixtures.defaults("ai-choice-\(UUID().uuidString)"), appleIntelligenceAvailability: { true })
         settings.kind = .vision
@@ -133,22 +193,33 @@ struct AppleIntelligenceTests {
         // Out of the box: greedy, permissive guardrails, no limit, and the page read from the picture alone.
         #expect(settings.configuration.appleIntelligence == .standard)
         #expect(AppleIntelligenceOptions.standard.sampling == .greedy)
-        #expect(!AppleIntelligenceOptions.standard.usesVisionText)
+        #expect(AppleIntelligenceOptions.standard.guardrails == .permissiveTransformations)
+        // …in pictures MultiScan prepares (the planner, on trial: its switch is on), without Vision's text (the hybrid: off).
+        #expect(settings.configuration.appleIntelligencePage == .standard)
+        #expect(AppleIntelligencePageOptions.standard.plansPictures)
+        #expect(!AppleIntelligencePageOptions.standard.usesVisionText)
 
         settings.appleIntelligenceDebugOptions.sampling = .topK
         settings.appleIntelligenceDebugOptions.topK = 12
         settings.appleIntelligenceDebugOptions.maximumResponseTokens = 2000
         settings.appleIntelligenceDebugOptions.guardrails = .systemDefault
-        settings.appleIntelligenceDebugOptions.usesVisionText = true
+        settings.appleIntelligencePageDebugOptions.usesVisionText = true
+        settings.appleIntelligencePageDebugOptions.plansPictures = false
         let reloaded = OCREngineSettings(defaults: defaults, appleIntelligenceAvailability: { true })
         #expect(reloaded.appleIntelligenceDebugOptions == settings.appleIntelligenceDebugOptions)
+        #expect(reloaded.appleIntelligencePageDebugOptions == settings.appleIntelligencePageDebugOptions)
         // Tests are a Debug build, where the options are in force.
         #expect(OCREngineSettings.usesDebugRuntimeOptions)
         #expect(reloaded.configuration.appleIntelligence.topK == 12)
         #expect(reloaded.configuration.appleIntelligence.maximumResponseTokens == 2000)
+        #expect(!reloaded.configuration.appleIntelligencePage.plansPictures)
+        #expect(reloaded.configuration.appleIntelligencePage.usesVisionText)
 
         reloaded.appleIntelligenceDebugOptions = .standard
-        #expect(OCREngineSettings(defaults: defaults, appleIntelligenceAvailability: { true }).configuration.appleIntelligence == .standard)
+        reloaded.appleIntelligencePageDebugOptions = .standard
+        let cleared = OCREngineSettings(defaults: defaults, appleIntelligenceAvailability: { true }).configuration
+        #expect(cleared.appleIntelligence == .standard)
+        #expect(cleared.appleIntelligencePage == .standard)
     }
 
     @Test func optionsStoredByAnotherBuildKeepWhatTheyHaveInCommon() throws {
@@ -158,11 +229,24 @@ struct AppleIntelligenceTests {
         #expect(options.sampling == .topK)
         #expect(options.topK == 7)
         #expect(options.guardrails == .permissiveTransformations)
-        #expect(!options.usesVisionText)
         // And nonsense in one field costs that field, not the rest.
         let odd = try JSONDecoder().decode(AppleIntelligenceOptions.self, from: Data(#"{"sampling":"sideways","topK":9}"#.utf8))
         #expect(odd.sampling == .greedy)
         #expect(odd.topK == 9)
+
+        // The page's switches, the same way: a field this build doesn't have, nonsense in one that it does.
+        let page = try JSONDecoder().decode(AppleIntelligencePageOptions.self, from: Data(#"{"imagePreparation":"tiled","plansPictures":"sometimes","usesVisionText":true}"#.utf8))
+        #expect(page.plansPictures)
+        #expect(page.usesVisionText)
+        #expect(try !JSONDecoder().decode(AppleIntelligencePageOptions.self, from: Data(#"{"plansPictures":false}"#.utf8)).plansPictures)
+        #expect(try JSONDecoder().decode(AppleIntelligencePageOptions.self, from: Data("{}".utf8)) == .standard)
+    }
+
+    @Test func aTitleIsAskedForWithTheDefaultGuardrails() {
+        // Guided generation runs them whatever is asked; the standard for those requests says what happens.
+        #expect(AppleIntelligenceOptions.guidedStandard.guardrails == .systemDefault)
+        #expect(AppleIntelligenceOptions.guidedStandard.sampling == .greedy)
+        #expect(AppleIntelligenceOptions.guidedStandard.maximumResponseTokens == nil)
     }
 
     @Test func aPageVisionFoundBlankIsNeverTheModels() throws {
@@ -170,7 +254,7 @@ struct AppleIntelligenceTests {
         var configuration = OCREngineConfiguration.default
         configuration.kind = .appleIntelligence
         #expect(try #require(ModelTranscriber.make(for: configuration)).skipsPagesWithoutVisionText)
-        configuration.appleIntelligence.usesVisionText = true
+        configuration.appleIntelligencePage.usesVisionText = true
         #expect(try #require(ModelTranscriber.make(for: configuration)).skipsPagesWithoutVisionText)
     }
 
@@ -255,6 +339,25 @@ struct AppleIntelligenceTests {
         #expect(AppleIntelligenceTranscriber.requiredContext(transcriptTokens: 4000, instructionTokens: 300) > 8192)
     }
 
+    // MARK: An answer that can't be the page
+
+    @Test func anAnswerFarShorterThanThePageIsNotThePage() {
+        let page = String(repeating: "The storm had come in from the north-west during the night, and by morning the sea was the colour of slate. ", count: 6)
+        // A refusal that arrives as text (permissive guardrails don't throw one), and a page abandoned after its first line.
+        #expect(!AppleIntelligenceTranscriber.isPlausiblyComplete("I'm sorry, but I can't help with that request.", comparedTo: page))
+        #expect(!AppleIntelligenceTranscriber.isPlausiblyComplete("# Chapter Seven\n\nThe storm had come in from the north-west during the night.", comparedTo: page))
+        // The page, laid out — and the page with a few lines missed: not a check of the words.
+        #expect(AppleIntelligenceTranscriber.isPlausiblyComplete("# Chapter Seven\n\n" + page, comparedTo: page))
+        #expect(AppleIntelligenceTranscriber.isPlausiblyComplete(String(page.prefix(page.count / 2)), comparedTo: page))
+        // A page with little on it says nothing either way: a title page's answer may be three words.
+        #expect(AppleIntelligenceTranscriber.isPlausiblyComplete("[Illustration]", comparedTo: "THE WIND IN THE WILLOWS"))
+        #expect(AppleIntelligenceTranscriber.isPlausiblyComplete("Contents", comparedTo: ""))
+        // Text without spaces between words is measured the same way.
+        let printed = String(repeating: "吾輩は猫である。名前はまだ無い。どこで生れたかとんと見当がつかぬ。", count: 8)
+        #expect(AppleIntelligenceTranscriber.isPlausiblyComplete(printed, comparedTo: printed))
+        #expect(!AppleIntelligenceTranscriber.isPlausiblyComplete("吾輩は猫である。", comparedTo: printed))
+    }
+
     // MARK: What the transcriber is given
 
     /// Records what it was handed and answers with markdown of the same words.
@@ -268,9 +371,9 @@ struct AppleIntelligenceTests {
             return ""
         }
 
-        func transcribe(_ image: CGImage, orientation: CGImagePropertyOrientation, prompt: String, visionTranscript: String) async throws -> String {
-            await record.note(visionTranscript)
-            return "# Heading\n\n" + visionTranscript
+        func transcribe(_ image: CGImage, orientation: CGImagePropertyOrientation, prompt: String, layout: VisionDocumentLayout) async throws -> String {
+            await record.note(layout.transcript)
+            return "# Heading\n\n" + layout.transcript
         }
     }
 
@@ -279,7 +382,7 @@ struct AppleIntelligenceTests {
         func note(_ transcript: String?) { transcripts.append(transcript) }
     }
 
-    @Test func theTranscriberIsHandedVisionsText() async throws {
+    @Test func theTranscriberIsHandedWhatVisionMadeOfThePage() async throws {
         var configuration = OCREngineConfiguration.default
         configuration.kind = .appleIntelligence
         let record = Record()
@@ -321,10 +424,11 @@ struct AppleIntelligenceTests {
 
     @Test func failuresAboutOnePageDoNotGiveUpOnTheModel() async {
         let image = Fixtures.scanImage(width: 64, height: 64, columns: [])
-        for error in [ModelTranscriptionError.unfaithfulTranscript, .declined, .pageTooLong] {
+        let layout = VisionDocumentLayout(imageWidth: 64, imageHeight: 64, transcript: "text", title: nil, paragraphs: [], tables: [], lists: [], languages: [])
+        for error in [ModelTranscriptionError.unfaithfulTranscript, .declined, .pageTooLong, .incompleteTranscript, .unsupportedLanguage] {
             let counter = Record()
             let guarded = GuardedTranscriber(PickyTranscriber(error: error, counter: counter))
-            for _ in 0..<6 { _ = try? await guarded.transcribe(image, orientation: .up, prompt: "", visionTranscript: "text") }
+            for _ in 0..<6 { _ = try? await guarded.transcribe(image, orientation: .up, prompt: "", layout: layout) }
             // Every page was tried: a page the model can't take says nothing about the next.
             #expect(await counter.transcripts.count == 6)
             #expect(!guarded.isSuspended)
@@ -333,7 +437,7 @@ struct AppleIntelligenceTests {
         // Apple Intelligence having gone away is about the model.
         let counter = Record()
         let guarded = GuardedTranscriber(PickyTranscriber(error: .appleIntelligenceUnavailable, counter: counter))
-        for _ in 0..<6 { _ = try? await guarded.transcribe(image, orientation: .up, prompt: "", visionTranscript: "text") }
+        for _ in 0..<6 { _ = try? await guarded.transcribe(image, orientation: .up, prompt: "", layout: layout) }
         #expect(await counter.transcripts.count == GuardedTranscriber.failureLimit)
         #expect(guarded.isSuspended)
     }
@@ -372,7 +476,7 @@ struct AppleIntelligenceTests {
         var configuration = OCREngineConfiguration.default
         configuration.kind = .appleIntelligence
         configuration.transformerTimeout = 240
-        #expect(!configuration.appleIntelligence.usesVisionText)
+        #expect(!configuration.appleIntelligencePage.usesVisionText)
         let transcriber = try #require(ModelTranscriber.make(for: configuration))
 
         let recognized = try await OCRService.recognize(page.image, fileName: "page.jpg", configuration: configuration, transcriber: transcriber)
@@ -385,6 +489,37 @@ struct AppleIntelligenceTests {
         #expect(wordCount(recognized.text) > expected * 7 / 10 && wordCount(recognized.text) < expected * 13 / 10, "\(wordCount(recognized.text)) words against Vision's \(expected): \(recognized.text)")
         // Vision's own reading is kept beside it, for Restore Apple Vision Text.
         #expect(recognized.visionTranscript.contains("Tobias Crane"))
+
+        // PICTURE PLANNER (goes with it): on the model the prepared pictures were measured with, the names — what it got wrong when it was handed the scan as it is ("Tracene Crome", "Port Lilyby") — are read.
+        if AppleIntelligence.modelName == "AFM 3 Core Advanced" {
+            for name in ["Tobias Crane", "Port Ellery", "Hallworth", "14 March 1887"] {
+                #expect(recognized.text.contains(name), "misread \"\(name)\" in: \(recognized.text)")
+            }
+        }
+    }
+
+    /// PICTURE PLANNER (goes with it). The two ways a page can be sent, through the real model: with the switch on, pictures MultiScan prepared — each within what the model takes in whole, and together well inside the context window; with it off, the scan as it is and nothing else.
+    @Test(.enabled(if: AppleIntelligenceTranscriber.isAvailable), .timeLimit(.minutes(5)))
+    func aPageOfOrdinaryPrintIsSentInPreparedPictures() async throws {
+        let page = Self.bookPage()
+        let layout = try await VisionDocumentRecognizer.recognize(page.image, orientation: .up)
+        let geometry = try #require(await AppleIntelligence.imageGeometry())
+
+        let reading = try await AppleIntelligenceTranscriber().read(page.image, orientation: .up, prompt: OCREngineConfiguration.defaultPrompt, layout: layout)
+        #expect(!reading.pictureSizes.isEmpty)
+        for size in reading.pictureSizes {
+            #expect(geometry.tiles(width: Int(size.width), height: Int(size.height)) <= geometry.maximumTiles, "\(size) needs more tiles than one picture may have")
+        }
+        let contextSize = try #require(AppleIntelligence.contextSize)
+        #expect(reading.inputTokens + reading.outputTokens < contextSize)
+        #expect(reading.text.contains("CHAPTER SEVEN"))
+
+        var plain = AppleIntelligencePageOptions.standard
+        plain.plansPictures = false
+        // The scan as it is may read badly, loop, or be dropped for leaving most of the page out — which is why the switch is on. What is checked is that nothing was prepared.
+        if let untouched = try? await AppleIntelligenceTranscriber(page: plain).read(page.image, orientation: .up, prompt: OCREngineConfiguration.defaultPrompt, layout: layout) {
+            #expect(untouched.pictureSizes.isEmpty)
+        }
     }
 
     /// The hybrid fallback through the real model: the picture and Vision's text, and the answer held to that text. *Goes when the hybrid does.*
@@ -394,7 +529,7 @@ struct AppleIntelligenceTests {
         var configuration = OCREngineConfiguration.default
         configuration.kind = .appleIntelligence
         configuration.transformerTimeout = 240
-        configuration.appleIntelligence.usesVisionText = true
+        configuration.appleIntelligencePage.usesVisionText = true
         let transcriber = try #require(ModelTranscriber.make(for: configuration))
 
         let recognized = try await OCRService.recognize(page.image, fileName: "page.jpg", configuration: configuration, transcriber: transcriber)

@@ -6,6 +6,8 @@
 //
 //  While the project is being imported (`activity` is set) the thumbnail area shows the import instead: a fill that rises with the share of pages read, under the spinner and the percentage. The project can be **opened** in that state — its finished pages are there to review — and renamed, and it can be deleted (which is how an import is stopped); exporting and optimizing wait for the import.
 //
+//  While the name is being edited, the on-device model's suggestions for it appear beside the field, one after another (`DocumentCardName`, `RenameSuggestions.swift`); choosing one renames the project.
+//
 //  The card is split into small views on purpose: each owns the state that changes it (hover, the rename field, import progress, the iCloud spinner), so a progress tick or a keystroke re-evaluates one small body rather than the card.
 //
 
@@ -68,6 +70,7 @@ struct DocumentCard: View {
                 VStack(alignment: .leading, spacing: 4) {
                     DocumentCardName(
                         document: document,
+                        isImporting: isProcessing,
                         isEditing: $isEditingName,
                         isFieldFocused: $isNameFieldFocused,
                         onBeginEditing: startEditing
@@ -354,8 +357,12 @@ struct DocumentCardMenuButton: View {
 // MARK: - Title (inline editable)
 
 /// The project's name. Renaming starts from a double-click, the Rename… menu item, or — on a Mac with a Force Touch trackpad — a Force click on the name, as in the Finder.
+///
+/// While the field is open the on-device model is asked for names (`ProjectTitleSuggester.titleSuggestions`), and each is offered beside the field the moment it arrives. This view only gathers them and says where the field is; the capsules are drawn by Home's `renameSuggestionsOverlay()`, above the grid, so they are never clipped by the card or hidden behind the next one.
 struct DocumentCardName: View {
     let document: Document
+    /// The project's pages are still being read: its text isn't all there, so no names are suggested.
+    var isImporting = false
     @Binding var isEditing: Bool
     @FocusState.Binding var isFieldFocused: Bool
     let onBeginEditing: () -> Void
@@ -364,6 +371,9 @@ struct DocumentCardName: View {
 
     /// Local to this view so each keystroke invalidates only the name field.
     @State private var editedName: String = ""
+
+    /// The model's names for this project, in the order they arrived. Only while the field is open.
+    @State private var suggestions: [String] = []
 
     var body: some View {
         if isEditing {
@@ -383,6 +393,13 @@ struct DocumentCardName: View {
                         isFieldFocused = true
                     }
                 }
+                // Lives as long as the field does: ending the rename, by any route, stops the model.
+                .task { await gatherSuggestions() }
+                .anchorPreference(key: RenameSuggestionsKey.self, value: .bounds) { field in
+                    // Offered for the field being typed in, and only once there is something to offer.
+                    guard isFieldFocused, !suggestions.isEmpty else { return nil }
+                    return RenameSuggestions(field: field, titles: suggestions, choose: rename(to:))
+                }
         } else {
             Text(document.name)
                 .font(.headline)
@@ -397,6 +414,30 @@ struct DocumentCardName: View {
                 .background(ForceClickDetector(action: onBeginEditing))
             #endif
         }
+    }
+
+    /// Asks for names when a rename begins. Where there is nobody to ask — the setting is off, Apple Intelligence isn't available, the project is still importing — this simply does nothing.
+    private func gatherSuggestions() async {
+        suggestions = []
+        guard !isImporting, ProjectTitleSuggester.isEnabled(), ProjectTitleSuggester.isModelAvailable else { return }
+        // Read by a store of the project's own container, off the main actor: gathering the evidence looks at every page of the project, and on Home those aren't loaded.
+        let name = document.name
+        guard let uuid = document.uuid, let container = document.modelContext?.container else { return }
+        // The evidence is asked for by the suggester itself, after it has told the model to load: the gathering is the model's head start.
+        let names = ProjectTitleSuggester.titleSuggestions(excluding: name) {
+            await ProjectStore(modelContainer: container).titleEvidence(uuid: uuid)
+        }
+        for await title in names {
+            suggestions.append(title)
+            // The model tends to hand over its names in one burst (measured on a Mac: all within 50 ms); a beat between them lets each arrive on its own.
+            try? await Task.sleep(for: .milliseconds(140))
+        }
+    }
+
+    /// A suggestion was chosen: it is the name, as if it had been typed and confirmed.
+    private func rename(to title: String) {
+        editedName = title
+        commitRename()
     }
 
     private func commitRename() {
@@ -720,6 +761,53 @@ private struct DocumentCardPreviewHelper: View {
         emoji: "📄",
         locale: "es-419"
     )
+}
+
+/// The name field open on a project with text, so the on-device model's suggestions arrive beside it (where Apple Intelligence is available; otherwise it is just the field).
+private struct DocumentCardRenamingPreview: View {
+    /// Made once: the view is evaluated again whenever the field's focus or the suggestions change.
+    @State private var sample = Sample()
+    @State private var isEditing = true
+    @FocusState private var isFieldFocused: Bool
+
+    struct Sample {
+        let container = previewContainer()
+        let document = Document(name: "Import May 10, 2026", totalPages: 4)
+
+        init() {
+            let texts = [
+                "THE WIND IN THE WILLOWS\nby Kenneth Grahame\n\nMethuen & Co.\nLondon",
+                "The Wind in the Willows\nCHAPTER I\nTHE RIVER BANK\nThe Mole had been working very hard all the morning, spring-cleaning his little home.\n2",
+                "The Wind in the Willows\nFirst with brooms, then with dusters; then on ladders and steps and chairs.\n3",
+                "The Wind in the Willows\nSpring was moving in the air above and in the earth below and around him.\n4"
+            ]
+            container.mainContext.insert(document)
+            for (index, text) in texts.enumerated() {
+                let page = Page(pageNumber: index + 1, text: text, imageData: nil)
+                page.document = document
+                document.pages?.append(page)
+            }
+            TextExportCacheService.buildInitialCache(for: document, from: document.unwrappedPages)
+            // Saved, because the suggestions read the project through a context of their own.
+            try? container.mainContext.save()
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            DocumentCardName(document: sample.document, isEditing: $isEditing, isFieldFocused: $isFieldFocused, onBeginEditing: { isEditing = true })
+            DocumentCardMetadata(document: sample.document)
+        }
+        .frame(width: 200)
+        .padding(24)
+        .frame(width: 420, height: 260, alignment: .topLeading)
+        .renameSuggestionsOverlay()
+        .modelContainer(sample.container)
+    }
+}
+
+#Preview("Renaming, with suggestions") {
+    DocumentCardRenamingPreview()
 }
 
 #Preview("Importing — just started") {

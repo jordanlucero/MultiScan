@@ -643,6 +643,8 @@ final class NavigationState {
     /// The single owner of page deletion — the thumbnail context menu and the vertical size class page grid both route here rather than repeating the renumber/cache bookkeeping.
     func deletePage(_ page: Page, modelContext: ModelContext) {
         guard let document = page.document ?? selectedDocument, !ProjectImportPipeline.shared.isImporting(document) else { return }
+        // A page that is no longer one of the project's has been deleted already. Going on would take one more off `totalPages`, drop a live page's cache entry, and move every later page up a number — for nothing.
+        guard document.unwrappedPages.contains(where: { $0.persistentModelID == page.persistentModelID }) else { return }
 
         let deletedPageNumber = page.pageNumber
         let wasCurrentPage = selectedPageNumber == deletedPageNumber

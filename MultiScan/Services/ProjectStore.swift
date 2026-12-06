@@ -336,6 +336,11 @@ actor ProjectStore {
         return ProjectTextExport(rtfData: result.rtfData, plainText: result.plainText)
     }
 
+    /// What the title suggester needs to know about a project, gathered here so that a rename beginning on Home doesn't walk the project's pages on the main actor (`DocumentCardName`). `nil` when the project is gone.
+    func titleEvidence(uuid: UUID) -> ProjectTitleSuggester.Evidence? {
+        document(uuid: uuid).map(ProjectTitleSuggester.evidence(for:))
+    }
+
     /// One page's stored RTF bytes (already RTF for 2.x data; legacy JSON is re-encoded).
     func pageRTF(uuid: UUID) throws -> Data {
         guard let page = page(uuid: uuid) else { throw ProjectStoreError.pageNotFound }

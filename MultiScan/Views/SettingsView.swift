@@ -6,6 +6,8 @@
 //
 //  Panes: Import & Storage (import options, intelligence toggles, iCloud), Viewer, and OCR Engine — Fast (Apple Vision) or Quality (Apple Intelligence) for everyone, and below that, in DEBUG builds only, the other engines (an on-device Core AI model, a model server).
 //
+//  DEBUG builds also show, beside each Apple Intelligence feature, that feature's Debug section — the model in use, its prompt, and how the request is run: reading a page in the OCR Engine pane (`EngineRuntimeOptions.swift`), the automatic title and the name suggestions under the "Automatically title projects" toggle (`IntelligenceDebugSections.swift`).
+//
 
 import SwiftUI
 import SwiftData
@@ -54,6 +56,12 @@ struct ImportAndStorageSettingsView: View {
                      ? "Apple Intelligence can automatically title new projects based on detected titles or content."
                      : DeviceCategory.current.appleIntelligenceUnavailableNote)
             }
+
+            #if DEBUG
+            // Each Apple Intelligence feature's Debug settings sit beside the feature (IntelligenceDebugSections.swift): the toggle above governs both of these.
+            TitleRequestDebugSection(feature: .automaticTitle)
+            TitleRequestDebugSection(feature: .renameSuggestions)
+            #endif
 
             // "Detect chapters" lived in the Intelligence section. Automatic chapter detection is on hold (see ChapterDetector.swift); chapters are marked by hand from a page's context menu.
 

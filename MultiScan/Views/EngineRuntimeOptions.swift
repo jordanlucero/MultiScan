@@ -9,6 +9,8 @@
 //
 //  **A Debug feature, all of it** (`#if DEBUG`), Apple Intelligence's options included: a Release build reads with the standard options whatever is stored (`OCREngineSettings.usesDebugRuntimeOptions`). Every control writes straight to `OCREngineSettings.shared`, so what is set in the sheet is what Settings shows afterwards, and the other way round.
 //
+//  Two pieces here are shared with the *other* Apple Intelligence features (the title sections in `IntelligenceDebugSections.swift`): `AppleIntelligenceModelRows` (which model this device has, and its context window) and `AppleIntelligenceRequestControls` (sampling, temperature, an answer limit, guardrails, thinking).
+//
 //  What is *not* here: which engine and which model (the Fast / Quality picker, the Debug engine dropdown, the server's address and model list, the Core AI model folder). Those say what reads the pages; these say how.
 //
 
@@ -45,75 +47,132 @@ struct EngineRuntimeOptions: View {
 
 // MARK: - Apple Intelligence
 
-/// How the system model is run (`AppleIntelligenceOptions`), as far as the system lets an app say — its context window, for one, is the system's to set and is only shown. Also where the hybrid fallback (Vision's text given to the model) is switched on.
+/// How the system model reads a page: how the request is run (`AppleIntelligenceOptions`) and the two switches for the code that is on trial (`AppleIntelligencePageOptions`: the picture planner, the hybrid). The model's name and context window are shown, not set: those are the system's.
 struct AppleIntelligenceOptionsSection: View {
     private let settings = OCREngineSettings.shared
 
     var body: some View {
         @Bindable var settings = settings
-        let options = settings.appleIntelligenceDebugOptions
+        let isStandard = settings.appleIntelligenceDebugOptions == .standard && settings.appleIntelligencePageDebugOptions == .standard
 
         Section {
-            // The hybrid fallback (consider removing — see AppleIntelligenceTranscriber.swift). Off is how Quality reads: from the picture alone.
-            Toggle("Also give it Apple Vision's text", isOn: $settings.appleIntelligenceDebugOptions.usesVisionText)
+            AppleIntelligenceModelRows()
 
-            Picker("Sampling", selection: $settings.appleIntelligenceDebugOptions.sampling) {
-                ForEach(AppleIntelligenceOptions.Sampling.allCases, id: \.self) { sampling in
-                    Text(sampling.label).tag(sampling)
-                }
+            // PICTURE PLANNER (consider removing — see PageImagePlanner.swift). Off is the API as documented: the scan as it is, one attachment, scaled by the framework.
+            Toggle("Prepare page pictures", isOn: $settings.appleIntelligencePageDebugOptions.plansPictures)
+            if settings.appleIntelligencePageDebugOptions.plansPictures {
+                PagePictureTilesRow()
             }
-            if options.sampling == .topK {
-                LabeledContent("Top K") {
-                    TextField("", value: $settings.appleIntelligenceDebugOptions.topK, format: .number)
-                        .frame(width: 90)
-                        .multilineTextAlignment(.trailing)
-                    Text("tokens")
-                }
+            // The hybrid fallback (consider removing — see AppleIntelligenceTranscriber.swift). Off is how Quality reads: from the picture alone.
+            Toggle("Also provide Apple Vision text", isOn: $settings.appleIntelligencePageDebugOptions.usesVisionText)
+
+            AppleIntelligenceRequestControls(options: $settings.appleIntelligenceDebugOptions)
+
+            Button("Reset to Defaults") {
+                settings.appleIntelligenceDebugOptions = .standard
+                settings.appleIntelligencePageDebugOptions = .standard
             }
-            if options.sampling == .probabilityThreshold {
-                LabeledContent("Probability threshold") {
-                    TextField("", value: $settings.appleIntelligenceDebugOptions.probabilityThreshold, format: .number)
-                        .frame(width: 90)
-                        .multilineTextAlignment(.trailing)
-                }
+            .disabled(isStandard)
+        } header: {
+            Text("Apple Intelligence options (Debug)")
+        } footer: {
+            Text("With “Prepare page pictures” off, the scan is given to the model as it is and the system scales it. On, MultiScan sends the page whole when its print is large enough, and otherwise in parts that follow the reading order.")
+        }
+    }
+}
+
+/// PICTURE PLANNER (consider removing): how the system model takes a picture in, as the planner measured it (`ModelImageGeometryStore`).
+private struct PagePictureTilesRow: View {
+    @State private var geometry: ModelImageGeometry?
+    @State private var hasMeasured = false
+
+    var body: some View {
+        LabeledContent("Picture tiles") {
+            Text(description)
+                .foregroundStyle(.secondary)
+        }
+        .task {
+            geometry = await AppleIntelligence.imageGeometry()
+            hasMeasured = true
+        }
+    }
+
+    private var description: String {
+        guard let geometry else {
+            return hasMeasured ? String(localized: "Couldn't be measured") : String(localized: "Measuring…")
+        }
+        return String(localized: "\(geometry.tileSize) px, up to \(geometry.maximumTiles) a picture, \(geometry.tokensPerTile) tokens each", comment: "Debug: how the system model takes a picture in")
+    }
+}
+
+/// The system model's name and context window, as two rows of a Debug section. Read in `body`: the model is observable, so the rows follow Apple Intelligence being switched on or off while they are showing.
+struct AppleIntelligenceModelRows: View {
+    var body: some View {
+        LabeledContent("Model") {
+            Text(AppleIntelligence.modelName ?? String(localized: "Unavailable"))
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+        }
+        LabeledContent("Context window (system-defined)") {
+            if let contextSize = AppleIntelligence.contextSize {
+                Text("\(contextSize) tokens", comment: "The system model's context window")
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("Unavailable")
+                    .foregroundStyle(.secondary)
             }
-            LabeledContent("Temperature") {
-                TextField("", value: $settings.appleIntelligenceDebugOptions.temperature, format: .number, prompt: Text("Default"))
-                    .frame(width: 90)
-                    .multilineTextAlignment(.trailing)
+        }
+    }
+}
+
+/// The controls for how a request to the system model is run (`AppleIntelligenceOptions`), as rows of a Debug section. Every Apple Intelligence feature has its own options and shows them with these.
+struct AppleIntelligenceRequestControls: View {
+    @Binding var options: AppleIntelligenceOptions
+
+    var body: some View {
+        Picker("Sampling", selection: $options.sampling) {
+            ForEach(AppleIntelligenceOptions.Sampling.allCases, id: \.self) { sampling in
+                Text(sampling.label).tag(sampling)
             }
-            LabeledContent("Output limit") {
-                TextField("", value: $settings.appleIntelligenceDebugOptions.maximumResponseTokens, format: .number, prompt: Text("None"))
+        }
+        if options.sampling == .topK {
+            LabeledContent("Top K") {
+                TextField("", value: $options.topK, format: .number)
                     .frame(width: 90)
                     .multilineTextAlignment(.trailing)
                 Text("tokens")
             }
-            Picker("Guardrails", selection: $settings.appleIntelligenceDebugOptions.guardrails) {
-                ForEach(AppleIntelligenceOptions.Guardrails.allCases, id: \.self) { guardrails in
-                    Text(guardrails.label).tag(guardrails)
+        }
+        if options.sampling == .probabilityThreshold {
+            LabeledContent("Probability threshold") {
+                TextField("", value: $options.probabilityThreshold, format: .number)
+                    .frame(width: 90)
+                    .multilineTextAlignment(.trailing)
+            }
+        }
+        LabeledContent("Temperature") {
+            TextField("", value: $options.temperature, format: .number, prompt: Text("Default"))
+                .frame(width: 90)
+                .multilineTextAlignment(.trailing)
+        }
+        LabeledContent("Output limit") {
+            TextField("", value: $options.maximumResponseTokens, format: .number, prompt: Text("None"))
+                .frame(width: 90)
+                .multilineTextAlignment(.trailing)
+            Text("tokens")
+        }
+        Picker("Guardrails", selection: $options.guardrails) {
+            ForEach(AppleIntelligenceOptions.Guardrails.allCases, id: \.self) { guardrails in
+                Text(guardrails.label).tag(guardrails)
+            }
+        }
+        // Only a model that can think may be asked to; the request is refused otherwise.
+        if AppleIntelligence.supportsReasoning {
+            Picker("Thinking", selection: $options.reasoning) {
+                ForEach(AppleIntelligenceOptions.Reasoning.allCases, id: \.self) { reasoning in
+                    Text(reasoning.label).tag(reasoning)
                 }
             }
-            // Only a model that can think may be asked to; the request is refused otherwise.
-            if AppleIntelligenceTranscriber.supportsReasoning {
-                Picker("Thinking", selection: $settings.appleIntelligenceDebugOptions.reasoning) {
-                    ForEach(AppleIntelligenceOptions.Reasoning.allCases, id: \.self) { reasoning in
-                        Text(reasoning.label).tag(reasoning)
-                    }
-                }
-            }
-            LabeledContent("Context window (system-defined)") {
-                if let contextSize = AppleIntelligenceTranscriber.contextSize {
-                    Text("\(contextSize) tokens", comment: "The system model's context window")
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("Unavailable")
-                        .foregroundStyle(.secondary)
-                }
-            }
-            Button("Reset to Defaults") { settings.appleIntelligenceDebugOptions = .standard }
-                .disabled(options == .standard)
-        } header: {
-            Text("Apple Intelligence options (Debug)")
         }
     }
 }
@@ -320,5 +379,15 @@ struct TranscriptionPromptSection: View {
             }
         }
     }
+}
+#Preview("Apple Intelligence options") {
+    Form {
+        AppleIntelligenceOptionsSection()
+        TranscriptionPromptSection()
+    }
+    .formStyle(.grouped)
+    #if os(macOS)
+    .frame(width: 520, height: 900)
+    #endif
 }
 #endif

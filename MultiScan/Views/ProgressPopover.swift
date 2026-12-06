@@ -3,6 +3,8 @@ import SwiftUI
 struct ProgressPopover: View {
     let donePageCount: Int
     let totalPageCount: Int
+    /// `false` when there is no project to show progress for (the Progress window with no project in front): the counts give way to "No active project".
+    var hasProject: Bool = true
 
     private var progress: Double {
         guard totalPageCount > 0 else { return 0 }
@@ -15,15 +17,23 @@ struct ProgressPopover: View {
                 .progressViewStyle(.linear)
 
             HStack {
-                Text("\(donePageCount) of \(totalPageCount) pages completed", comment: "Progress indicator showing amount of reviewed pages that are considered 'completed'")
-                    .font(.caption)
-                    .foregroundStyle(Color.secondary)
+                if hasProject {
+                    Text("\(donePageCount) of \(totalPageCount) pages completed", comment: "Progress indicator showing amount of reviewed pages that are considered 'completed'")
+                        .font(.caption)
+                        .foregroundStyle(Color.secondary)
 
-                Spacer()
+                    Spacer()
 
-                Text(Int(progress * 100), format: .percent)
-                    .font(.caption)
-                    .foregroundStyle(Color.secondary)
+                    Text(Int(progress * 100), format: .percent)
+                        .font(.caption)
+                        .foregroundStyle(Color.secondary)
+                } else {
+                    Text("No active project", comment: "Progress window: shown in place of the page counts when no project is open in any window")
+                        .font(.caption)
+                        .foregroundStyle(Color.secondary)
+
+                    Spacer()
+                }
             }
         }
         .padding()

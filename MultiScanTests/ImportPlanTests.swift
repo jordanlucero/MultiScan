@@ -7,6 +7,7 @@
 
 import Foundation
 import CoreGraphics
+import ImageIO
 import SwiftData
 import Testing
 import UniformTypeIdentifiers
@@ -205,6 +206,66 @@ struct ImportPlanTests {
         await #expect(throws: PDFImportError.self) {
             try await ProjectImportPipeline.shared.prepare(urls: [broken])
         }
+    }
+
+    // MARK: Photos
+
+    @Test("Picked photos become pages oldest first, whatever order the picker returned them in")
+    func photosGoInCaptureOrder() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        // Newest first, as the Mac's picker hands them over.
+        let picked: [(fileName: String, captureDate: Date?)] = [
+            ("IMG_0003.HEIC", start.addingTimeInterval(20)),
+            ("IMG_0002.HEIC", start.addingTimeInterval(10)),
+            ("IMG_0001.HEIC", start),
+        ]
+        #expect(ProjectImportPipeline.photoPageOrder(picked) == [2, 1, 0])
+
+        // The date decides over the name (a camera's counter wraps at 9999).
+        let wrapped: [(fileName: String, captureDate: Date?)] = [
+            ("IMG_0001.HEIC", start.addingTimeInterval(5)),
+            ("IMG_9999.HEIC", start),
+        ]
+        #expect(ProjectImportPipeline.photoPageOrder(wrapped) == [1, 0])
+
+        // Taken in the same instant: the name decides.
+        let burst: [(fileName: String, captureDate: Date?)] = [("IMG_0011.JPG", start), ("IMG_0010.JPG", start)]
+        #expect(ProjectImportPipeline.photoPageOrder(burst) == [1, 0])
+    }
+
+    @Test("When any photo has no capture date, file names order them all")
+    func undatedPhotosGoByName() {
+        let photos: [(fileName: String, captureDate: Date?)] = [
+            ("IMG_0010.PNG", nil),
+            ("IMG_0002.JPG", Date(timeIntervalSince1970: 1_900_000_000)),
+            ("IMG_0009.JPG", Date(timeIntervalSince1970: 1_800_000_000)),
+        ]
+        // Natural order: 2, 9, 10.
+        #expect(ProjectImportPipeline.photoPageOrder(photos) == [1, 2, 0])
+        // Same name everywhere (the "Photo N" fallback aside): the picker's order stands.
+        #expect(ProjectImportPipeline.photoPageOrder([("a", nil), ("a", nil)]) == [0, 1])
+    }
+
+    @Test("A photo's capture date is read from its EXIF, sub-seconds and UTC offset included")
+    func captureDateFromEXIF() throws {
+        let image = Fixtures.scanImage(width: 40, height: 40, columns: [])
+        let output = NSMutableData()
+        let destination = try #require(CGImageDestinationCreateWithData(output, UTType.jpeg.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, [
+            kCGImagePropertyExifDictionary: [
+                kCGImagePropertyExifDateTimeOriginal: "2026:12:05 19:35:44",
+                kCGImagePropertyExifSubsecTimeOriginal: "25",
+                kCGImagePropertyExifOffsetTimeOriginal: "-08:00",
+            ]
+        ] as CFDictionary)
+        CGImageDestinationFinalize(destination)
+
+        let date = try #require(PlatformImage.captureDate(of: output as Data))
+        // 2026-12-06 03:35:44.25 UTC
+        #expect(abs(date.timeIntervalSince1970 - 1_796_528_144.25) < 0.001)
+
+        // No metadata, no date.
+        #expect(PlatformImage.captureDate(of: Fixtures.jpegData(image)) == nil)
     }
 }
 

@@ -22,13 +22,22 @@ enum AppModelContainer {
     /// Where the on-disk store is (or would be). Recorded before the container is created, because `shared` is an in-memory stand-in when creation fails — and that is exactly when "Reset All Data" has to find the real store.
     private(set) static var storeURL: URL?
 
-    /// Unit tests run inside the app (`TEST_HOST`), so the launch sequence must not touch the user's real store, Spotlight index, or share inbox. Checked by every side effect that reaches outside the process.
+    /// Unit tests run inside the app (`TEST_HOST`). For what tests alone need (Apple Vision as the engine, whatever this machine's settings say); the guard on side effects is `isHostingTestsOrCanvas`.
     nonisolated static let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
         || ProcessInfo.processInfo.environment["XCTestSessionIdentifier"] != nil
 
+    /// Xcode's canvas — previews and `#Playground`s (the Apple Intelligence playgrounds) — runs this app's own executable as its host, so `App.main()` and `MultiScanApp.init` run there too. Before this check the host opened the user's real library, with CloudKit mirroring when sync is on, beside the MultiScan that may be running at the same time, and kept it open for as long as the canvas was up.
+    ///
+    /// The host has the Debug build's bundle identifier and path, and it shows up as a running app with no window and a menu bar without File or Edit. Opening one of its menus crashed inside AppKit, building the menu's window (macOS 27.3; the crash report names `PreviewShellMac` and has `libPlaygrounds.dylib` loaded). That is Xcode's process and nothing here can prevent it. This check only keeps the host away from the user's data.
+    nonisolated static let isRunningInCanvas = ProcessInfo.processInfo.environment["XCODE_RUNNING_FOR_PREVIEWS"] != nil
+        || ProcessInfo.processInfo.environment["XCODE_RUNNING_FOR_PLAYGROUNDS"] != nil
+
+    /// This process is the app hosting something else, either a test bundle or Xcode's canvas. The launch sequence must not touch the user's real store, Spotlight index, share inbox, import journal, or shortcut parameters. Checked by every side effect that reaches outside the process.
+    nonisolated static let isHostingTestsOrCanvas = isRunningTests || isRunningInCanvas
+
     /// The one container for the process. Created lazily on first access; `MultiScanApp.init` touches it first so the load-state check observes the real outcome.
     static let shared: ModelContainer = {
-        if isRunningTests {
+        if isHostingTestsOrCanvas {
             return previewContainer()
         }
 
@@ -129,7 +138,7 @@ enum AppModelContainer {
         ImportJournal.removeAll(from: defaults)
         defaults.removeObject(forKey: SchemaValidationService.documentQuarantineKey)
         defaults.removeObject(forKey: SchemaValidationService.orphanQuarantineKey)
-        if !isRunningTests {
+        if !isHostingTestsOrCanvas {
             Task { await SpotlightIndexer.shared.reindexAll() }
         }
     }

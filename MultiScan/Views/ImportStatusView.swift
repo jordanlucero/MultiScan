@@ -219,8 +219,11 @@ private struct EngineChoicePrompt: ViewModifier {
                 ForEach(request.options) { option in
                     Button(option.title) { pipeline.answerEngineRequest(option) }
                 }
-            } message: { _ in
-                Text("MultiScan will use it to read the pages you’re importing.")
+            } message: { request in
+                // Only a share-sheet import says what it is about; everywhere else the alert follows the import the user just started, on the view they started it from.
+                if let subject = request.subject {
+                    Text(subject)
+                }
             }
             // More than that (a Core AI model, a server's models): the sheet. Closing it any way but with its button keeps Apple Vision's text.
             .sheet(item: Binding(

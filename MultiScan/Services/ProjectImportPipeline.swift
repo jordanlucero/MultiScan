@@ -9,7 +9,7 @@
 //  ## An import is visible from its first moment
 //  The project and **all of its pages exist before anything has been read**: each page is inserted with its image and `recognitionState == .pending`, then read in order. Home's card shows the page count and a rising fill; the project can be opened while it is still importing, pages that are done can be reviewed and edited, and the ones still waiting show their image with a spinner. Pages are saved as they are read, so an import that is interrupted (the app quits) is picked up again at the next launch (`resumeInterruptedImports`, from `ImportJournal` in UserDefaults — local on purpose, so a device that merely *receives* a half-imported project over iCloud never starts reading it).
 //
-//  Per page, two stages (`OCRService`): **layout** (Vision, always — and Smart Separate's decision, which can turn one page into two) and **text** (Vision's transcript, or a transformer model's). They are separate because the engine may not be known yet: with "Always ask which model to use" on, the question (`engineRequest`) is asked once the project is in place and Vision has already started on the layout; the model reads each page when the answer arrives.
+//  Per page, two stages (`OCRService`): **layout** (Vision, always — and Smart Separate's decision, which can turn one page into two) and **text** (Vision's transcript, or a transformer model's). They are separate because the engine may not be known yet: with "Always ask which model to use" on, the question (`engineRequest`) is asked the moment an import is queued (`makeEngineChoice`) — not when its turn comes, which for an addition waiting behind another import can be much later — and the import never waits for the answer to start: the project is put in place and Vision reads the layout; the model reads each page when the answer arrives.
 //
 //  What is going on is published per project as an `ImportActivity` (`activity(for:)`): which page is being read, which are queued, how far along it is, and with which engine. While a project has one, its page structure is the pipeline's to change — `NavigationState` refuses reorders and deletions (`isStructureLocked`).
 //
@@ -104,6 +104,8 @@ final class ProjectImportPipeline {
         let options: [OCREngineOption]
         /// What the model server said about its models when the options were gathered (for the sheet's runtime options).
         var catalog: ModelServerCatalog?
+        /// What the question is about, where the place it is asked doesn't say: a share-sheet import names its projects (`SharedImportCoordinator.questionSubject`). `nil` everywhere else — the question follows the user's own "import" or "add pages" on the view it appears over.
+        var subject: String?
 
         /// Apple Vision or Apple Intelligence is a question an alert can ask. A Core AI model or a server's models make it a sheet: every model listed, with the chosen engine's runtime options.
         var presentsSheet: Bool {
@@ -163,7 +165,7 @@ final class ProjectImportPipeline {
         guard let jobs = runningImports[documentID] else { return }
         for cancel in jobs.values { cancel() }
         // Nothing to resume at the next launch, and no card left showing progress.
-        if let uuid = document.uuid, !AppModelContainer.isRunningTests {
+        if let uuid = document.uuid, !AppModelContainer.isHostingTestsOrCanvas {
             ImportJournal.remove(uuid)
         }
         activities[documentID] = nil
@@ -195,8 +197,11 @@ final class ProjectImportPipeline {
 
     // MARK: Choosing the engine
 
-    /// The engine for one user action (one drop, one "Add Pages"): what Settings says, or — with "Always ask" on — the user's answer, asked once however many projects the action makes. The question isn't asked until the first job calls `begin()`.
-    func makeEngineChoice() -> EngineChoice {
+    /// The engine for one user action (one drop, one "Add Pages"): what Settings says, or — with "Always ask" on — the user's answer, asked once however many projects the action makes.
+    ///
+    /// **The question is asked by this call**, so call it when the user queues the import and only once it is known that there is something to import. Several imports queued one after another each get their question right away, one at a time in the order they were queued (`askForEngine`), instead of each asking when the import before it ends.
+    /// - Parameter subject: what the question is about, for the one caller whose question doesn't appear where the import was started (the share sheet).
+    func makeEngineChoice(subject: String? = nil) -> EngineChoice {
         let settings = OCREngineSettings.shared
         // Under unit tests: Apple Vision, whatever this machine's settings and models are. A test that wants a model passes its own `EngineChoice`.
         if AppModelContainer.isRunningTests {
@@ -208,12 +213,12 @@ final class ProjectImportPipeline {
             return EngineChoice(configuration: settings.configuration)
         }
         return EngineChoice { [weak self] in
-            await self?.askForEngine() ?? settings.configuration
+            await self?.askForEngine(subject: subject) ?? settings.configuration
         }
     }
 
     /// Finds out what there is to choose from and, when that is more than Apple Vision, asks. One question at a time.
-    private func askForEngine() async -> OCREngineConfiguration {
+    private func askForEngine(subject: String?) async -> OCREngineConfiguration {
         let previous = engineRequestTail
         let task = Task { () -> OCREngineConfiguration in
             _ = await previous?.value
@@ -222,7 +227,7 @@ final class ProjectImportPipeline {
             guard options.count > 1 else { return options.first?.configuration ?? settings.configuration }
             return await withCheckedContinuation { continuation in
                 self.engineContinuation = continuation
-                self.engineRequest = EngineRequest(options: options, catalog: catalog)
+                self.engineRequest = EngineRequest(options: options, catalog: catalog, subject: subject)
             }
         }
         engineRequestTail = task
@@ -262,7 +267,10 @@ final class ProjectImportPipeline {
             notices.append(notice)
         }
 
-        // One answer to "which model?" covers every project this selection makes.
+        // Nothing here that can be imported: nothing to ask about either.
+        guard !plan.combined.isEmpty || !plan.pdfs.isEmpty else { return }
+
+        // One answer to "which model?" covers every project this selection makes — asked now, however long the projects wait their turn.
         let engine = makeEngineChoice()
         var jobs: [ImportJob] = []
         if !plan.combined.isEmpty {
@@ -616,14 +624,34 @@ final class ProjectImportPipeline {
         return PreparedImport(images: images, suggestedName: scanned.suggestedName, failures: failures)
     }
 
-    /// Loads Photos picker selections into image data (with the original filename when Photos provides one).
+    /// Loads Photos picker selections into image data (with the original filename when Photos provides one), **in the order the photos were taken** — see `photoPageOrder`.
     func loadPhotos(_ items: [PhotosPickerItem]) async -> [(data: Data, fileName: String)] {
-        var images: [(data: Data, fileName: String)] = []
+        var loaded: [LoadedPhoto] = []
         for (index, item) in items.enumerated() {
-            guard let loaded = await Self.loadPhoto(item, index: index) else { continue }
-            images.append((data: loaded.data, fileName: loaded.fileName))
+            guard let photo = await Self.loadPhoto(item, index: index) else { continue }
+            loaded.append(photo)
         }
-        return images
+        return Self.photoPageOrder(loaded.map { (fileName: $0.fileName, captureDate: $0.captureDate) })
+            .map { (data: loaded[$0].data, fileName: loaded[$0].fileName) }
+    }
+
+    /// The order picked photos become pages: oldest first. A document is photographed page by page, so its first page is the oldest picture — but the picker hands back its selection in its own order (newest first on the Mac, as its grid is laid out), which put the pages backwards.
+    /// When every photo carries a capture date (`PlatformImage.captureDate`), that decides; photos taken in the same instant go by file name (`IMG_1234` before `IMG_1235`). When any photo has none, comparing dates for only some of them can't give one order, so file names decide for all — a camera numbers its files as it takes them. The picker's order breaks what remains.
+    /// - Returns: indices into `photos`, in page order.
+    nonisolated static func photoPageOrder(_ photos: [(fileName: String, captureDate: Date?)]) -> [Int] {
+        let dates = photos.compactMap(\.captureDate)
+        let byName: (Int, Int) -> ComparisonResult = { photos[$0].fileName.localizedStandardCompare(photos[$1].fileName) }
+        guard dates.count == photos.count else {
+            return photos.indices.sorted { a, b in
+                let names = byName(a, b)
+                return names == .orderedSame ? a < b : names == .orderedAscending
+            }
+        }
+        return photos.indices.sorted { a, b in
+            if dates[a] != dates[b] { return dates[a] < dates[b] }
+            let names = byName(a, b)
+            return names == .orderedSame ? a < b : names == .orderedAscending
+        }
     }
 
     /// Default project name when the input suggests none.
@@ -697,8 +725,6 @@ final class ProjectImportPipeline {
         }
 
         do {
-            // The project is in place: this is the moment to ask which model, while Vision gets going underneath.
-            engine.begin()
             try await cancellable(for: document) {
                 try await self.insertPendingPages(scans, startingAt: 1, session: session)
                 self.markPagesInserted(session)
@@ -711,7 +737,7 @@ final class ProjectImportPipeline {
             finish(session)
 
             // Not under unit tests: the hosted app's store is a throwaway, and its project names have no business in the system's shortcut parameters.
-            if !AppModelContainer.isRunningTests {
+            if !AppModelContainer.isHostingTestsOrCanvas {
                 MultiScanShortcuts.updateAppShortcutParameters()
             }
             // Post-import intelligence. (Automatic chapter detection used to run here; it is on hold — see ChapterDetector.swift. Chapters are marked by hand.)
@@ -812,7 +838,6 @@ final class ProjectImportPipeline {
 
         let session = beginSession(for: document, isNewProject: false, engine: engine, placeholderName: nil, expectedPageCount: document.unwrappedPages.count + scans.count)
         defer { endSession(session) }
-        engine.begin()
 
         // Make room: every page from the insertion point on moves up, and so do their cache entries. The new pages' entries are added when they have been read.
         if !isAppend {
@@ -839,7 +864,7 @@ final class ProjectImportPipeline {
     ///
     /// Only projects in this device's journal are resumed. A project that arrives over iCloud with pages still pending belongs to another device's import; reading it here too would have two devices writing the same pages.
     func resumeInterruptedImports() {
-        guard !AppModelContainer.isRunningTests else { return }
+        guard !AppModelContainer.isHostingTestsOrCanvas else { return }
         let context = AppModelContainer.shared.mainContext
 
         for (uuid, entry) in ImportJournal.load() {
@@ -898,7 +923,6 @@ final class ProjectImportPipeline {
                 let engine = EngineChoice(configuration: ImportJournal.configuration(for: resumedEntry, settings: OCREngineSettings.shared))
                 let session = self.beginSession(for: document, isNewProject: resumedEntry.isNewProject, engine: engine, placeholderName: resumedEntry.placeholderName, settings: resumedEntry)
                 defer { self.endSession(session) }
-                engine.begin()
 
                 session.pages = stillPending
                 session.activity.totalCount += stillPending.count
@@ -994,7 +1018,7 @@ final class ProjectImportPipeline {
             isNewProject: isNewProject,
             placeholderName: placeholderName
         )
-        if let uuid = document.uuid, !AppModelContainer.isRunningTests {
+        if let uuid = document.uuid, !AppModelContainer.isHostingTestsOrCanvas {
             var entry = ImportJournal.Entry(
                 configuration: engine.resolved ?? engineSettings.configuration,
                 smartSeparate: session.smartSeparate,
@@ -1015,7 +1039,7 @@ final class ProjectImportPipeline {
     private func markPagesInserted(_ session: ReadingSession) {
         let document = session.document
         guard document.modelContext != nil, !document.isDeleted,
-              let uuid = document.uuid, !AppModelContainer.isRunningTests else { return }
+              let uuid = document.uuid, !AppModelContainer.isHostingTestsOrCanvas else { return }
         ImportJournal.markPagesInserted(for: uuid)
     }
 
@@ -1189,7 +1213,7 @@ final class ProjectImportPipeline {
             // One circuit breaker for the whole import (see `GuardedTranscriber`).
             session.transcriber = ModelTranscriber.make(for: configuration)
             session.activity.engineName = configuration.engineDisplayName
-            if let uuid = session.document.uuid, !AppModelContainer.isRunningTests {
+            if let uuid = session.document.uuid, !AppModelContainer.isHostingTestsOrCanvas {
                 ImportJournal.updateEngine(configuration, for: uuid)
             }
         }
@@ -1317,8 +1341,8 @@ final class ProjectImportPipeline {
         }
         if session.failures > 0 {
             notices.append(ImportNotice(
-                title: String(localized: "Some Pages Couldn’t Be Read"),
-                message: String(localized: "MultiScan couldn’t read \(session.failures) pages of “\(document.name)”. They were added without text.", comment: "Alert message; placeholders are a number of pages and a project name")
+                title: String(localized: "Some Pages Couldn’t Be Procesed"),
+                message: String(localized: "\(session.failures) pages of “\(document.name)” were added without text because MultiScan could not process them.", comment: "Alert message; placeholders are a number of pages and a project name")
             ))
         }
     }
@@ -1406,10 +1430,10 @@ final class ProjectImportPipeline {
     // MARK: Photos
 
     /// Loads one picked photo, preferring the file representation (which carries the original filename).
-    private static func loadPhoto(_ item: PhotosPickerItem, index: Int) async -> (data: Data, fileName: String)? {
+    private static func loadPhoto(_ item: PhotosPickerItem, index: Int) async -> LoadedPhoto? {
         do {
-            if let file = try await item.loadTransferable(type: PhotoFileTransferable.self) {
-                return (data: file.data, fileName: file.fileName)
+            if let file = try await item.loadTransferable(type: LoadedPhoto.self) {
+                return file
             }
         } catch {
             print("Failed to load file representation: \(error)")
@@ -1417,24 +1441,44 @@ final class ProjectImportPipeline {
 
         // Fallback: raw data without a filename
         if let data = try? await item.loadTransferable(type: Data.self) {
-            return (data: ImportScratch.spilled(data), fileName: String(localized: "Photo \(index + 1)", comment: "Fallback filename for imported photo"))
+            return LoadedPhoto(
+                data: ImportScratch.spilled(data),
+                fileName: String(localized: "Photo \(index + 1)", comment: "Fallback filename for imported photo"),
+                captureDate: PlatformImage.captureDate(of: data)
+            )
         }
         return nil
     }
 }
 
-/// Loads a photo with its original filename.
-private nonisolated struct PhotoFileTransferable: Transferable {
+/// A picked photo: its bytes, its original filename, and when it was taken (from its own metadata — the picker grants no library access, so the asset's date isn't available).
+private nonisolated struct LoadedPhoto: Transferable {
     let data: Data
     let fileName: String
+    let captureDate: Date?
 
     static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(importedContentType: .image) { received in
             let fileName = received.file.lastPathComponent
             // The received file goes away when this closure returns; a mapping of it stays good (see ImportScratch.swift).
             let data = try ImportScratch.contents(of: received.file)
-            return PhotoFileTransferable(data: data, fileName: fileName)
+            return LoadedPhoto(data: data, fileName: fileName, captureDate: PlatformImage.captureDate(of: data))
         }
+    }
+}
+
+extension View {
+    /// The system Photos picker as every "add photos" entry point presents it — Home, the review view, the iPhone page grid. The private picker: the person grants access to the photos they choose and nothing else, so no library permission is asked.
+    /// `.current` encoding hands over each photo as stored (HEIC stays HEIC) instead of a compatibility transcode — recognition reads the pixels exactly as taken. Selection is unordered on purpose: pages are put in the order the photos were taken (`ProjectImportPipeline.photoPageOrder`), so numbered badges would promise an order that isn't the one used.
+    func photoPagesPicker(isPresented: Binding<Bool>, selection: Binding<[PhotosPickerItem]>) -> some View {
+        photosPicker(
+            isPresented: isPresented,
+            selection: selection,
+            maxSelectionCount: nil,
+            selectionBehavior: .default,
+            matching: .images,
+            preferredItemEncoding: .current
+        )
     }
 }
 

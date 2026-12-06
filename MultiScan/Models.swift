@@ -360,7 +360,7 @@ nonisolated final class Document {
         pages ?? []
     }
 
-    /// The project's pages for a caller that only needs their small columns — page number, review mark, dates, identity, file name, split position — and none of what makes a page row heavy.
+    /// The project's pages for a caller that only needs their small columns — page number, review mark, dates, identity, file name, split position, chapter title — and none of what makes a page row heavy.
     ///
     /// ⚠️ **Walking `pages` loads every page's whole row**, and a row holds the page's thumbnail and both plain transcripts inline (only the scan and the rich text are external files). Measured on a 3,000-page library: about 150 MB to read one integer per page. Home's cards, the launch-time integrity pass, the uuid backfill, and the Spotlight fingerprints all did exactly that, for every project.
     ///
@@ -369,7 +369,7 @@ nonisolated final class Document {
         guard let modelContext else { return unwrappedPages }
         let id = persistentModelID
         var descriptor = FetchDescriptor<Page>(predicate: #Predicate { $0.document?.persistentModelID == id })
-        descriptor.propertiesToFetch = [\.pageNumber, \.isDone, \.lastModified, \.uuid, \.plainTextUpdatedAt, \.originalFileName, \.splitPosition]
+        descriptor.propertiesToFetch = [\.pageNumber, \.isDone, \.lastModified, \.uuid, \.plainTextUpdatedAt, \.originalFileName, \.splitPosition, \.sectionTitle]
         let loaded = try? modelContext.fetch(descriptor)
         return withExtendedLifetime(loaded) { unwrappedPages }
     }

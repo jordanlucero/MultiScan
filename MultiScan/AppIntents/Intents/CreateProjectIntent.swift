@@ -30,9 +30,14 @@ struct CreateProjectIntent: AppIntent, LongRunningIntent, CancellableIntent {
     @Parameter(title: "Name", description: "Project name. Defaults to the folder or file name.")
     var name: String?
 
+    /// Which model reads the pages. Its menu in Shortcuts lists what this device offers at that moment (`RecognitionModelQuery.suggestedEntities`); left empty, the action uses the engine chosen in Settings.
+    @Parameter(title: "Model", description: "Model to use for document processing. When empty, MultiScan uses the model selected in MultiScan settings.")
+    var model: RecognitionModelEntity?
+
     nonisolated static var parameterSummary: some ParameterSummary {
         Summary("Scan \(\.$files) into a new project") {
             \.$name
+            \.$model
         }
     }
 
@@ -45,10 +50,13 @@ struct CreateProjectIntent: AppIntent, LongRunningIntent, CancellableIntent {
         case projectUnavailable
         /// The store couldn't be loaded, or belongs to a newer version of the app (`AppModelContainer.isStoreUsable`). Shared with the other intents that write.
         case libraryUnavailable
+        /// The model the shortcut names can't be used right now: Apple Intelligence is off, the model server isn't running or no longer has it, or this device doesn't have that engine at all.
+        case modelUnavailable(String)
 
         var localizedStringResource: LocalizedStringResource {
             switch self {
             case .libraryUnavailable: "MultiScan can’t open its library right now. Open the app for details."
+            case .modelUnavailable(let name): "“\(name)” isn’t available right now. Choose another model for this action in Shortcuts."
             case .nothingToScan: "No images or PDF pages were found to scan."
             case .projectUnavailable: "The project was created but could not be loaded."
             }
@@ -67,6 +75,17 @@ struct CreateProjectIntent: AppIntent, LongRunningIntent, CancellableIntent {
         let requestedName = self.name
         let progress = self.progress
 
+        // No one to ask "which model?" here: the engine is the one the shortcut names, or what Settings says. A model the shortcut names is used or the action fails — before anything is imported — so a project is never quietly read by something else. (Once it is running, a model that stops answering is handled as in any import: those pages keep Apple Vision's text and say why.)
+        let settings = OCREngineSettings.shared
+        var configuration = settings.configuration
+        if let model {
+            guard let option = model.option(among: await settings.engineOptions()) else {
+                throw CreateProjectError.modelUnavailable(model.name)
+            }
+            configuration = settings.configuration(choosing: option)
+        }
+        let engine = EngineChoice(configuration: configuration)
+
         let (projectID, omissions): (UUID, [String]) = try await performBackgroundTask { @MainActor @Sendable in
             // `stageFiles` is `@concurrent`, so the copy/write loop runs off the main actor.
             let urls = try await Self.stageFiles(files, in: stagingDirectory)
@@ -76,10 +95,10 @@ struct CreateProjectIntent: AppIntent, LongRunningIntent, CancellableIntent {
             var omissions: [String] = []
             var total: Int64 = 1
 
-            // The files are read — a PDF rendered — when this project's turn in the import queue comes, like every other import: rendered on arrival, a Shortcut's PDF went through beside whatever was already importing. (No one to ask "which model?" here: the engine is what Settings says.)
+            // The files are read — a PDF rendered — when this project's turn in the import queue comes, like every other import: rendered on arrival, a Shortcut's PDF went through beside whatever was already importing.
             let projectID = try await pipeline.importQueuedProject(
                 placeholderName: trimmedName.isEmpty ? nil : trimmedName,
-                engine: EngineChoice(configuration: OCREngineSettings.shared.configuration),
+                engine: engine,
                 onPageProgress: { fraction in
                     progress.completedUnitCount = Int64((fraction * Double(total)).rounded(.down))
                 }

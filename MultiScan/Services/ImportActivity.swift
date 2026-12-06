@@ -4,7 +4,7 @@
 //
 //  The pieces of an import that live outside the pipeline's own bookkeeping:
 //  - `ImportActivity` — what is happening in one project right now, for the views that show it (Home's card, the Import Status view, the spinners beside page labels, the text panel of a page that is waiting).
-//  - `EngineChoice` — which engine reads the pages of one user action, possibly not known yet.
+//  - `EngineChoice` — which engine reads the pages of one user action, possibly not known yet (the user is asked as soon as the import is queued).
 //  - `ImportJournal` — the imports this device started and hasn't finished, so they can be resumed.
 //
 //  `ProjectImportPipeline` is the only writer of an activity; views read it. It is a class of its own, rather than fields on the pipeline, so that a page being read invalidates the views of *that* project and nothing else.
@@ -103,28 +103,22 @@ final class ImportActivity {
 
 // MARK: - Engine choice
 
-/// The engine for one import action. Either known from the start (Settings), or the answer to a question that is asked when the first job begins — so the project can be put in place, and Vision started, before the user has answered.
+/// The engine for one import action. Either known from the start (Settings), or the answer to a question that is asked **the moment the choice is made** — when the user queues the import, not when the import's turn in the queue comes. An addition queued behind a long import would otherwise put its question up whenever that import happened to end, long after the files were picked and possibly with nobody there to answer; asked at once, every queued import already knows its model when it starts.
+///
+/// The import doesn't wait for the answer to get going: the project is put in place and Vision reads the layout meanwhile; only the text (`value()`) waits.
 final class EngineChoice {
     /// The configuration, once known.
     private(set) var resolved: OCREngineConfiguration?
 
-    private let ask: (() async -> OCREngineConfiguration)?
     private var task: Task<OCREngineConfiguration, Never>?
 
     /// An engine that is already decided.
     init(configuration: OCREngineConfiguration) {
         resolved = configuration
-        ask = nil
     }
 
-    /// An engine the user will be asked for. `ask` runs once, on the first `begin()`.
+    /// An engine the user is asked for. `ask` runs once, starting now.
     init(asking ask: @escaping () async -> OCREngineConfiguration) {
-        self.ask = ask
-    }
-
-    /// Starts finding out (asks the question). Does nothing when the answer is known or already on its way.
-    func begin() {
-        guard resolved == nil, task == nil, let ask else { return }
         task = Task {
             let configuration = await ask()
             self.resolved = configuration
@@ -135,7 +129,6 @@ final class EngineChoice {
     /// The configuration, waiting for the answer if need be.
     func value() async -> OCREngineConfiguration {
         if let resolved { return resolved }
-        begin()
         return await task?.value ?? OCREngineSettings.shared.configuration
     }
 }

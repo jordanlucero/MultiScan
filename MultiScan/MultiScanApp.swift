@@ -67,7 +67,7 @@ struct MultiScanApp: App {
         InlineAttachmentViewProviders.registerAll()
 
         // Spotlight: reconcile after saves / remote changes.
-        if !AppModelContainer.isRunningTests {
+        if !AppModelContainer.isHostingTestsOrCanvas {
             SpotlightIndexer.installTriggers()
             // Exported files left over from earlier runs.
             Task(priority: .utility) { await ExportFile.removeStaleInBackground() }
@@ -98,7 +98,7 @@ struct MultiScanApp: App {
             #endif
             .task {
                 // Post-load validation and self-healing. Skipped when already in recovery (and under test, where the store is a throwaway).
-                guard recoveryState == nil, !AppModelContainer.isRunningTests else { return }
+                guard recoveryState == nil, !AppModelContainer.isHostingTestsOrCanvas else { return }
                 // Once per process, not once per window: this task runs again for every window that opens.
                 guard AppModelContainer.claimPostLoadMaintenance() else { return }
                 if let newerVersion = await AppModelContainer.performPostLoadMaintenance() {
@@ -111,7 +111,7 @@ struct MultiScanApp: App {
             .environment(AppRouter.shared)
             .onChange(of: scenePhase) { _, phase in
                 // Foregrounding is the reliable moment to pick up changes synced while inactive.
-                if phase == .active, !AppModelContainer.isRunningTests {
+                if phase == .active, !AppModelContainer.isHostingTestsOrCanvas {
                     Task { await SpotlightIndexer.shared.scheduleReconcile() }
                 }
             }

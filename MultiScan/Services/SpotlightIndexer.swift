@@ -121,7 +121,7 @@ actor SpotlightIndexer {
     /// Diffs the database against the manifest and applies the difference to the index.
     func reconcile() async {
         // Under test the store is a throwaway; reconciling it would wipe the user's real index.
-        guard CSSearchableIndex.isIndexingAvailable(), !AppModelContainer.isRunningTests else { return }
+        guard CSSearchableIndex.isIndexingAvailable(), !AppModelContainer.isHostingTestsOrCanvas else { return }
         // The same goes for a store that couldn't be loaded (the container is an empty stand-in — every indexed project would look deleted) or that belongs to a newer build.
         guard await AppModelContainer.isStoreUsable else { return }
         if isReconciling {

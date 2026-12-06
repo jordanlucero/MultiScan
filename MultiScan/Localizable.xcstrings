@@ -43,6 +43,9 @@
         }
       }
     },
+    "“%@”" : {
+      "comment" : "A project's name in quotation marks, inside a sentence"
+    },
     "“%@” couldn’t be added. %@" : {
       "comment" : "Alert message; placeholders are a filename and the reason it couldn't be read",
       "localizations" : {
@@ -62,6 +65,9 @@
     },
     "“%@” isn’t an image or PDF." : {
       "comment" : "Alert message; placeholder is a filename"
+    },
+    "“%@” isn’t available right now. Choose another model for this action in Shortcuts." : {
+
     },
     "[Draft — rescan this illustration]" : {
       "comment" : "Inline marker next to a draft capture in exported text",
@@ -636,6 +642,17 @@
         }
       }
     },
+    "%lld pages of “%@” were added without text because MultiScan could not process them." : {
+      "comment" : "Alert message; placeholders are a number of pages and a project name",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$lld pages of “%2$@” were added without text because MultiScan could not process them."
+          }
+        }
+      }
+    },
     "%lld pages of this PDF couldn’t be rendered and were left out: %@" : {
       "comment" : "Alert message; placeholders are how many pages of a PDF were skipped and their page numbers",
       "localizations" : {
@@ -939,16 +956,6 @@
         }
       }
     },
-    "Add Pages from Photos" : {
-      "localizations" : {
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "machine_translated",
-            "value" : "Agregar páginas desde Fotos"
-          }
-        }
-      }
-    },
     "Add Pages from Photos…" : {
       "localizations" : {
         "es-419" : {
@@ -1130,13 +1137,12 @@
         }
       }
     },
-    "Apple Intelligence isn't available on this device." : {
-      "extractionState" : "stale",
+    "Apple Intelligence doesn't support this page's language." : {
       "localizations" : {
         "es-419" : {
           "stringUnit" : {
             "state" : "machine_translated",
-            "value" : "Apple Intelligence no está disponible en este dispositivo."
+            "value" : "Apple Intelligence no es compatible con el idioma de esta página."
           }
         }
       }
@@ -1156,6 +1162,16 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Apple Intelligence no está disponible en este momento."
+          }
+        }
+      }
+    },
+    "Apple Intelligence left out most of the page." : {
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Apple Intelligence omitió la mayor parte de la página."
           }
         }
       }
@@ -1385,17 +1401,6 @@
         }
       }
     },
-    "Chapter" : {
-      "extractionState" : "stale",
-      "localizations" : {
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "machine_translated",
-            "value" : "Capítulo"
-          }
-        }
-      }
-    },
     "Chapter headings" : {
       "localizations" : {
         "es-419" : {
@@ -1512,9 +1517,6 @@
           }
         }
       }
-    },
-    "Close and reopen MultiScan to start fresh." : {
-
     },
     "Composing…" : {
       "localizations" : {
@@ -2173,22 +2175,12 @@
       }
     },
     "Fast" : {
+      "comment" : "OCR engine choice: Apple Vision",
       "localizations" : {
         "es-419" : {
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Rápido"
-          }
-        }
-      }
-    },
-    "Fast reads each page with Apple Vision. Quality reads each page with Apple Intelligence, which keeps headings, lists, and tables, and takes longer." : {
-      "extractionState" : "stale",
-      "localizations" : {
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "machine_translated",
-            "value" : "Rápido lee cada página con Apple Vision. Calidad lee cada página con Apple Intelligence, que conserva títulos, listas y tablas, y tarda más."
           }
         }
       }
@@ -3088,6 +3080,7 @@
       }
     },
     "Model" : {
+      "comment" : "App Intents type name for a model that reads pages",
       "localizations" : {
         "es-419" : {
           "stringUnit" : {
@@ -3097,19 +3090,11 @@
         }
       }
     },
-    "Moderate" : {
+    "Model to use for document processing. When empty, MultiScan uses the model selected in MultiScan settings." : {
 
     },
-    "More" : {
-      "extractionState" : "stale",
-      "localizations" : {
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Más"
-          }
-        }
-      }
+    "Moderate" : {
+
     },
     "Move Page Down" : {
       "localizations" : {
@@ -3133,17 +3118,6 @@
     },
     "MultiScan" : {
       "shouldTranslate" : false
-    },
-    "MultiScan asks each time you import." : {
-      "extractionState" : "stale",
-      "localizations" : {
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "machine_translated",
-            "value" : "MultiScan pregunta cada vez que importas."
-          }
-        }
-      }
     },
     "MultiScan can contextually separate and crop scans that contain several pages." : {
       "localizations" : {
@@ -3188,17 +3162,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "MultiScan no pudo terminar de importar los elementos que compartiste."
-          }
-        }
-      }
-    },
-    "MultiScan couldn’t read %lld pages of “%@”. They were added without text." : {
-      "comment" : "Alert message; placeholders are a number of pages and a project name",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "MultiScan couldn’t read %1$lld pages of “%2$@”. They were added without text."
           }
         }
       }
@@ -3263,8 +3226,14 @@
         }
       }
     },
-    "MultiScan will use it to read the pages you’re importing." : {
-
+    "MultiScan will use this model to read %@ and the other items you shared." : {
+      "comment" : "Choose a Model alert, share-sheet import; the placeholder is one or more project names in quotation marks, and there are also projects without a name"
+    },
+    "MultiScan will use this model to read %@." : {
+      "comment" : "Choose a Model alert, share-sheet import; the placeholder is one or more project names in quotation marks"
+    },
+    "MultiScan will use this model to read the items you shared." : {
+      "comment" : "Choose a Model alert, share-sheet import: none of the projects has a name yet"
     },
     "Name" : {
       "localizations" : {
@@ -3316,6 +3285,9 @@
           }
         }
       }
+    },
+    "No active project" : {
+      "comment" : "Progress window: shown in place of the page counts when no project is open in any window"
     },
     "No filter active" : {
       "localizations" : {
@@ -3381,9 +3353,6 @@
           }
         }
       }
-    },
-    "No Project Open" : {
-      "comment" : "Progress window: shown in place of a project's name when no project is open in any window"
     },
     "No Projects" : {
       "localizations" : {
@@ -3493,6 +3462,9 @@
     "Off" : {
 
     },
+    "OFF" : {
+      "comment" : "Shown in the page filter button when no filter is applied and the Differentiate Without Color accessibility setting is on. Two or three capital letters."
+    },
     "OK" : {
       "localizations" : {
         "es-419" : {
@@ -3513,6 +3485,9 @@
           }
         }
       }
+    },
+    "ON" : {
+      "comment" : "Shown in the page filter button when a filter is applied and the Differentiate Without Color accessibility setting is on. Two or three capital letters."
     },
     "On-device model (Core AI)" : {
       "comment" : "OCR engine name",
@@ -3939,7 +3914,7 @@
         }
       }
     },
-    "Permissive content transformations" : {
+    "Permissive" : {
 
     },
     "Photo %lld" : {
@@ -4180,6 +4155,7 @@
       }
     },
     "Quality" : {
+      "comment" : "OCR engine choice: Apple Intelligence",
       "localizations" : {
         "es-419" : {
           "stringUnit" : {
@@ -4198,6 +4174,9 @@
     "Quality mode uses an advanced model that may make your Mac warm during long imports." : {
 
     },
+    "Quit and reopen MultiScan to continue." : {
+
+    },
     "Quit and reopen MultiScan to disable iCloud sync." : {
       "localizations" : {
         "es-419" : {
@@ -4207,9 +4186,6 @@
           }
         }
       }
-    },
-    "Quit and reopen MultiScan to start fresh." : {
-
     },
     "Quit MultiScan" : {
 
@@ -4861,16 +4837,6 @@
         }
       }
     },
-    "Select Photos" : {
-      "localizations" : {
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Seleccionar fotos"
-          }
-        }
-      }
-    },
     "Selection" : {
       "localizations" : {
         "es-419" : {
@@ -5247,7 +5213,7 @@
         }
       }
     },
-    "Some Pages Couldn’t Be Read" : {
+    "Some Pages Couldn’t Be Procesed" : {
 
     },
     "Some scans couldn't be separated." : {
@@ -5701,17 +5667,6 @@
         }
       }
     },
-    "The original scan isn't available on this device yet." : {
-      "extractionState" : "stale",
-      "localizations" : {
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "machine_translated",
-            "value" : "El escaneo original aún no está disponible en este dispositivo."
-          }
-        }
-      }
-    },
     "The original scan yet finished downloading." : {
 
     },
@@ -5751,17 +5706,6 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "El texto actual de la página se reemplazará con la lectura de Apple Vision. Las ilustraciones permanecen en la página."
-          }
-        }
-      }
-    },
-    "The page's image isn't available on this device yet." : {
-      "extractionState" : "stale",
-      "localizations" : {
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "machine_translated",
-            "value" : "La imagen de la página aún no está disponible en este dispositivo."
           }
         }
       }

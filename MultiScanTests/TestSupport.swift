@@ -2,7 +2,7 @@
 //  TestSupport.swift
 //  MultiScanTests
 //
-//  In-memory SwiftData fixtures. Every test builds its own container, so suites run in parallel without sharing state. The app itself opens an in-memory store under test (`AppModelContainer.isRunningTests`), so the user's real projects are never touched.
+//  In-memory SwiftData fixtures. Every test builds its own container, so suites run in parallel without sharing state. The app itself opens an in-memory store under test (`AppModelContainer.isHostingTestsOrCanvas`), so the user's real projects are never touched.
 //
 
 import Foundation

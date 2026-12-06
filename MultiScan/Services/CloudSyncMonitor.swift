@@ -33,7 +33,7 @@ final class CloudSyncMonitor {
 
     /// Starts listening. Called once the store is in use; a no-op with iCloud sync off (nothing ever posts) and under tests.
     func start() {
-        guard !isStarted, !AppModelContainer.isRunningTests else { return }
+        guard !isStarted, !AppModelContainer.isHostingTestsOrCanvas else { return }
         isStarted = true
 
         NotificationCenter.default.addObserver(

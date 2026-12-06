@@ -57,8 +57,8 @@ nonisolated protocol PageTranscribing: Sendable {
     /// Whether a page Vision found no text on should be left alone: the transcriber isn't called, and the page stays Vision's (blank). For a model that makes something of an empty page, or that works from Vision's text.
     var skipsPagesWithoutVisionText: Bool { get }
 
-    /// `transcribe(_:orientation:prompt:)` with what Vision read from the same bitmap, for a transcriber that wants it. The default ignores the text.
-    func transcribe(_ image: CGImage, orientation: CGImagePropertyOrientation, prompt: String, visionTranscript: String) async throws -> String
+    /// `transcribe(_:orientation:prompt:)` with what Vision made of the same bitmap — its transcript, and where every line is — for a transcriber that wants it (Apple Intelligence plans the pictures it sends from the layout). The default ignores it.
+    func transcribe(_ image: CGImage, orientation: CGImagePropertyOrientation, prompt: String, layout: VisionDocumentLayout) async throws -> String
 
     /// The caller's deadline for one page ran out (`ModelTranscriber.withTimeout`). The call itself can't tell: the deadline *cancels* it, and a cancellation is also what a deleted project looks like. `GuardedTranscriber` counts it as a failure; nothing else needs to care.
     func deadlineExpired(after seconds: TimeInterval)
@@ -67,7 +67,7 @@ nonisolated protocol PageTranscribing: Sendable {
 nonisolated extension PageTranscribing {
     var skipsPagesWithoutVisionText: Bool { false }
 
-    func transcribe(_ image: CGImage, orientation: CGImagePropertyOrientation, prompt: String, visionTranscript: String) async throws -> String {
+    func transcribe(_ image: CGImage, orientation: CGImagePropertyOrientation, prompt: String, layout: VisionDocumentLayout) async throws -> String {
         try await transcribe(image, orientation: orientation, prompt: prompt)
     }
 
@@ -97,11 +97,15 @@ nonisolated enum ModelTranscriptionError: LocalizedError, Sendable {
     case pageTooLong
     /// The model's text isn't the page's: measured against Vision's reading, too much is missing or new (`AppleIntelligenceTranscriber.isFaithful`). Only the hybrid fallback throws it.
     case unfaithfulTranscript
+    /// The answer is a fraction of the length of the page Vision read: the model stopped early, or — with permissive guardrails, where a refusal doesn't throw — answered that it can't help (`AppleIntelligenceTranscriber.isPlausiblyComplete`).
+    case incompleteTranscript
+    /// The page is in a language the system model doesn't support.
+    case unsupportedLanguage
 
     /// Whether the failure is about *this page* rather than about the model: it answered, or could have, and the next page may be fine. `GuardedTranscriber` doesn't count these toward giving up on the model.
     var isAboutThePage: Bool {
         switch self {
-        case .emptyTranscript, .declined, .pageTooLong, .unfaithfulTranscript: true
+        case .emptyTranscript, .declined, .pageTooLong, .unfaithfulTranscript, .incompleteTranscript, .unsupportedLanguage: true
         default: false
         }
     }
@@ -140,6 +144,10 @@ nonisolated enum ModelTranscriptionError: LocalizedError, Sendable {
             return String(localized: "The page has more text than Apple Intelligence can read at once.")
         case .unfaithfulTranscript:
             return String(localized: "Apple Intelligence's text didn't match the page.")
+        case .incompleteTranscript:
+            return String(localized: "Apple Intelligence left out most of the page.")
+        case .unsupportedLanguage:
+            return String(localized: "Apple Intelligence doesn't support this page's language.")
         }
     }
 }
@@ -155,7 +163,7 @@ nonisolated enum ModelTranscriber {
         case .vision:
             return nil
         case .appleIntelligence:
-            return GuardedTranscriber(AppleIntelligenceTranscriber(options: configuration.appleIntelligence))
+            return GuardedTranscriber(AppleIntelligenceTranscriber(options: configuration.appleIntelligence, page: configuration.appleIntelligencePage))
         case .coreAI:
             guard let url = configuration.coreAIModelURL else { return nil }
             #if canImport(CoreAILanguageModels) && canImport(FoundationModels)
@@ -277,8 +285,8 @@ nonisolated final class GuardedTranscriber: PageTranscribing {
         try await guarded { try await base.transcribe(image, orientation: orientation, prompt: prompt) }
     }
 
-    func transcribe(_ image: CGImage, orientation: CGImagePropertyOrientation, prompt: String, visionTranscript: String) async throws -> String {
-        try await guarded { try await base.transcribe(image, orientation: orientation, prompt: prompt, visionTranscript: visionTranscript) }
+    func transcribe(_ image: CGImage, orientation: CGImagePropertyOrientation, prompt: String, layout: VisionDocumentLayout) async throws -> String {
+        try await guarded { try await base.transcribe(image, orientation: orientation, prompt: prompt, layout: layout) }
     }
 
     private func guarded(_ transcribe: () async throws -> String) async throws -> String {

@@ -29,12 +29,12 @@ struct SchemaRecoveryView: View {
         VStack(spacing: 24) {
             RecoveryHeader(iconName: "checkmark.circle", iconColor: .green, title: "Data Reset")
             #if os(macOS)
-            Text("Quit and reopen MultiScan to start fresh.")
+            Text("Quit and reopen MultiScan to continue.")
                 .foregroundStyle(.secondary)
             Button("Quit MultiScan") { NSApp.terminate(nil) }
                 .buttonStyle(.borderedProminent)
             #else
-            Text("Close and reopen MultiScan to start fresh.")
+            Text("Close and reopen MultiScan to continue.")
                 .foregroundStyle(.secondary)
             #endif
         }

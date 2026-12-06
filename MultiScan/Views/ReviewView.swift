@@ -65,6 +65,8 @@ struct ReviewView: View {
     @State private var showAddFromPhotos = false
     @State private var showAddFromFiles = false
     @State private var selectedPhotos: [PhotosPickerItem] = []
+    /// Where the photos being picked go (nil = append), taken from `insertAfterPageNumber` when the picker opens.
+    @State private var photosInsertAfter: Int?
     /// Additions of pages that have been asked for and aren't finished. They run one after another (`enqueueAddition`); while there are any, the page list shows its "Adding pages…" spinner.
     @State private var pendingAdditions = 0
     @State private var additionsTail: Task<Void, Never>?
@@ -209,22 +211,18 @@ struct ReviewView: View {
             .sheet(isPresented: $showExportPanel, onDismiss: restoreTextSheet) {
                 ExportPanelView(document: document)
             }
-            .sheet(isPresented: $showAddFromPhotos) {
-                AddPagesFromPhotosSheet(
-                    selectedPhotos: $selectedPhotos,
-                    onCancel: {
-                        showAddFromPhotos = false
-                        selectedPhotos = []
-                        insertAfterPageNumber = nil
-                    },
-                    onSelectionChanged: { items in
-                        // The sheet closes as soon as the photos are chosen; the page list's spinner takes over from here.
-                        guard !items.isEmpty else { return }
-                        showAddFromPhotos = false
-                        selectedPhotos = []
-                        addPages(photos: items, insertAfter: takeInsertPosition())
-                    }
-                )
+            // The system picker itself, straight from the command — no sheet of our own with a "Select Photos" button in front of it.
+            .photoPagesPicker(isPresented: $showAddFromPhotos, selection: $selectedPhotos)
+            .onChange(of: showAddFromPhotos) { _, showing in
+                // Where these photos go is fixed when the picker opens, so a cancelled "Insert Pages Before/After" can't decide where the next addition goes (the picker reports no cancellation of its own).
+                if showing { photosInsertAfter = takeInsertPosition() }
+            }
+            .onChange(of: selectedPhotos) { _, items in
+                // The picker has closed; the page list's spinner takes over from here.
+                guard !items.isEmpty else { return }
+                selectedPhotos = []
+                addPages(photos: items, insertAfter: photosInsertAfter)
+                photosInsertAfter = nil
             }
             .sheet(isPresented: $showPageNumbering, onDismiss: restoreTextSheet) {
                 PageNumberingSettingsView(document: document)
@@ -319,7 +317,8 @@ struct ReviewView: View {
             }
             .onChange(of: isShowingDialog) { _, showing in
                 // iPhone: the persistent text sheet holds this view's one presentation slot, so a dialog or alert declared here cannot appear while it is up (verified in the simulator — the confirmation simply never showed). It steps aside and comes back, like it does for the progress popover.
-                if isCompact { showTextSheet = !showing }
+                // Not while the page grid is up, though: the grid asks "which model?" itself, and the text sheet coming back when that is answered took the grid's place — the grid closed after every addition's question. The grid's own dismissal brings the text sheet back.
+                if isCompact { showTextSheet = !showing && !showPageGrid }
             }
             .onChange(of: captureSession == nil) { _, isNil in
                 if !isNil { showTextSheet = false }
@@ -1130,7 +1129,7 @@ struct ReviewView: View {
         let anchor = insertionAnchor(forPageNumber: insertAfter)
         // Claimed now, while the picker's grant is fresh — this addition may wait behind another.
         let accessed = urls.filter { $0.startAccessingSecurityScopedResource() }
-        // "Which model?" is asked once per addition, when its pages go in.
+        // "Which model?" is asked once per addition, and now — not when the addition's turn comes: several additions queued in a row each ask as they are queued.
         let engine = pipeline.makeEngineChoice()
         enqueueAddition {
             defer { for url in accessed { url.stopAccessingSecurityScopedResource() } }
@@ -1420,39 +1419,6 @@ private struct PageRotors: ViewModifier {
                     }
                 }
             }
-    }
-}
-
-// MARK: - Add Pages from Photos Sheet
-
-struct AddPagesFromPhotosSheet: View {
-    @Binding var selectedPhotos: [PhotosPickerItem]
-    let onCancel: () -> Void
-    let onSelectionChanged: ([PhotosPickerItem]) -> Void
-
-    var body: some View {
-        VStack(spacing: 20) {
-            Text("Add Pages from Photos")
-                .font(.headline)
-
-            PhotosPicker(
-                selection: $selectedPhotos,
-                maxSelectionCount: nil,
-                matching: .images
-            ) {
-                Label("Select Photos", systemImage: "photo.on.rectangle")
-            }
-            .controlSize(.large)
-            .buttonStyle(.borderedProminent)
-            .onChange(of: selectedPhotos) { _, items in
-                onSelectionChanged(items)
-            }
-
-            Button("Cancel") {
-                onCancel()
-            }
-        }
-        .padding(40)
     }
 }
 

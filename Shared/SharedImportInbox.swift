@@ -148,6 +148,9 @@ nonisolated enum SharedImportInbox {
         let createdAt: Date
         fileprivate let fileNames: [String]
 
+        /// Which batch this is: the name of its folder, the same before and after it is claimed. The app keeps it to tell a batch it has already queued from one that just arrived.
+        var id: String { directory.deletingPathExtension().lastPathComponent }
+
         /// The shared files, in the order they were shared. A manifest entry that isn't a plain file name is left out: it could only point somewhere other than the batch's own `files` folder.
         var fileURLs: [URL] {
             let files = directory.appendingPathComponent(SharedImportInbox.filesDirectoryName, isDirectory: true)

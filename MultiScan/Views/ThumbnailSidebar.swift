@@ -307,13 +307,18 @@ struct ThumbnailFilterBar: View {
     @Binding var searchText: String
     let visiblePageCount: Int
     let totalPageCount: Int
+    /// See `PageStatusFilterMenu.showsStateLabel`: `nil` follows the accessibility setting; previews say.
+    var showsFilterStateLabel: Bool?
 
     var body: some View {
-        HStack(spacing: 8) {
+        // The menu's label carries the field's leading and vertical insets (they are part of its hit target), so the stack adds no spacing or padding there.
+        HStack(spacing: 0) {
             PageStatusFilterMenu(
                 filterOptionString: $filterOptionString,
                 visiblePageCount: visiblePageCount,
-                totalPageCount: totalPageCount
+                totalPageCount: totalPageCount,
+                style: .searchField,
+                showsStateLabel: showsFilterStateLabel
             )
 
             TextField("Search project", text: $searchText)
@@ -329,12 +334,14 @@ struct ThumbnailFilterBar: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
+                .padding(.leading, 8)
                 .accessibilityLabel("Clear text filter")
                 .help("Clear search filter")
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
+        .padding(.trailing, 8)
+        // The field is as tall as its tallest part wants to be; the menu's capsule fills that height.
+        .fixedSize(horizontal: false, vertical: true)
         .glassEffect()
         .padding(8)
     }

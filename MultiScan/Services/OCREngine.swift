@@ -22,7 +22,7 @@
 //  ## What ships
 //  Settings ▸ OCR Engine is in every build with the two engines everyone has: **Fast** (Apple Vision) and **Quality** (Apple Intelligence). Quality is what a device uses until someone chooses otherwise — *when Apple Intelligence can run there*; anywhere else, and whenever it is switched off or still downloading, imports use Vision and the picker is dimmed (`OCREngineSettings.configuration` resolves this each time it is read, so the stored preference is never rewritten).
 //  Below the picker, also in every build: **Always ask which model to use** (`asksEachImport`). With only the two standard engines to choose from the question is a system alert; when a Core AI model or a model server is in play it is a sheet (`EngineChoiceSheet`) listing every model, with the chosen engine's runtime options.
-//  `coreAI` and `modelServer` stay **DEBUG builds only** (the sections below that): Release builds never use them, whatever is stored. The runtime options are a Debug feature too — Apple Intelligence's included (`AppleIntelligenceOptions`; a Release build always reads with the standard ones). The macOS sandbox's outgoing-network entitlement that the model server needs is likewise granted to Debug builds only (`ENABLE_OUTGOING_NETWORK_CONNECTIONS[config=Debug]`); when that engine ships, drop the condition.
+//  `coreAI` and `modelServer` stay **DEBUG builds only** (the sections below that): Release builds never use them, whatever is stored. The runtime options are a Debug feature too — Apple Intelligence's included (`AppleIntelligenceOptions` and `AppleIntelligencePageOptions`, in `AppleIntelligenceOptions.swift`; a Release build always reads with the standard ones). The macOS sandbox's outgoing-network entitlement that the model server needs is likewise granted to Debug builds only (`ENABLE_OUTGOING_NETWORK_CONNECTIONS[config=Debug]`); when that engine ships, drop the condition.
 //
 
 import Foundation
@@ -143,6 +143,8 @@ nonisolated struct OCREngineConfiguration: Equatable, Sendable {
 
     /// Apple Intelligence: how the system model is run. The standard options unless a Debug build's settings say otherwise.
     var appleIntelligence = AppleIntelligenceOptions.standard
+    /// Apple Intelligence: what a page's request is made of — the pictures, and the hybrid's switch. Standard unless a Debug build's settings say otherwise.
+    var appleIntelligencePage = AppleIntelligencePageOptions.standard
 
     /// The instruction sent to transformer engines. Users can tune it in the debug pane; the default asks for faithful markdown.
     var transcriptionPrompt: String
@@ -196,6 +198,7 @@ final class OCREngineSettings {
     private static let serverAllowsReasoningKey = "ocrServerAllowsReasoning"
     private static let serverImageMaxPixelSizeKey = "ocrServerImageMaxPixelSize"
     private static let appleIntelligenceDebugOptionsKey = "ocrAppleIntelligenceDebugOptions"
+    private static let appleIntelligencePageDebugOptionsKey = "ocrAppleIntelligencePageDebugOptions"
 
     /// The image sizes offered in Settings (longest side, pixels).
     static let imageSizeChoices = [1024, 1536, 2048, 3072]
@@ -289,11 +292,19 @@ final class OCREngineSettings {
         didSet { defaults.set(serverImageMaxPixelSize, forKey: Self.serverImageMaxPixelSizeKey) }
     }
 
-    /// **Debug feature.** How Apple Intelligence is run, as far as the system lets an app say (sampling, temperature, an answer limit, guardrails, thinking) — and whether it is also given Vision's text (the hybrid fallback). Edited in the Debug sections of Settings and in the model sheet; `configuration` hands it to imports in Debug builds only.
+    /// **Debug feature.** How Apple Intelligence is run when it reads a page, as far as the system lets an app say (sampling, temperature, an answer limit, guardrails, thinking). Edited in the Debug sections of Settings and in the model sheet; `configuration` hands it to imports in Debug builds only.
     var appleIntelligenceDebugOptions: AppleIntelligenceOptions {
         didSet {
             guard appleIntelligenceDebugOptions != oldValue else { return }
             defaults.set(try? JSONEncoder().encode(appleIntelligenceDebugOptions), forKey: Self.appleIntelligenceDebugOptionsKey)
+        }
+    }
+
+    /// **Debug feature.** The two switches for the page-reading code that is on trial: MultiScan preparing the page's pictures (`PageImagePlanner`, on) and Vision's text going along (the hybrid fallback, off). Same places, same rule.
+    var appleIntelligencePageDebugOptions: AppleIntelligencePageOptions {
+        didSet {
+            guard appleIntelligencePageDebugOptions != oldValue else { return }
+            defaults.set(try? JSONEncoder().encode(appleIntelligencePageDebugOptions), forKey: Self.appleIntelligencePageDebugOptionsKey)
         }
     }
 
@@ -337,6 +348,7 @@ final class OCREngineSettings {
             serverAllowsReasoning: serverAllowsReasoning,
             serverImageMaxPixelSize: serverImageMaxPixelSize,
             appleIntelligence: Self.usesDebugRuntimeOptions ? appleIntelligenceDebugOptions : .standard,
+            appleIntelligencePage: Self.usesDebugRuntimeOptions ? appleIntelligencePageDebugOptions : .standard,
             transcriptionPrompt: transcriptionPrompt,
             // Within reason, whatever the field says: 0 made every page time out at once (and the circuit breaker gave up on the model after three), and a figure too large for `Duration` trapped on the first page.
             transformerTimeout: min(max(transformerTimeout, Self.timeoutRange.lowerBound), Self.timeoutRange.upperBound)
@@ -368,6 +380,8 @@ final class OCREngineSettings {
         serverImageMaxPixelSize = storedImageSize > 0 ? storedImageSize : ModelServerTranscriber.defaultImageMaxPixelSize
         appleIntelligenceDebugOptions = defaults.data(forKey: Self.appleIntelligenceDebugOptionsKey)
             .flatMap { try? JSONDecoder().decode(AppleIntelligenceOptions.self, from: $0) } ?? .standard
+        appleIntelligencePageDebugOptions = defaults.data(forKey: Self.appleIntelligencePageDebugOptionsKey)
+            .flatMap { try? JSONDecoder().decode(AppleIntelligencePageOptions.self, from: $0) } ?? .standard
         transcriptionPrompt = defaults.string(forKey: Self.promptKey) ?? fallback.transcriptionPrompt
         let storedTimeout = defaults.double(forKey: Self.timeoutKey)
         transformerTimeout = storedTimeout > 0 ? storedTimeout : fallback.transformerTimeout
@@ -402,7 +416,7 @@ final class OCREngineSettings {
         if isAppleIntelligenceAvailable {
             var system = base
             system.kind = .appleIntelligence
-            options.append(OCREngineOption(title: String(localized: OCREngineKind.appleIntelligence.label), configuration: system))
+            options.append(OCREngineOption(title: Self.appleIntelligenceOptionTitle, configuration: system))
         }
 
         #if DEBUG
@@ -426,6 +440,17 @@ final class OCREngineSettings {
         }
         #endif
         return (options, catalog)
+    }
+
+    /// What the question calls Apple Intelligence: its name — and, in a Debug build, the model behind it ("Apple Intelligence (AFM 3 Core Advanced)"), since which of the two system models a device has decides a good deal of what it reads.
+    static var appleIntelligenceOptionTitle: String {
+        let name = String(localized: OCREngineKind.appleIntelligence.label)
+        #if DEBUG
+        if let model = AppleIntelligence.modelName {
+            return String(localized: "\(name) (\(model))", comment: "Debug builds: the Apple Intelligence engine with the name of the system model in brackets")
+        }
+        #endif
+        return name
     }
 
     /// The configuration for reading with `option` **as the settings stand now**. The model sheet edits runtime options while it is up, so the configuration an option was listed with may be out of date by the time it is chosen.

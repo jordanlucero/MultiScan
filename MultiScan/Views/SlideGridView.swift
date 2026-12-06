@@ -240,7 +240,7 @@ struct SlideGridView: View {
                 }
             }
             .presentationDetents([.medium, .large])
-            .photosPicker(isPresented: $showPhotoPicker, selection: $selectedPhotos, matching: .images)
+            .photoPagesPicker(isPresented: $showPhotoPicker, selection: $selectedPhotos)
             .onChange(of: selectedPhotos) { _, items in
                 guard !items.isEmpty else { return }
                 onAddPhotos?(insertTargetPageNumber, items)

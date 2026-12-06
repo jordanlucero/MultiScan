@@ -115,7 +115,7 @@ struct PageAdjustmentToggles: View {
             get: { page?.increaseBlackPoint ?? false },
             set: { page?.increaseBlackPoint = $0 }
         )) {
-            Label("Increase Black Point", systemImage: "circle.bottomhalf.filled")
+            Label("Increase Black Point", systemImage: "character.magnify")
         }
         .disabled(page == nil)
     }
@@ -604,6 +604,8 @@ private struct PageMenuDialogs: ViewModifier {
                 pageNumber: pageToDelete?.pageNumber ?? 0
             ) {
                 guard let page = pageToDelete else { return }
+                // ⚠️ The request is over before the page goes — not when the dialog's binding is set afterwards. With the deletion's animated update still waiting, SwiftUI re-read this body *while* the binding was clearing the request (an `@Observable` tells its observers before the value changes), saw the page still asked for, and never looked again: the dialog came back, for a page that was gone (measured on macOS 27, deleting a page ahead of the one on screen).
+                requests.pageToDelete = nil
                 withAnimation {
                     navigationState.deletePage(page, modelContext: modelContext)
                 }

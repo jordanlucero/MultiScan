@@ -14,13 +14,23 @@
 //  Guided generation (`@Generable`) returns a `title` plus a confidence; low confidence or an empty answer leaves the default name in place.
 //
 //  ## When it runs
-//  Only on a **new import** whose name is the placeholder ("Import <date>"), when the user has the setting on and `SystemLanguageModel.default.availability == .available`. Never on renames, never on existing projects, never when the import came with a human-chosen name (a picked folder, the share sheet's title). The result is marked `Document.isAutoTitled`; a manual rename clears the flag.
+//  By itself, only on a **new import** whose name is the placeholder ("Import <date>"), when the user has the setting on and `SystemLanguageModel.default.availability == .available`. Never on renames, never on existing projects, never when the import came with a human-chosen name (a picked folder, the share sheet's title). The result is marked `Document.isAutoTitled`; a manual rename clears the flag.
+//
+//  ## Suggestions while renaming
+//  When a project's name is being edited on Home (`DocumentCardName`), the same dossier is put to the model again — this time for up to three names, most likely first (`titleSuggestions(from:excluding:)`). The answer is streamed, and each name is handed over as soon as the model has finished writing it, so they appear one after another beside the name field (`RenameSuggestions.swift`); choosing one renames the project. Same setting, same availability check; nothing is asked while the project is still importing. Nothing is applied by itself and there is no confidence bar: the person choosing is the check.
 //
 //  ## It must never hold up the app
 //  The project is usable under its date-based name the moment the import finishes; the title arrives later, in the background, or not at all. Three rules keep it that way:
 //  1. **The main actor only gathers and applies.** `evidence(for:)` reads stored columns and one blob (cheap, bounded); `suggestAndApply` writes three fields at the end. Everything between — decoding the export cache, finding running headers, creating the model session, generating — is in `@concurrent` functions on the cooperative pool. (A plain `nonisolated async` function runs on its *caller's* actor in this project, so "it's async" was not enough: the header analysis ran synchronously on the main actor, and on a long project that analysis took many minutes — the app was frozen until it finished. Whether the framework's own session setup blocks is not something this file can know, which is the other reason it stays off the main actor.)
 //  2. **Nothing is held across the wait.** Only the project's `uuid` crosses it. Afterwards the project is fetched again: it may have been deleted, or renamed by hand (then the user's name stands).
 //  3. **There is a deadline** (`deadline`). On a machine under memory pressure the on-device model can take arbitrarily long; a title that late isn't worth the memory it is holding. Past the deadline the project just keeps its name.
+//
+//  ## How the model is asked
+//  Each of the two requests — the automatic title, the names while renaming — is a `Request`: what the session is told (`instructions`), what closes the prompt after the evidence (`closingInstruction`), and how the request is run (`AppleIntelligenceOptions`: greedy sampling, so the same evidence gives the same name). `Request.standard(for:)` is what every Release build asks with. **In Debug builds each is editable** in Settings ▸ Import and Storage, in its own section under "Automatically title projects" (`Views/IntelligenceDebugSections.swift`), and `Request.current(for:)` is what is stored there.
+//  - The evidence goes in the **prompt**, never in the instructions: it is text from a scan, and the model follows instructions over prompts.
+//  - Both answers are `@Generable` types, with the schema included in the prompt (Apple's default and recommendation; a Debug switch leaves it out). Guided generation always runs the system's default guardrails, whatever a request's options say.
+//  - **The session is made and warmed before the evidence is ready** (`LanguageModelSession.prewarm`): finishing the dossier takes anything from milliseconds to seconds, which is exactly the head start prewarming wants. For the names while renaming that is the moment the field opens.
+//  - No answer limit by default: a limit cuts a `@Generable` answer off mid-structure, and the request then fails.
 //
 //  `#if canImport(FoundationModels)` guards the model code so the file compiles on any SDK; the dossier builder is plain Swift and unit-tested.
 //
@@ -62,10 +72,11 @@ nonisolated enum ProjectTitleSuggester {
         var fingerprints: [Int: Date]
     }
 
-    /// Gathers the evidence. Main actor, and deliberately cheap: stored columns of a handful of pages, the Vision title of the first three, and one read of the export cache blob. No analysis happens here.
-    @MainActor
+    /// Gathers the evidence, on whichever actor the project belongs to: stored columns of a handful of pages, the Vision title of the first three, and one read of the export cache blob. No analysis happens here.
+    ///
+    /// After an import that is the main actor, where the project's pages are loaded anyway. For a rename on Home they are not, and every page has to be looked at (the cache is checked against each page's date) — so there the evidence is gathered by `ProjectStore.titleEvidence(uuid:)`, off the main actor. The pages are asked for by their small columns (`Document.lightweightPages()`); only the first three and the last are read in full.
     static func evidence(for document: Document) -> Evidence {
-        let pages = document.sortedPages
+        let pages = document.lightweightPages().sorted { $0.pageNumber < $1.pageNumber }
         var dossier = Dossier()
         dossier.pageCount = pages.count
         dossier.fileNameHint = pages.first?.originalFileName
@@ -79,7 +90,8 @@ nonisolated enum ProjectTitleSuggester {
         return Evidence(
             dossier: dossier,
             cacheData: document.textExportCache,
-            fingerprints: TextExportCacheService.fingerprints(of: document)
+            // While `pages` is held, the relationship hands back the same lightly loaded objects.
+            fingerprints: withExtendedLifetime(pages) { TextExportCacheService.fingerprints(of: document) }
         )
     }
 
@@ -123,13 +135,12 @@ nonisolated enum ProjectTitleSuggester {
     }
 
     /// The prompt body. Kept well under ~1500 characters so the whole exchange fits the 4096-token on-device window with room for the schema.
-    static func prompt(for dossier: Dossier) -> String {
+    static func prompt(for dossier: Dossier, instruction: String = titleInstruction) -> String {
         func section(_ name: String, _ lines: [String]) -> String {
             guard !lines.isEmpty else { return "" }
             return "\(name):\n" + lines.map { "- \($0)" }.joined(separator: "\n") + "\n"
         }
         let introduction = "A person scanned a \(dossier.pageCount)-page printed document. Pick the document's real title from the evidence below.\n\n"
-        let instruction = "\nAnswer with the title as it would appear on the cover, in title case, without the author or a subtitle unless the title alone is ambiguous. If nothing here is clearly a title, answer with an empty title and confidence 0."
 
         var evidence = section("First page, first lines", dossier.firstPageLines)
         evidence += section("Second page, first lines", dossier.secondPageLines)
@@ -146,16 +157,119 @@ nonisolated enum ProjectTitleSuggester {
 
     private static let promptLimit = 1800
 
+    /// What closes the prompt when one title is wanted (the automatic title of a new import).
+    static let titleInstruction = "\nAnswer with the title as it would appear on the cover, in title case, without the author or a subtitle unless the title alone is ambiguous. If nothing here is clearly a title, answer with an empty title and confidence 0."
+
+    /// What closes the prompt when names to choose from are wanted (the suggestions while renaming).
+    static let suggestionsInstruction = "\nAnswer with one to three different names for this document, the best first, each as it would appear on a cover: in title case, without the author. Never answer with a sentence from the text, a file name, a date, or a page number."
+
+    // MARK: Requests
+
+    /// The two things this file asks the model for.
+    enum Feature: String, CaseIterable, Sendable {
+        case automaticTitle
+        case renameSuggestions
+
+        /// Where a Debug build keeps its edited request.
+        var defaultsKey: String { "titleSuggesterDebugRequest." + rawValue }
+    }
+
+    /// How one of them is asked. **Editing it is a Debug feature**: a Release build always asks with `standard(for:)`.
+    struct Request: Equatable, Sendable {
+        /// What the session is told: the model's role, and how to choose.
+        var instructions: String
+        /// What closes the prompt, after the evidence: the form of the answer.
+        var closingInstruction: String
+        /// How the request is run.
+        var options = AppleIntelligenceOptions.guidedStandard
+        /// Whether the answer type's schema is part of the prompt. Apple's default, and its advice unless the session has seen examples.
+        var includesSchemaInPrompt = true
+        /// The automatic title only: below this confidence (0–100, the model's own figure) the project keeps its name.
+        var minimumConfidence = 55
+
+        static func standard(for feature: Feature) -> Request {
+            switch feature {
+            case .automaticTitle:
+                Request(instructions: titleSessionInstructions, closingInstruction: titleInstruction.trimmingCharacters(in: .whitespacesAndNewlines))
+            case .renameSuggestions:
+                Request(instructions: suggestionsSessionInstructions, closingInstruction: suggestionsInstruction.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+        }
+
+        /// What a request made now is asked with: the standard — or, in a Debug build, what its Debug section has stored. Read from UserDefaults directly so it can be asked for from any isolation.
+        static func current(for feature: Feature, defaults: UserDefaults = .standard) -> Request {
+            #if DEBUG
+            stored(for: feature, defaults: defaults)
+            #else
+            standard(for: feature)
+            #endif
+        }
+
+        /// The request a Debug section has stored for `feature`, with the standard's value for anything that isn't there (or can't be read).
+        static func stored(for feature: Feature, defaults: UserDefaults = .standard) -> Request {
+            var request = standard(for: feature)
+            guard let data = defaults.data(forKey: feature.defaultsKey),
+                  let stored = try? JSONDecoder().decode(Stored.self, from: data) else { return request }
+            if let instructions = stored.instructions { request.instructions = instructions }
+            if let closingInstruction = stored.closingInstruction { request.closingInstruction = closingInstruction }
+            if let options = stored.options { request.options = options }
+            if let includesSchemaInPrompt = stored.includesSchemaInPrompt { request.includesSchemaInPrompt = includesSchemaInPrompt }
+            if let minimumConfidence = stored.minimumConfidence { request.minimumConfidence = min(max(minimumConfidence, 0), 100) }
+            return request
+        }
+
+        /// Stores `request` for `feature` — or nothing at all when it is the standard, so a later build's better standard isn't shadowed by a copy of this one's.
+        static func store(_ request: Request, for feature: Feature, defaults: UserDefaults = .standard) {
+            guard request != standard(for: feature) else {
+                defaults.removeObject(forKey: feature.defaultsKey)
+                return
+            }
+            let stored = Stored(
+                instructions: request.instructions, closingInstruction: request.closingInstruction, options: request.options,
+                includesSchemaInPrompt: request.includesSchemaInPrompt, minimumConfidence: request.minimumConfidence
+            )
+            defaults.set(try? JSONEncoder().encode(stored), forKey: feature.defaultsKey)
+        }
+
+        /// Every field optional: a value stored by a build with other fields keeps what the two have in common.
+        private struct Stored: Codable {
+            var instructions: String?
+            var closingInstruction: String?
+            var options: AppleIntelligenceOptions?
+            var includesSchemaInPrompt: Bool?
+            var minimumConfidence: Int?
+        }
+    }
+
+    /// What the session is told when one title is wanted.
+    static let titleSessionInstructions = """
+        You name scanned documents. You only ever answer with the document's title taken from the evidence; you never invent one. Prefer a line that appears both on the first page and in the running headers.
+        """
+
+    /// What the session is told when names to choose from are wanted.
+    static let suggestionsSessionInstructions = """
+        You name scanned documents. Answer with the names a person would file this document under, the best first.
+        First comes the document's own title, taken from the evidence; prefer a line that appears both on the first page and in the running headers.
+        Then, only if the evidence has one, another title or headline that could stand for the whole document, such as a newspaper's name beside its lead headline.
+        Last, if that leaves fewer than three names, one plain description of what kind of document it is, in two to four words.
+        Write every name in title case. A sentence from the text is never a name. Never repeat a name.
+        """
+
     // MARK: Model
 
     /// Whether the on-device model can run here right now.
-    static var isModelAvailable: Bool {
-        #if canImport(FoundationModels)
-        if case .available = SystemLanguageModel.default.availability { return true }
-        return false
-        #else
-        return false
-        #endif
+    static var isModelAvailable: Bool { AppleIntelligence.isAvailable }
+
+    /// What the model answered when asked for one title, before the confidence bar is applied — and what the request took. For the log, the tests and the playgrounds.
+    struct TitleAnswer: Sendable, Equatable {
+        /// The title as the model wrote it.
+        var rawTitle: String
+        /// The title tidied (`cleanTitle`); empty when there is nothing usable.
+        var title: String
+        var confidence: Int
+        var inputTokens = 0
+        var outputTokens = 0
+        var seconds = 0.0
     }
 
     #if canImport(FoundationModels)
@@ -166,49 +280,108 @@ nonisolated enum ProjectTitleSuggester {
         @Guide(description: "Confidence from 0 (guess) to 100 (the title appears verbatim in the evidence).", .range(0...100))
         var confidence: Int
     }
+
+    /// The model and a session for `request`, with the model's loading already asked for. Made before the evidence is ready: finishing the dossier is the head start prewarming needs.
+    private static func warmedSession(for request: Request) -> (model: SystemLanguageModel, session: LanguageModelSession) {
+        let model = request.options.makeModel()
+        let session = LanguageModelSession(model: model, instructions: request.instructions)
+        session.prewarm()
+        return (model, session)
+    }
+
+    /// One title for the dossier, asked through `session`. Throws what the model throws.
+    private static func title(for dossier: Dossier, request: Request, model: SystemLanguageModel, session: LanguageModelSession) async throws -> TitleAnswer {
+        let promptText = prompt(for: dossier, instruction: "\n" + request.closingInstruction)
+        let started = ContinuousClock.now
+        // Builder form: a `String` expression inside the closure becomes the Prompt (a bare String isn't a `Prompt` argument).
+        let response = try await session.respond(
+            generating: TitleSuggestion.self,
+            options: request.options.generationOptions,
+            contextOptions: request.options.contextOptions(for: model, includesSchemaInPrompt: request.includesSchemaInPrompt)
+        ) {
+            promptText
+        }
+        let suggestion = response.content
+        let answer = TitleAnswer(
+            rawTitle: suggestion.title,
+            title: cleanTitle(suggestion.title),
+            confidence: suggestion.confidence,
+            inputTokens: response.usage.input.totalTokenCount,
+            outputTokens: response.usage.output.totalTokenCount,
+            seconds: (ContinuousClock.now - started) / .seconds(1)
+        )
+        logger.info("Title asked of \(model.variant.displayName, privacy: .public): confidence \(answer.confidence) in \(answer.seconds, format: .fixed(precision: 1)) s — prompt \(answer.inputTokens) tokens, answer \(answer.outputTokens)")
+        return answer
+    }
     #endif
 
-    /// Asks the model. Returns nil when unavailable, uncertain, or on any error — callers keep the default name.
-    /// `@concurrent`: the session is created and driven on the cooperative pool, never on the caller's actor.
+    /// The model's answer when asked for one title, with nothing held back — `suggestTitle` without the confidence bar and without swallowing the error. `nil` where there is no model to ask or nothing to go on.
     @concurrent
-    static func suggestTitle(from dossier: Dossier, minimumConfidence: Int = 55) async -> String? {
+    static func titleAnswer(from dossier: Dossier, request: Request = .current(for: .automaticTitle)) async throws -> TitleAnswer? {
         guard !dossier.isEmpty else { return nil }
         #if canImport(FoundationModels)
         guard isModelAvailable else { return nil }
-        do {
-            let session = LanguageModelSession(instructions: """
-                You name scanned documents. You only ever answer with the document's title taken from the evidence; you never invent one. Prefer a line that appears both on the first page and in the running headers.
-                """)
-            let promptText = prompt(for: dossier)
-            // Builder form: a `String` expression inside the closure becomes the Prompt (a bare String isn't a `Prompt` argument).
-            let response = try await session.respond(
-                generating: TitleSuggestion.self,
-                options: GenerationOptions(samplingMode: .greedy)
-            ) {
-                promptText
-            }
-            let suggestion = response.content
-            let cleaned = cleanTitle(suggestion.title)
-            guard !cleaned.isEmpty, suggestion.confidence >= minimumConfidence else { return nil }
-            return cleaned
-        } catch {
-            logger.error("Title suggestion failed: \(error.localizedDescription, privacy: .public)")
-            return nil
-        }
+        let (model, session) = warmedSession(for: request)
+        return try await title(for: dossier, request: request, model: model, session: session)
         #else
         return nil
         #endif
     }
 
-    /// Trims quotes/whitespace, rejects placeholders, caps length.
+    /// Asks the model. Returns nil when unavailable, uncertain, or on any error — callers keep the default name.
+    /// `@concurrent`: the session is created and driven on the cooperative pool, never on the caller's actor.
+    @concurrent
+    static func suggestTitle(from dossier: Dossier, request: Request = .current(for: .automaticTitle)) async -> String? {
+        do {
+            return try await titleAnswer(from: dossier, request: request).flatMap { accepted($0, request: request) }
+        } catch {
+            logger.error("Title suggestion failed: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+    }
+
+    /// The title to use from an answer, if it clears the request's confidence bar.
+    static func accepted(_ answer: TitleAnswer, request: Request) -> String? {
+        guard !answer.title.isEmpty, answer.confidence >= request.minimumConfidence else { return nil }
+        return answer.title
+    }
+
+    /// Trims quotes/whitespace, rejects placeholders, puts a name written all in capitals or all in lower case into title case, caps length.
     static func cleanTitle(_ raw: String) -> String {
         var title = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         title = title.trimmingCharacters(in: CharacterSet(charactersIn: "\"“”'‘’«»"))
         title = title.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
+        // OCR sets a question mark or a colon off from its word ("Same House ?").
+        for mark in ["?", "!", ":", ";", ","] {
+            title = title.replacingOccurrences(of: " " + mark, with: mark)
+        }
+        title = titleCased(title)
         let rejected: Set<String> = ["", "untitled", "unknown", "document", "title", "none", "n/a"]
         if rejected.contains(title.lowercased()) { return "" }
         if title.count > 60 { title = String(title.prefix(59)) + "…" }
         return title
+    }
+
+    /// A name the model wrote in one case throughout, in title case; any other name as it is.
+    ///
+    /// The instructions ask for title case and the model doesn't reliably deliver it: it copies a title page's capitals, or — told not to — answers all in lower case (both seen with the same evidence). Mixed case is taken to be deliberate and left alone, as is a single short word in capitals (an acronym) and any word with a digit in it (a model number).
+    static func titleCased(_ title: String) -> String {
+        let upper = title.uppercased(), lower = title.lowercased()
+        guard upper != lower, title == upper || title == lower else { return title }
+        let words = title.split(separator: " ")
+        if title == upper, words.count == 1, title.count <= 5 { return title }
+
+        let minor: Set<String> = ["a", "an", "and", "as", "at", "but", "by", "for", "in", "of", "on", "or", "the", "to", "vs", "with"]
+        return words.enumerated().map { index, word in
+            if word.contains(where: \.isNumber) { return String(word) }
+            let plain = word.lowercased()
+            if index > 0, index < words.count - 1, minor.contains(plain) { return plain }
+            // Each part of a hyphenated word, from its first letter (which may follow a bracket or a quote).
+            return plain.split(separator: "-", omittingEmptySubsequences: false).map { part -> String in
+                guard let first = part.firstIndex(where: \.isLetter) else { return String(part) }
+                return part[..<first] + part[first...].prefix(1).uppercased() + part[first...].dropFirst()
+            }.joined(separator: "-")
+        }.joined(separator: " ")
     }
 
     // MARK: Apply
@@ -218,13 +391,20 @@ nonisolated enum ProjectTitleSuggester {
 
     /// The background part, start to finish: complete the dossier, ask the model, give up at the deadline. Returns nil for "leave the name alone".
     @concurrent
-    static func proposeTitle(from evidence: Evidence) async -> String? {
+    static func proposeTitle(from evidence: Evidence, request: Request = .current(for: .automaticTitle)) async -> String? {
         guard isModelAvailable else { return nil }
         do {
             return try await ModelTranscriber.withTimeout(deadline) {
+                #if canImport(FoundationModels)
+                // The session first: the model loads while the dossier is finished.
+                let (model, session) = warmedSession(for: request)
                 let dossier = await completedDossier(from: evidence)
                 try Task.checkCancellation()
-                return await suggestTitle(from: dossier)
+                guard !dossier.isEmpty else { return nil }
+                return accepted(try await title(for: dossier, request: request, model: model, session: session), request: request)
+                #else
+                return nil
+                #endif
             }
         } catch {
             logger.info("No automatic title: \(error.localizedDescription, privacy: .public)")
@@ -232,10 +412,15 @@ nonisolated enum ProjectTitleSuggester {
         }
     }
 
+    /// Whether Settings ▸ Automatically title projects is on (it is until someone turns it off). It governs the automatic title of a new import and the suggestions while renaming alike.
+    static func isEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: DefaultsKey.autoTitleProjects) == nil || defaults.bool(forKey: DefaultsKey.autoTitleProjects)
+    }
+
     /// Full flow for a freshly imported project: gather the evidence, get a title in the background, rename if the project is still there and still carries its placeholder name. Fire-and-forget; the caller never waits on it and the project is fully usable meanwhile.
     @MainActor
     static func suggestAndApply(to document: Document, placeholderName: String) async {
-        guard UserDefaults.standard.object(forKey: DefaultsKey.autoTitleProjects) == nil || UserDefaults.standard.bool(forKey: DefaultsKey.autoTitleProjects) else { return }
+        guard isEnabled() else { return }
         guard let uuid = document.uuid, let context = document.modelContext else { return }
         let evidence = evidence(for: document)
 
@@ -253,5 +438,98 @@ nonisolated enum ProjectTitleSuggester {
         try? context.save()
         MultiScanShortcuts.updateAppShortcutParameters()
         logger.info("Auto-titled project as \(title, privacy: .private)")
+    }
+
+    // MARK: Suggestions while renaming
+
+    /// How many names are offered at most.
+    static let maximumSuggestions = 3
+
+    /// How long the suggestions may take. Someone is looking at an open text field; names that arrive a minute later are no use to them.
+    static let suggestionsDeadline: TimeInterval = 60
+
+    #if canImport(FoundationModels)
+    @Generable(description: "Names proposed for a scanned document")
+    struct TitleCandidates {
+        @Guide(description: "One to three different names for the document, the best first. Each is at most 60 characters and written in title case.", .count(1...3))
+        var titles: [String]
+    }
+    #endif
+
+    /// The names in an answer that can be offered: tidied, without repeats, without the name the project already has, at most `maximumSuggestions`. While the model is still writing (`isComplete` is `false`) its last name is left out — it may be half a name.
+    ///
+    /// A longer answer only ever adds to the end of this list, which is what lets the names be handed over one by one as they are finished.
+    static func suggestions(in titles: [String], isComplete: Bool, excluding currentName: String) -> [String] {
+        func key(_ name: String) -> String {
+            name.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+        }
+        var seen: Set<String> = [key(cleanTitle(currentName))]
+        var result: [String] = []
+        for raw in isComplete ? titles : Array(titles.dropLast()) {
+            let title = cleanTitle(raw)
+            guard !title.isEmpty, seen.insert(key(title)).inserted else { continue }
+            result.append(title)
+            if result.count == maximumSuggestions { break }
+        }
+        return result
+    }
+
+    /// Up to three names for the project the evidence was gathered from, each delivered as soon as the model has finished writing it. The stream just ends — with fewer names, or none — when the model isn't available, finds nothing to go on, fails, or runs past the deadline. Dropping the stream (the rename ended) stops the model.
+    static func titleSuggestions(from evidence: Evidence, excluding currentName: String, request: Request = .current(for: .renameSuggestions)) -> AsyncStream<String> {
+        titleSuggestions(excluding: currentName, request: request) { evidence }
+    }
+
+    /// The same, for evidence that still has to be gathered: `evidence` is asked for *after* the session has been made and the model told to load, so the gathering is the model's head start. This is the form to call when a name field opens.
+    static func titleSuggestions(excluding currentName: String, request: Request = .current(for: .renameSuggestions), evidence: @escaping @Sendable () async -> Evidence?) -> AsyncStream<String> {
+        AsyncStream { continuation in
+            let task = Task(priority: .userInitiated) {
+                await generateSuggestions(excluding: currentName, request: request, evidence: evidence) { continuation.yield($0) }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    /// The work behind `titleSuggestions`, on the cooperative pool like every other use of the model here.
+    @concurrent
+    private static func generateSuggestions(excluding currentName: String, request: Request, evidence: @escaping @Sendable () async -> Evidence?, deliver: @escaping @Sendable (String) -> Void) async {
+        #if canImport(FoundationModels)
+        guard isModelAvailable else { return }
+        do {
+            try await ModelTranscriber.withTimeout(suggestionsDeadline) {
+                // The session first: the model loads while the evidence is gathered and the dossier finished.
+                let (model, session) = warmedSession(for: request)
+                guard let evidence = await evidence() else { return }
+                let dossier = await completedDossier(from: evidence)
+                guard !dossier.isEmpty else { return }
+                try Task.checkCancellation()
+
+                let promptText = prompt(for: dossier, instruction: "\n" + request.closingInstruction)
+                let stream = session.streamResponse(
+                    generating: TitleCandidates.self,
+                    options: request.options.generationOptions,
+                    contextOptions: request.options.contextOptions(for: model, includesSchemaInPrompt: request.includesSchemaInPrompt)
+                ) {
+                    promptText
+                }
+
+                // Each snapshot is the whole answer so far. Every name but the one still being written is finished; the last one is finished when the stream is.
+                var answer: [String] = []
+                var delivered = 0
+                func deliverFinished(isComplete: Bool) {
+                    let finished = suggestions(in: answer, isComplete: isComplete, excluding: currentName)
+                    for title in finished.dropFirst(delivered) { deliver(title) }
+                    delivered = max(delivered, finished.count)
+                }
+                for try await snapshot in stream {
+                    answer = snapshot.content.titles ?? answer
+                    deliverFinished(isComplete: false)
+                }
+                deliverFinished(isComplete: true)
+            }
+        } catch {
+            logger.info("No more name suggestions: \(error.localizedDescription, privacy: .public)")
+        }
+        #endif
     }
 }

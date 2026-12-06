@@ -47,7 +47,10 @@ struct EngineChoiceSheet: View {
                 } header: {
                     Text("Model")
                 } footer: {
-                    Text("MultiScan will use it to read the pages you’re importing.")
+                    // A share-sheet import says which projects the model is for.
+                    if let subject = request.subject {
+                        Text(subject)
+                    }
                 }
 
                 #if DEBUG

@@ -89,6 +89,53 @@ nonisolated enum PlatformImage {
         }
     }
 
+    // MARK: - Capture date
+
+    /// When the picture was taken, from the file's own metadata: EXIF `DateTimeOriginal` (with its sub-seconds and UTC offset when the camera wrote them), else `DateTimeDigitized`, else TIFF `DateTime`. `nil` when the file says none of these. Reads the header only — nothing is decoded.
+    /// This is what orders photos picked from Photos: the private picker gives no library access, so the asset's creation date isn't available — but the file carries it.
+    static func captureDate(of data: Data) -> Date? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+            return nil
+        }
+        let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
+        let tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
+
+        let stamped: (stamp: String, subseconds: String?, offset: String?)? =
+            if let stamp = exif[kCGImagePropertyExifDateTimeOriginal] as? String {
+                (stamp, exif[kCGImagePropertyExifSubsecTimeOriginal] as? String, exif[kCGImagePropertyExifOffsetTimeOriginal] as? String)
+            } else if let stamp = exif[kCGImagePropertyExifDateTimeDigitized] as? String {
+                (stamp, exif[kCGImagePropertyExifSubsecTimeDigitized] as? String, exif[kCGImagePropertyExifOffsetTimeDigitized] as? String)
+            } else if let stamp = tiff[kCGImagePropertyTIFFDateTime] as? String {
+                (stamp, exif[kCGImagePropertyExifSubsecTime] as? String, exif[kCGImagePropertyExifOffsetTime] as? String)
+            } else {
+                nil
+            }
+        guard let stamped else { return nil }
+        return exifDate(stamped.stamp, subseconds: stamped.subseconds, offset: stamped.offset)
+    }
+
+    /// Parses an EXIF date ("2026:12:05 19:35:44"), its sub-second digits ("123" = 0.123 s), and its UTC offset ("-08:00"). Without an offset the time is local, as the camera wrote it.
+    static func exifDate(_ stamp: String, subseconds: String?, offset: String?) -> Date? {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        let trimmedStamp = stamp.trimmingCharacters(in: .whitespacesAndNewlines.union(.controlCharacters))
+        let date: Date?
+        if let offset = offset?.trimmingCharacters(in: .whitespacesAndNewlines.union(.controlCharacters)), !offset.isEmpty {
+            formatter.dateFormat = "yyyy:MM:dd HH:mm:ssxxx"
+            date = formatter.date(from: trimmedStamp + offset)
+        } else {
+            formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
+            formatter.timeZone = .current
+            date = formatter.date(from: trimmedStamp)
+        }
+        guard let date else { return nil }
+        let digits = subseconds?.filter(\.isWholeNumber) ?? ""
+        guard !digits.isEmpty, let fraction = Double("0." + digits) else { return date }
+        return date.addingTimeInterval(fraction)
+    }
+
     /// Convert SwiftUI Image.Orientation to CGImagePropertyOrientation
     private static func cgImagePropertyOrientation(from orientation: Image.Orientation) -> CGImagePropertyOrientation {
         switch orientation {

@@ -60,6 +60,8 @@ nonisolated enum OCRService {
         }
         layout.recognizedAtRotation = rotation == 0 ? nil : rotation
         let visionText = layout.transcript
+        // What the transcriber is handed: this bitmap as Vision read it.
+        let visionLayout = layout
 
         var text = visionText
         var richTextData: Data?
@@ -71,7 +73,7 @@ nonisolated enum OCRService {
         if let transcriber, configuration.usesTransformer, !hasNothingToRead {
             do {
                 let markdown = try await ModelTranscriber.withTimeout(configuration.transformerTimeout) {
-                    try await transcriber.transcribe(image, orientation: .up, prompt: configuration.transcriptionPrompt, visionTranscript: visionText)
+                    try await transcriber.transcribe(image, orientation: .up, prompt: configuration.transcriptionPrompt, layout: visionLayout)
                 }
                 let attributed = MarkdownTranscriptConverter.attributedString(fromMarkdown: ModelTranscriber.cleanedTranscript(markdown))
                 if attributed.length > 0 {

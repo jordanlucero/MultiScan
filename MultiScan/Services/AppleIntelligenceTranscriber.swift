@@ -5,27 +5,34 @@
 //  The **Quality** OCR engine: the system's on-device language model (Foundation Models' `SystemLanguageModel`), which takes images as of the 27 releases. It is `OCREngineKind.appleIntelligence`, offered in every build, and what a device uses by default where Apple Intelligence can run.
 //
 //  ## It reads the page from the picture
-//  The model is given the page image and the transcription prompt, and writes the page as markdown — its own reading of the characters, and the structure with it (headings, paragraphs, lists, tables). Vision's transcript is not shown to it.
+//  The model is given the page and the transcription prompt, and writes the page as markdown — its own reading of the characters, and the structure with it (headings, paragraphs, lists, tables). Vision's transcript is not shown to it.
 //
-//  Vision still decides one thing: **a page Vision found no text on is not sent** (`skipsPagesWithoutVisionText`). Shown a blank page, the model answers `[Illustration]` (macOS 27.3), and the blank back of every single-sided sheet would come in as a page of text instead of "No Text".
+//  Vision still decides two things:
+//  - **A page Vision found no text on is not sent** (`skipsPagesWithoutVisionText`). Shown a blank page, the model answers `[Illustration]` (macOS 27.3), and the blank back of every single-sided sheet would come in as a page of text instead of "No Text".
+//  - **Whether the answer can be the page**: one that is a fraction of the length of Vision's reading is dropped (`isPlausiblyComplete`).
 //
-//  ## How well it reads — two observations that disagree
-//  - **On the developer's iPhone, reading from the picture alone is good.** That is why it is the default.
-//  - **On a Mac (macOS 27.3) it misread.** An image costs the model about 170 tokens whatever its size or format (a synthetic bitmap and the same page decoded from a JPEG gave identical answers), i.e. it sees the page small. A 110-word page at 40 pt came back with 7 words wrong, names above all ("Tobias Crane" → "Tracene Crome", "Port Ellery" → "Port Lilyby"); a 250-word page with 69 wrong; an ordinary 300-word page sent it into a loop that ran 170 s until the context window was full. Nothing in MultiScan's handling of the image explained the difference from the phone; the two may simply not run the same model. Worth measuring again on the Mac before the Mac build ships Quality as its default.
+//  ## The picture: two ways, one of them on trial
+//  The documented way is one `Attachment` of the scan: "the framework performs the necessary scaling". Measured on macOS 27.3 with AFM 3 Core Advanced, that reads badly — a page of ordinary print came back a quarter wrong, a denser one looped — because of how the framework scales a large image, not because of the model: the same pages prepared by MultiScan came back with 4 words wrong of 270, 6 of 575, 2 of 575 in two columns. (This is the "Mac misreads, iPhone doesn't" these notes used to record with no explanation.)
+//
+//  **So the preparation is in, behind a Debug switch that is on — and it is a workaround, kept apart to be deleted** (`AppleIntelligencePageOptions.plansPictures`; everything it needs is in `PageImagePlanner.swift`, which says what to remove). It second-guesses the framework with numbers measured from outside, on one model. The day one `Attachment` of the scan reads as well — a later OS, or the same measurement on other devices showing the problem is narrower than it looked — the switch goes off, and then the code. With the switch off this file does only what the API documents.
 //
 //  ## What keeps a bad answer out of a page
 //  Each of these ends in a thrown error, and `OCRService.recognize` then keeps Vision's text and records why in `Page.ocrEngine`:
 //  - **Loops**: the answer is streamed; `ModelTranscriber.endsInRepetitionLoop` watches its tail and stops a model that is repeating itself where it stands, instead of at the context window minutes later.
 //  - **Runaways**: an answer longer than any page holds (`maximumAnswerBytes`) is stopped too.
 //  - **A cut-off answer** (the Debug answer limit, or the context window) is never stored.
-//  - **Guardrails**: the session uses `.permissiveContentTransformations` — this is a transformation of the user's own content, which is what that setting is for — and a page the model still won't take is `declined`.
+//  - **Guardrails and refusals**: the session uses `.permissiveContentTransformations` — this is a transformation of the user's own content, which is what that setting is for. In that mode a page the model won't take doesn't throw; the refusal *is* the answer ("Sorry, I can't help with that."). So does a model that stops after a paragraph. Both are far shorter than the page: `incompleteTranscript`. With the default guardrails (a Debug option) a refusal throws and is `declined`.
+//  - **A language the model doesn't support**: `unsupportedLanguage`.
 //  There is **no check of the words** in this mode: nothing says what the page should have said. (The hybrid below had one.)
 //
 //  ## The hybrid, kept as a fallback — consider removing
-//  The first version gave the model Vision's transcript along with the picture: Vision supplied the words, the model the layout, and `isFaithful` threw away an answer that strayed from Vision's text. It was built because of the Mac measurements above, and on that Mac it works (0 of 308 words different, 7 s a page) — at the price of inheriting every one of Vision's misreadings. It is no longer what runs: `AppleIntelligenceOptions.usesVisionText` (a Debug option, off) turns it on. Everything that exists only for it is in the extension at the bottom of this file, marked. **If picture-only reading holds up on the Mac as well, delete that extension, the option, and the two `if let visionText` branches in `transcribe`.**
+//  The first version gave the model Vision's transcript along with the picture: Vision supplied the words, the model the layout, and `isFaithful` threw away an answer that strayed from Vision's text. It was built because of the misreadings above, before their cause was known, and it inherits every one of Vision's own. It is no longer what runs: `AppleIntelligencePageOptions.usesVisionText` (a Debug option, off) turns it on. Everything that exists only for it is in the extension at the bottom of this file, marked. **To remove: that extension, the option, and the `if let visionText` branches in `read`.**
+//
+//  ## Sessions
+//  A fresh `LanguageModelSession` per page: pages have nothing to say to each other, and each gets the whole context window. The instructions are the same from page to page (the picture planner adds one sentence at their end), so whatever the system caches of a session's opening stays valid.
 //
 //  ## Runtime options (a Debug feature)
-//  `AppleIntelligenceOptions` is what the system lets an app say about a request — sampling, temperature, a limit on the answer, guardrails, and how hard to think where the model can — plus the hybrid's switch. Release builds always read with `.standard`.
+//  `AppleIntelligenceOptions` (how the request is run) and `AppleIntelligencePageOptions` (the two switches for the code on trial: the picture planner, on; the hybrid, off) — `AppleIntelligenceOptions.swift`. Release builds always read with the standard ones.
 //
 //  `#if canImport(FoundationModels)` guards the model code, like `ProjectTitleSuggester`.
 //
@@ -38,91 +45,11 @@ import os
 import FoundationModels
 #endif
 
-/// How the system model is run for a page. **A Debug feature**: `OCREngineSettings.appleIntelligenceDebugOptions` edits it, and only a Debug build's imports get anything but `standard`.
-nonisolated struct AppleIntelligenceOptions: Equatable, Sendable, Codable {
-    /// How the next token is chosen.
-    enum Sampling: String, CaseIterable, Sendable, Codable {
-        /// Always the likeliest token: the same answer every time. What a transcription wants.
-        case greedy
-        /// Whatever the system does when nothing is said.
-        case systemDefault
-        /// At random among the `topK` likeliest tokens.
-        case topK
-        /// At random among the likeliest tokens that together reach `probabilityThreshold`.
-        case probabilityThreshold
-
-        var label: LocalizedStringResource {
-            switch self {
-            case .greedy: "Greedy"
-            case .systemDefault: "System default"
-            case .topK: "Random, top K"
-            case .probabilityThreshold: "Random, probability threshold"
-            }
-        }
-    }
-
-    enum Guardrails: String, CaseIterable, Sendable, Codable {
-        /// `.permissiveContentTransformations`: for putting the user's own content into another form.
-        case permissiveTransformations
-        /// The system's default guardrails.
-        case systemDefault
-
-        var label: LocalizedStringResource {
-            switch self {
-            case .permissiveTransformations: "Permissive"
-            case .systemDefault: "System default"
-            }
-        }
-    }
-
-    /// How hard the model thinks before it answers. Only a model with the reasoning capability can be asked to (`AppleIntelligenceTranscriber.supportsReasoning`).
-    enum Reasoning: String, CaseIterable, Sendable, Codable {
-        case off, light, moderate, deep
-
-        var label: LocalizedStringResource {
-            switch self {
-            case .off: "Off"
-            case .light: "Light"
-            case .moderate: "Moderate"
-            case .deep: "Deep"
-            }
-        }
-    }
-
-    var sampling = Sampling.greedy
-    var topK = 40
-    var probabilityThreshold = 0.9
-    /// `nil` = the system's.
-    var temperature: Double?
-    /// The most tokens an answer may run to; `nil` = no limit but the context window. An answer that reaches it is dropped, not stored cut off.
-    var maximumResponseTokens: Int?
-    var guardrails = Guardrails.permissiveTransformations
-    var reasoning = Reasoning.off
-    /// **The hybrid fallback — consider removing** (see the file comment). Off: the model reads the page from the picture alone. On: it is also given Vision's transcript, takes the words from it, and its answer is checked against it.
-    var usesVisionText = false
-
-    /// What every Release build reads with, and what a Debug build starts from.
-    static let standard = AppleIntelligenceOptions()
-
-    init() {}
-
-    /// Lenient: a stored value from a build with other options (one more, one fewer, one renamed) keeps what it has in common with this one instead of being thrown away whole.
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        let standard = AppleIntelligenceOptions()
-        sampling = (try? container.decodeIfPresent(Sampling.self, forKey: .sampling)) ?? standard.sampling
-        topK = (try? container.decodeIfPresent(Int.self, forKey: .topK)) ?? standard.topK
-        probabilityThreshold = (try? container.decodeIfPresent(Double.self, forKey: .probabilityThreshold)) ?? standard.probabilityThreshold
-        temperature = (try? container.decodeIfPresent(Double.self, forKey: .temperature)) ?? nil
-        maximumResponseTokens = (try? container.decodeIfPresent(Int.self, forKey: .maximumResponseTokens)) ?? nil
-        guardrails = (try? container.decodeIfPresent(Guardrails.self, forKey: .guardrails)) ?? standard.guardrails
-        reasoning = (try? container.decodeIfPresent(Reasoning.self, forKey: .reasoning)) ?? standard.reasoning
-        usesVisionText = (try? container.decodeIfPresent(Bool.self, forKey: .usesVisionText)) ?? standard.usesVisionText
-    }
-}
-
 nonisolated struct AppleIntelligenceTranscriber: PageTranscribing {
+    /// How the request is run.
     var options = AppleIntelligenceOptions.standard
+    /// What the request is made of.
+    var page = AppleIntelligencePageOptions.standard
 
     /// `Page.ocrEngine` doesn't use it (`OCREngineKind.appleIntelligenceProvenance` has no model name: there is one system model).
     var modelName: String { "system" }
@@ -131,49 +58,49 @@ nonisolated struct AppleIntelligenceTranscriber: PageTranscribing {
     var skipsPagesWithoutVisionText: Bool { true }
 
     /// The system model's context window in tokens, for showing; `nil` where there is no system model.
-    static var contextSize: Int? {
-        #if canImport(FoundationModels)
-        isAvailable ? SystemLanguageModel.default.contextSize : nil
-        #else
-        nil
-        #endif
-    }
+    static var contextSize: Int? { AppleIntelligence.contextSize }
 
     /// Whether the system model can be asked to think before answering.
-    static var supportsReasoning: Bool {
-        #if canImport(FoundationModels)
-        isAvailable && SystemLanguageModel.default.capabilities.contains(.reasoning)
-        #else
-        false
-        #endif
-    }
+    static var supportsReasoning: Bool { AppleIntelligence.supportsReasoning }
 
-    /// Whether Apple Intelligence can read pages here, now: the device supports it, it is turned on, its model is on the device (`ProjectTitleSuggester.isModelAvailable`, the check the automatic titles have always used), and that model takes images.
-    static var isAvailable: Bool {
-        #if canImport(FoundationModels)
-        ProjectTitleSuggester.isModelAvailable && SystemLanguageModel.default.capabilities.contains(.vision)
-        #else
-        false
-        #endif
-    }
+    /// Whether Apple Intelligence can read pages here, now: the device supports it, it is turned on, its model is on the device, and that model takes images.
+    static var isAvailable: Bool { AppleIntelligence.readsImages }
 
     /// The longest answer that can still be a page — more than any page holds. Beyond it the model is writing something else, and is stopped.
     static let maximumAnswerBytes = 48_000
 
+    /// One page as the model read it, with what it took — for the log, the tests and the playgrounds.
+    struct Reading: Sendable {
+        var text: String
+        /// PICTURE PLANNER (consider removing): the pictures the page was sent as, in pixels, in order. Empty: the scan as it is.
+        var pictureSizes: [CGSize] = []
+        var inputTokens = 0
+        /// Of `inputTokens`, how many the system had ready from an earlier request.
+        var cachedInputTokens = 0
+        var outputTokens = 0
+        var seconds = 0.0
+    }
+
     // MARK: Transcribing
 
     func transcribe(_ image: CGImage, orientation: CGImagePropertyOrientation, prompt: String) async throws -> String {
-        try await transcribe(image, orientation: orientation, prompt: prompt, visionTranscript: "")
+        try await read(image, orientation: orientation, prompt: prompt, layout: nil).text
     }
 
-    func transcribe(_ image: CGImage, orientation: CGImagePropertyOrientation, prompt: String, visionTranscript: String) async throws -> String {
+    func transcribe(_ image: CGImage, orientation: CGImagePropertyOrientation, prompt: String, layout: VisionDocumentLayout) async throws -> String {
+        try await read(image, orientation: orientation, prompt: prompt, layout: layout).text
+    }
+
+    /// Reads one page. `layout` is what Vision made of the same bitmap; without it the page goes as one picture and nothing is checked against Vision's reading.
+    func read(_ image: CGImage, orientation: CGImagePropertyOrientation, prompt: String, layout: VisionDocumentLayout?) async throws -> Reading {
+        let visionTranscript = (layout?.transcript ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         // HYBRID FALLBACK (consider removing): `nil` is the way it works now — the picture alone. With the Debug option on, Vision's text goes along and the answer is held to it.
-        let visionText: String? = options.usesVisionText ? visionTranscript.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+        let visionText: String? = page.usesVisionText ? visionTranscript : nil
         if let visionText, visionText.isEmpty { throw ModelTranscriptionError.emptyTranscript }
 
         #if canImport(FoundationModels)
         // Putting a scan's text into another form is a transformation of the user's own content; the default guardrails are for prompts a person types.
-        let model = SystemLanguageModel(guardrails: options.guardrails == .permissiveTransformations ? .permissiveContentTransformations : .default)
+        let model = options.makeModel()
         guard case .available = model.availability else { throw ModelTranscriptionError.appleIntelligenceUnavailable }
 
         var instructions = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -185,6 +112,15 @@ nonisolated struct AppleIntelligenceTranscriber: PageTranscribing {
             try await Self.checkHybridLength(of: visionText, instructions: instructions, model: model)
         }
 
+        // PICTURE PLANNER (consider removing): with the Debug switch on, the page goes as pictures MultiScan prepares from Vision's layout. `nil` — the switch is off, or the model's tiles couldn't be measured — is the plain way: the scan as it is.
+        let pictures = page.plansPictures
+            ? await plannedPictures(of: image, orientation: orientation, layout: layout, model: model, instructions: instructions, visionTranscript: visionTranscript)
+            : nil
+        if let pictures, pictures.count > 1 {
+            // Last, so the instructions open the same way for every page.
+            instructions += "\n" + Self.partsGuidance(count: pictures.count)
+        }
+
         // A fresh session per page: no conversation to carry, and the whole context window for this page.
         let session = LanguageModelSession(model: model, instructions: instructions)
         let started = ContinuousClock.now
@@ -194,9 +130,14 @@ nonisolated struct AppleIntelligenceTranscriber: PageTranscribing {
 
         do {
             // Streamed, so an answer that has gone wrong can be stopped where it stands: leaving the loop ends the stream, and with it the generation.
-            let stream = session.streamResponse(options: generationOptions, contextOptions: contextOptions(for: model)) {
-                // Foundation Models applies the orientation before the model sees the pixels.
-                Attachment(image, orientation: orientation)
+            let stream = session.streamResponse(options: options.generationOptions, contextOptions: options.contextOptions(for: model)) {
+                if let pictures {
+                    // PICTURE PLANNER (consider removing).
+                    for picture in pictures { Attachment(picture) }
+                } else {
+                    // The scan as it is: Foundation Models scales it, and applies the orientation, before the model sees the pixels.
+                    Attachment(image, orientation: orientation)
+                }
                 if let visionText {
                     // HYBRID FALLBACK (consider removing).
                     Self.hybridRequest(for: visionText)
@@ -223,13 +164,21 @@ nonisolated struct AppleIntelligenceTranscriber: PageTranscribing {
                 throw ModelTranscriptionError.pageTooLong
             case .guardrailViolation, .refusal:
                 throw ModelTranscriptionError.declined
+            case .unsupportedLanguageOrLocale:
+                throw ModelTranscriptionError.unsupportedLanguage
             default:
                 throw error
             }
         }
 
-        let seconds = (ContinuousClock.now - started) / .seconds(1)
-        ModelTranscriber.logger.info("Apple Intelligence: page answered in \(seconds, format: .fixed(precision: 1)) s — prompt \(usage?.input.totalTokenCount ?? -1) tokens, answer \(usage?.output.totalTokenCount ?? -1)")
+        var reading = Reading(text: "")
+        // PICTURE PLANNER (consider removing).
+        reading.pictureSizes = (pictures ?? []).map { CGSize(width: $0.width, height: $0.height) }
+        reading.seconds = (ContinuousClock.now - started) / .seconds(1)
+        reading.inputTokens = usage?.input.totalTokenCount ?? 0
+        reading.cachedInputTokens = usage?.input.cachedTokenCount ?? 0
+        reading.outputTokens = usage?.output.totalTokenCount ?? 0
+        ModelTranscriber.logger.info("Apple Intelligence (\(model.variant.displayName, privacy: .public)): page answered in \(reading.seconds, format: .fixed(precision: 1)) s — \(pictures?.count ?? 0) prepared pictures, prompt \(reading.inputTokens) tokens (\(reading.cachedInputTokens) cached), answer \(reading.outputTokens)")
 
         // An answer that used up its allowance was cut off there. Half a page that looks whole is never stored.
         if let maximum = options.maximumResponseTokens, let written = usage?.output.totalTokenCount, written >= maximum {
@@ -243,47 +192,34 @@ nonisolated struct AppleIntelligenceTranscriber: PageTranscribing {
             ModelTranscriber.logger.notice("Apple Intelligence: the answer strayed from the page's text and was dropped")
             throw ModelTranscriptionError.unfaithfulTranscript
         }
-        return text
+        // A refusal that came as text, or a page abandoned after its first paragraph.
+        guard Self.isPlausiblyComplete(text, comparedTo: visionTranscript) else {
+            ModelTranscriber.logger.notice("Apple Intelligence: the answer is far shorter than the page and was dropped")
+            throw ModelTranscriptionError.incompleteTranscript
+        }
+        reading.text = text
+        return reading
         #else
         throw ModelTranscriptionError.appleIntelligenceUnavailable
         #endif
     }
 
-    #if canImport(FoundationModels)
-    /// The request's options, from `options`.
-    private var generationOptions: GenerationOptions {
-        let sampling: GenerationOptions.SamplingMode? = switch options.sampling {
-        case .greedy: .greedy
-        case .systemDefault: nil
-        case .topK: .random(top: max(1, options.topK))
-        case .probabilityThreshold: .random(probabilityThreshold: min(max(options.probabilityThreshold, 0), 1))
-        }
-        return GenerationOptions(
-            samplingMode: sampling,
-            temperature: options.temperature.map { max(0, $0) },
-            maximumResponseTokens: options.maximumResponseTokens.map { max(1, $0) }
-        )
+    /// Whether `answer` is long enough to be the page Vision read: at least `minimumShare` of its letters and digits. Says nothing about a page with little on it (under `minimumLength` characters) — a title page's answer may honestly be three words.
+    ///
+    /// Not a check of the words. It catches the two answers that are plainly not the page: a refusal written out as text (permissive guardrails don't throw one), and a page abandoned after a few lines.
+    static func isPlausiblyComplete(_ answer: String, comparedTo visionTranscript: String, minimumShare: Double = 0.4, minimumLength: Int = 200) -> Bool {
+        func length(_ text: String) -> Int { text.count(where: { $0.isLetter || $0.isNumber }) }
+        let expected = length(visionTranscript)
+        guard expected >= minimumLength else { return true }
+        return Double(length(answer)) >= Double(expected) * minimumShare
     }
-
-    /// How hard to think — said only to a model that can; one that can't refuses the request.
-    private func contextOptions(for model: SystemLanguageModel) -> ContextOptions {
-        guard model.capabilities.contains(.reasoning) else { return ContextOptions() }
-        let level: ContextOptions.ReasoningLevel? = switch options.reasoning {
-        case .off: nil
-        case .light: .light
-        case .moderate: .moderate
-        case .deep: .deep
-        }
-        return ContextOptions(reasoningLevel: level)
-    }
-    #endif
 }
 
 // MARK: - Hybrid fallback — CONSIDER REMOVING
 //
-// Everything in this extension exists only for the hybrid (`AppleIntelligenceOptions.usesVisionText`, a Debug option that is off): the model given Vision's transcript beside the picture, and its answer checked against that transcript. It is not what runs by default any more — see the file comment for why it was built and why it was set aside. Kept for now so the two ways of reading can still be compared on a device where the picture alone falls short.
+// Everything in this extension exists only for the hybrid (`AppleIntelligencePageOptions.usesVisionText`, a Debug option that is off): the model given Vision's transcript beside the picture, and its answer checked against that transcript. It is not what runs by default any more — see the file comment for why it was built and why it was set aside. Kept for now so the two ways of reading can still be compared on a device where the picture alone falls short.
 //
-// To remove: this extension; `usesVisionText`; the branches marked "HYBRID FALLBACK" in `transcribe`; `ModelTranscriptionError.unfaithfulTranscript` (`.pageTooLong` stays — the context window running out still maps to it); the hybrid's toggle in `EngineRuntimeOptions.swift`; and the hybrid's tests in `AppleIntelligenceTests`.
+// To remove: this extension; `usesVisionText`; the branches marked "HYBRID FALLBACK" in `read` and `pictures`; `ModelTranscriptionError.unfaithfulTranscript` (`.pageTooLong` stays — the context window running out still maps to it); the hybrid's toggle in `EngineRuntimeOptions.swift`; and the hybrid's tests in `AppleIntelligenceTests`.
 
 nonisolated extension AppleIntelligenceTranscriber {
 
@@ -357,7 +293,7 @@ nonisolated extension AppleIntelligenceTranscriber {
     }
 
     #if canImport(FoundationModels)
-    /// What an image costs the system model, generously (about 170 tokens were measured, whatever the image's size). *Consider removing with the hybrid.*
+    /// What the page's pictures cost the system model, as this early check assumes it: generously for one picture (195 tokens at most on AFM 3 Core Advanced). A page sent in several (the picture planner) costs more; that code counts them for real and gives way to the window. *Consider removing with the hybrid.*
     static let imageTokenAllowance = 320
 
     /// The context a page needs in the hybrid: the instructions, the image, the page's text as input, and the same text again — with room for markdown — as the answer. *Consider removing with the hybrid.*

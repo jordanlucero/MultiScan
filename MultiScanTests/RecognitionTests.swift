@@ -453,4 +453,60 @@ struct RecognitionTests {
         #expect(recognized.ocrEngine.hasPrefix("vision(fallback:"))
         #expect(recognized.visionLayoutData != nil)
     }
+
+    // MARK: Deadlines and the circuit breaker
+
+    /// Accepts the page and never answers — a server that takes the connection and then says nothing.
+    private struct SilentTranscriber: PageTranscribing {
+        let counter: Counter
+        var modelName: String { "silent" }
+        func transcribe(_ image: CGImage, orientation: CGImagePropertyOrientation, prompt: String) async throws -> String {
+            await counter.increment()
+            try await Task.sleep(for: .seconds(120))
+            return "never"
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func pagesThatRunIntoTheDeadlineOpenTheBreaker() async throws {
+        var configuration = OCREngineConfiguration.default
+        configuration.kind = .modelServer
+        configuration.transformerTimeout = 0.2
+        let counter = Counter()
+        let guarded = GuardedTranscriber(SilentTranscriber(counter: counter))
+        let image = Fixtures.scanImage(width: 64, height: 64, columns: [])
+        // A layout Vision "already produced", so only the model is being timed.
+        let layout = VisionDocumentLayout(imageWidth: 64, imageHeight: 64, transcript: "vision text", title: nil, paragraphs: [], tables: [], lists: [], languages: [])
+
+        for _ in 0..<5 {
+            let recognized = try await OCRService.recognize(image, layout: layout, fileName: "page.jpg", configuration: configuration, transcriber: guarded)
+            #expect(recognized.text == "vision text")
+            #expect(recognized.ocrEngine.hasPrefix("vision(fallback:"))
+        }
+        // Three pages waited out the deadline; the other two never reached the server.
+        #expect(await counter.value == GuardedTranscriber.failureLimit)
+        #expect(guarded.isSuspended)
+    }
+
+    @Test func aResponseThatIsNeitherAStreamNorADocumentIsNotBufferedWithoutLimit() async throws {
+        // No events, no JSON, no end in sight: given up on at the limit, not held until the page's deadline.
+        let noise = String(repeating: "x", count: 5000)
+        await #expect(throws: ModelTranscriptionError.self) {
+            _ = try await ModelServerTranscriber.collect(stream(noise), contentType: "text/plain", maximumBufferedBytes: 1024)
+        }
+        // One endless line inside a stream is bounded the same way.
+        let runaway = #"data: {"choices":[{"delta":{"content":"ok"}}]}"# + "\n\n" + noise
+        await #expect(throws: ModelTranscriptionError.self) {
+            _ = try await ModelServerTranscriber.collect(stream(runaway), contentType: "text/event-stream", maximumBufferedBytes: 1024)
+        }
+        // An ordinary stream longer than the limit is fine: nothing of it is kept once it is known to be one.
+        var events = ""
+        for index in 0..<200 {
+            events += #"data: {"choices":[{"delta":{"content":"word\#(index) "}}]}"# + "\n\n"
+        }
+        events += "data: [DONE]\n"
+        let completion = try await ModelServerTranscriber.collect(stream(events), contentType: "text/event-stream", maximumBufferedBytes: 1024)
+        #expect(completion.text.hasPrefix("word0 word1 "))
+        #expect(completion.text.contains("word199"))
+    }
 }

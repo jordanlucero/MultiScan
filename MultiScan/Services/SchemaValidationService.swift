@@ -23,6 +23,7 @@
 
 import Foundation
 import SwiftData
+import CoreData
 
 // MARK: - Validation Service
 
@@ -56,14 +57,29 @@ enum SchemaValidationService {
         defaults.set(SchemaVersioning.currentVersion, forKey: SchemaVersioning.userDefaultsKey)
     }
 
+    /// Records that the store holds data from schema `version`, found after loading (it arrived over iCloud). Raises the pre-load gate so the next launch stops *before* opening the store. Like `recordSuccessfulLoad`, it only ever raises.
+    static func recordNewerVersion(_ version: Int, defaults: UserDefaults = .standard) {
+        guard version > defaults.integer(forKey: SchemaVersioning.userDefaultsKey) else { return }
+        defaults.set(version, forKey: SchemaVersioning.userDefaultsKey)
+    }
+
     // MARK: - Post-Load Validation
 
     /// Validates the container after successful load.
     ///
     /// Checks SchemaMetadata (if present) and runs integrity validation.
     /// Returns the issues found; minor ones are auto-fixed by `attemptSelfHeal`.
-    static func validatePostLoad(context: ModelContext) async -> [IntegrityIssue] {
-        await checkSchemaMetadata(context: context) + validateAllDocuments(context: context)
+    /// - Parameters:
+    ///   - syncEnabled: whether iCloud sync is on (the default reads the setting). With sync on, numbering repairs wait — see `mayHeal`.
+    ///   - defaults: where the "first seen wrong" notes are kept, and where `CloudSyncMonitor` records the last finished download; tests pass their own suite.
+    ///   - now: the moment of the check; tests pass later ones to let time go by.
+    static func validatePostLoad(
+        context: ModelContext,
+        syncEnabled: Bool = SchemaVersioning.isICloudSyncEnabled,
+        defaults: UserDefaults = .standard,
+        now: Date = Date()
+    ) async -> [IntegrityIssue] {
+        await checkSchemaMetadata(context: context) + validateAllDocuments(context: context, syncEnabled: syncEnabled, defaults: defaults, now: now)
     }
 
     /// Checks or creates SchemaMetadata for this device, returns any version-related issues.
@@ -108,7 +124,9 @@ enum SchemaValidationService {
     // MARK: - Integrity Validation
 
     /// Validates all documents in the database.
-    private static func validateAllDocuments(context: ModelContext) async -> [IntegrityIssue] {
+    ///
+    /// ⚠️ **With iCloud sync on, a project's issues are only reported — and so only repaired — once they are known not to be a download in progress** (`mayHeal`). CloudKit delivers a project's pages a batch at a time and in no particular order, so a project that is still arriving has "gaps" in its page numbers and fewer pages than `totalPages`: exactly what a damaged one looks like. Renumbering it would write new page numbers that sync back to the device that has the whole project, where they collide with the real ones and scramble the page order for good. Same reasoning as the orphan-page quarantine below.
+    private static func validateAllDocuments(context: ModelContext, syncEnabled: Bool, defaults: UserDefaults, now: Date) async -> [IntegrityIssue] {
         var issues: [IntegrityIssue] = []
 
         let descriptor = FetchDescriptor<Document>()
@@ -116,23 +134,58 @@ enum SchemaValidationService {
             return issues
         }
 
+        let noted = defaults.data(forKey: documentQuarantineKey)
+            .flatMap { try? JSONDecoder().decode([String: QuarantineNote].self, from: $0) } ?? [:]
+        // Only projects that are still waiting are carried over: a note for one that is fine again, was repaired, or is gone must not count toward a later deadline.
+        var stillWaiting: [String: QuarantineNote] = [:]
+        let lastCloudImport = defaults.object(forKey: CloudSyncMonitor.lastSuccessfulImportKey) as? Date
+
         for document in documents {
-            let documentIssues = validateDocument(document)
+            // The interface gets a turn between projects (this is the main actor, just after launch) — so a project can be deleted before its turn comes, and a deleted model must not be read.
+            await Task.yield()
+            guard document.modelContext != nil, !document.isDeleted else { continue }
+
+            // Held for the whole look at this project, so that everything below reads the pages' small columns and not their whole rows — see `Document.lightweightPages()`.
+            let pages = document.lightweightPages()
+            let documentIssues = validateDocument(document, pages: pages)
+            guard !documentIssues.isEmpty else { continue }
+
+            if syncEnabled {
+                // The note needs a key that survives relaunch. A project without a uuid gets one from the backfill that follows this pass, and is looked at again at the next launch.
+                guard let key = document.uuid?.uuidString else { continue }
+                let isAwaiting = document.isAwaitingCloudData
+                let pageCount = pages.count
+                // The clock runs only while nothing about the project moves. A page arriving, or the project becoming complete, starts it over: that is a download making progress, not a project that is stuck.
+                var note = noted[key]
+                if note?.isAwaiting != isAwaiting || note?.pageCount != pageCount { note = nil }
+
+                guard mayHeal(isAwaitingCloudData: isAwaiting, firstFlagged: note?.since, lastCloudImport: lastCloudImport, now: now, syncEnabled: true) else {
+                    stillWaiting[key] = note ?? QuarantineNote(since: now, pageCount: pageCount, isAwaiting: isAwaiting)
+                    continue
+                }
+            }
             issues.append(contentsOf: documentIssues)
         }
 
+        if stillWaiting.isEmpty {
+            defaults.removeObject(forKey: documentQuarantineKey)
+        } else {
+            defaults.set(try? JSONEncoder().encode(stillWaiting), forKey: documentQuarantineKey)
+        }
+
         // Check for orphan pages (pages with no document)
-        let orphanIssues = await checkForOrphanPages(context: context)
+        let orphanIssues = await checkForOrphanPages(context: context, defaults: defaults)
         issues.append(contentsOf: orphanIssues)
 
         return issues
     }
 
     /// Validates a single document's integrity.
-    static func validateDocument(_ document: Document) -> [IntegrityIssue] {
+    /// - Parameter pages: the project's pages when the caller already has them; only their page numbers are read.
+    static func validateDocument(_ document: Document, pages: [Page]? = nil) -> [IntegrityIssue] {
         var issues: [IntegrityIssue] = []
 
-        let pages = document.unwrappedPages
+        let pages = pages ?? document.lightweightPages()
         let actualCount = pages.count
 
         // Check totalPages matches actual count
@@ -161,21 +214,56 @@ enum SchemaValidationService {
         return issues
     }
 
+    /// UserDefaults key holding the JSON-encoded `[document uuid string: QuarantineNote]`.
+    static let documentQuarantineKey = "multiScanDocumentIntegrityQuarantine"
+
+    /// What is remembered, between launches, about a project whose page numbers or page count looked wrong and wasn't repaired yet.
+    struct QuarantineNote: Codable, Equatable {
+        /// When it was first seen in this state.
+        var since: Date
+        /// How many of its pages were here then.
+        var pageCount: Int
+        /// Whether it looked like a download in progress (as opposed to complete but misnumbered).
+        var isAwaiting: Bool
+    }
+
+    /// How long a project may sit incomplete, without a single page arriving, before it is taken for what is there rather than for a download.
+    private static let stalledDownloadWindow: TimeInterval = 7 * 24 * 60 * 60
+
+    /// Whether a project whose page numbers or page count look wrong may be repaired now. `firstFlagged` is when it was first seen in its present state (same pages, still arriving or not) — `nil` the first time.
+    ///
+    /// - **Sync off**: always. Nothing else writes the store, so what is there is what there is.
+    /// - **Sync on, the project is complete**: once it has stayed wrong for the quarantine window **and iCloud has finished a download on this device since it was first seen wrong**. A reorder or a deletion made on another device arrives as several record changes, and a launch that lands between them sees duplicate or missing numbers that the next changes put right — but only if they get the chance: this check runs at launch, before that session's download, so a day on the clock alone says nothing about whether the rest ever had the opportunity to arrive. Failing a download, a week (a device where sync is switched on but never runs — nobody signed in — has no half-delivered changes to wait for).
+    /// - **Sync on, the project is still arriving** (fewer pages here than it says it has, or a separated page without its scan): it isn't damaged, it is incomplete — so not while it could still be a download. It stops being one when a week has gone by without a page arriving *and* iCloud has finished a download on this device at least a day into that week (`lastCloudImport`, recorded by `CloudSyncMonitor`): sync was working, and the pages still didn't come. A device that was simply offline has no such download to show, and its project is left alone. Without this, a project that had really lost pages would say "still downloading" forever.
+    static func mayHeal(
+        isAwaitingCloudData: Bool,
+        firstFlagged: Date?,
+        lastCloudImport: Date? = nil,
+        now: Date = Date(),
+        syncEnabled: Bool
+    ) -> Bool {
+        guard syncEnabled else { return true }
+        guard let firstFlagged else { return false }
+        let waited = now.timeIntervalSince(firstFlagged)
+        guard isAwaitingCloudData else {
+            guard waited >= orphanQuarantineWindow else { return false }
+            if let lastCloudImport, lastCloudImport > firstFlagged { return true }
+            return waited >= stalledDownloadWindow
+        }
+        guard waited >= stalledDownloadWindow, let lastCloudImport else { return false }
+        return lastCloudImport.timeIntervalSince(firstFlagged) >= orphanQuarantineWindow
+    }
+
     /// Checks for pages that have no associated document.
     ///
     /// Reporting an orphan does **not** mean it's safe to delete — see `deleteQuarantinedOrphanPages(context:)` for why.
-    private static func checkForOrphanPages(context: ModelContext) async -> [IntegrityIssue] {
+    private static func checkForOrphanPages(context: ModelContext, defaults: UserDefaults) async -> [IntegrityIssue] {
         var issues: [IntegrityIssue] = []
 
-        let descriptor = FetchDescriptor<Page>()
-        guard let allPages = try? context.fetch(descriptor) else {
-            return issues
-        }
-
-        let orphans = allPages.filter { $0.document == nil }
+        let orphans = orphanPages(in: context)
         if orphans.isEmpty {
             // Nothing orphaned right now, so drop every quarantine record. Without this, a page that was briefly orphaned during one launch's sync would keep its first-seen date and, if it ever looked orphaned again past the window, be deleted on sight — the exact accumulation the grace period exists to prevent. The heal pass below only runs when an orphan issue is reported, so this is the only place that can clear it.
-            UserDefaults.standard.removeObject(forKey: orphanQuarantineKey)
+            defaults.removeObject(forKey: orphanQuarantineKey)
         } else {
             issues.append(.orphanPages(count: orphans.count))
         }
@@ -191,7 +279,13 @@ enum SchemaValidationService {
     ///   - issues: The issues to attempt to fix
     ///   - context: The model context for making changes
     /// - Returns: Array of issues that could NOT be fixed (require user action)
-    static func attemptSelfHeal(issues: [IntegrityIssue], context: ModelContext) -> [IntegrityIssue] {
+    static func attemptSelfHeal(
+        issues: [IntegrityIssue],
+        context: ModelContext,
+        syncEnabled: Bool = SchemaVersioning.isICloudSyncEnabled,
+        defaults: UserDefaults = .standard,
+        now: Date = Date()
+    ) -> [IntegrityIssue] {
         var unfixable: [IntegrityIssue] = []
 
         for issue in issues {
@@ -212,7 +306,7 @@ enum SchemaValidationService {
 
             case .orphanPages:
                 // Fix: quarantine now, delete only after the grace period (see below).
-                let deleted = deleteQuarantinedOrphanPages(context: context)
+                let deleted = deleteQuarantinedOrphanPages(context: context, syncEnabled: syncEnabled, defaults: defaults, now: now)
                 if deleted > 0 {
                     print("SchemaValidation: Deleted \(deleted) orphan pages past the quarantine window")
                 }
@@ -234,8 +328,12 @@ enum SchemaValidationService {
     /// Resolves the exact document an issue was reported against.
     ///
     /// Deliberately by identifier, not by name
+    ///
+    /// A fetch, not `context.model(for:)`: the validation pass lets the interface run between projects, so the project an issue names can have been deleted by the time it is repaired — and `model(for:)` hands back an object for an identifier whether or not its row still exists.
     private static func findDocument(id: PersistentIdentifier, context: ModelContext) -> Document? {
-        context.model(for: id) as? Document
+        var descriptor = FetchDescriptor<Document>(predicate: #Predicate { $0.persistentModelID == id })
+        descriptor.fetchLimit = 1
+        return (try? context.fetch(descriptor))?.first
     }
 
     private static func renumberPages(in document: Document) {
@@ -248,28 +346,39 @@ enum SchemaValidationService {
     // MARK: - Orphan Page Quarantine
 
     /// UserDefaults key holding `[page uuid string: first seen orphaned]`.
-    private static let orphanQuarantineKey = "multiScanOrphanPageQuarantine"
+    static let orphanQuarantineKey = "multiScanOrphanPageQuarantine"
 
     /// How long a page must stay orphaned before deletion, when iCloud sync is on.
     ///
     /// Note that CloudKit mirrors `Page` and `Document` as separate record types and iCloud "doesn't guarantee atomic processing of relationship changes," hence this.
     private static let orphanQuarantineWindow: TimeInterval = 24 * 60 * 60
 
-    /// Quarantines currently-orphaned pages and deletes only those that have been orphaned since before the grace window.
+    /// The pages with no project. Fetched as such: the launch pass used to load every page of the library to find them.
+    private static func orphanPages(in context: ModelContext) -> [Page] {
+        let descriptor = FetchDescriptor<Page>(predicate: #Predicate { $0.document == nil })
+        return (try? context.fetch(descriptor)) ?? []
+    }
+
+    /// Quarantines currently-orphaned pages and deletes only those that are known not to be a download in progress.
+    ///
+    /// With sync off that is at once. **With sync on, time alone is not enough** — a deletion is unrecoverable and goes to every device, so it follows the rule for a project that has stopped arriving (`mayHeal`): a week orphaned, *and* iCloud finished a download on this device at least a day into that week. This pass runs at launch, before the session's download; "orphaned since yesterday" was true of every page of a large project whose download two short sessions hadn't finished. And while any orphan is new this launch, records are still coming in: nothing is deleted on that pass.
     ///
     /// - Returns: the number of pages actually deleted.
     @discardableResult
-    private static func deleteQuarantinedOrphanPages(context: ModelContext) -> Int {
-        let descriptor = FetchDescriptor<Page>()
-        guard let allPages = try? context.fetch(descriptor) else { return 0 }
+    static func deleteQuarantinedOrphanPages(
+        context: ModelContext,
+        syncEnabled: Bool = SchemaVersioning.isICloudSyncEnabled,
+        defaults: UserDefaults = .standard,
+        now: Date = Date()
+    ) -> Int {
+        let orphans = orphanPages(in: context)
 
-        let orphans = allPages.filter { $0.document == nil }
-        // With sync off there's no out-of-order delivery to wait for.
-        let window = SchemaVersioning.isICloudSyncEnabled ? orphanQuarantineWindow : 0
-
-        let defaults = UserDefaults.standard
         var quarantine = (defaults.dictionary(forKey: orphanQuarantineKey) as? [String: Date]) ?? [:]
-        let now = Date()
+        let lastCloudImport = defaults.object(forKey: CloudSyncMonitor.lastSuccessfulImportKey) as? Date
+        let hasNewOrphans = orphans.contains { page in
+            guard let key = page.uuid?.uuidString else { return true }
+            return quarantine[key] == nil
+        }
         var stillOrphaned: Set<String> = []
         var deleted = 0
 
@@ -286,7 +395,9 @@ enum SchemaValidationService {
             let firstSeen = quarantine[key] ?? now
             quarantine[key] = firstSeen
 
-            if now.timeIntervalSince(firstSeen) >= window {
+            let mayDelete = !syncEnabled || (!hasNewOrphans
+                && mayHeal(isAwaitingCloudData: true, firstFlagged: firstSeen, lastCloudImport: lastCloudImport, now: now, syncEnabled: true))
+            if mayDelete {
                 context.delete(page)
                 quarantine.removeValue(forKey: key)
                 stillOrphaned.remove(key)
@@ -303,28 +414,34 @@ enum SchemaValidationService {
 
     // MARK: - Database Reset
 
-    /// Deletes all data and resets the container.
+    /// Deletes the store at `storeURL` with everything that belongs to it, and clears the version gate.
     ///
-    /// This is a destructive operation - use only as a last resort recovery option.
+    /// This is a destructive operation - use only as a last resort recovery option. The app must be relaunched afterwards.
     ///
-    /// - Parameter containerURL: URL to the SQLite database file
-    /// - Returns: True if reset succeeded
-    static func resetDatabase(containerURL: URL) -> Bool {
+    /// A SwiftData store is more than its SQLite file: the write-ahead log and shared-memory index sit beside it (`<store>-wal`, `<store>-shm` — a suffix on the name, not a path extension), and every `@Attribute(.externalStorage)` blob — which is to say every scan — is a file under `.<name>_SUPPORT/_EXTERNAL_DATA`. A log left behind beside a new, empty database can be replayed into it; the blobs left behind are the user's pages, still on disk after "Delete All Data".
+    ///
+    /// - Parameter storeURL: URL of the SQLite database file
+    /// - Returns: True if nothing of the store is left
+    @discardableResult
+    static func resetDatabase(containerURL storeURL: URL) -> Bool {
         let fileManager = FileManager.default
 
-        // SwiftData/Core Data uses multiple files
-        let extensions = ["", "-shm", "-wal"]
-        var success = true
+        // Core Data's own way first: it takes the file locks, so it is safe while this process (or the share extension) still has the store open, and it removes the external blobs with it. It truncates the SQLite files rather than removing them.
+        do {
+            let coordinator = NSPersistentStoreCoordinator(managedObjectModel: NSManagedObjectModel())
+            try coordinator.destroyPersistentStore(at: storeURL, type: .sqlite, options: nil)
+        } catch {
+            print("SchemaValidation: destroyPersistentStore failed: \(error)")
+        }
 
-        for ext in extensions {
-            let fileURL = containerURL.appendingPathExtension(ext.isEmpty ? "" : ext)
-            if fileManager.fileExists(atPath: fileURL.path) {
-                do {
-                    try fileManager.removeItem(at: fileURL)
-                } catch {
-                    print("SchemaValidation: Failed to delete \(fileURL.lastPathComponent): \(error)")
-                    success = false
-                }
+        // Then whatever is left, by name.
+        var success = true
+        for url in storeFiles(for: storeURL) where fileManager.fileExists(atPath: url.path) {
+            do {
+                try fileManager.removeItem(at: url)
+            } catch {
+                print("SchemaValidation: Failed to delete \(url.lastPathComponent): \(error)")
+                success = false
             }
         }
 
@@ -332,6 +449,19 @@ enum SchemaValidationService {
         UserDefaults.standard.removeObject(forKey: SchemaVersioning.userDefaultsKey)
 
         return success
+    }
+
+    /// Every file and folder a store at `storeURL` consists of: the database, its `-wal` and `-shm` companions, and the support folder holding externally stored blobs.
+    static func storeFiles(for storeURL: URL) -> [URL] {
+        let directory = storeURL.deletingLastPathComponent()
+        let fileName = storeURL.lastPathComponent
+        let baseName = storeURL.deletingPathExtension().lastPathComponent
+        return [
+            storeURL,
+            directory.appendingPathComponent(fileName + "-wal"),
+            directory.appendingPathComponent(fileName + "-shm"),
+            directory.appendingPathComponent(".\(baseName)_SUPPORT", isDirectory: true),
+        ]
     }
 }
 

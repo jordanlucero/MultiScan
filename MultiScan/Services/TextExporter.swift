@@ -227,12 +227,14 @@ nonisolated enum TextExporter {
     }
 
     /// Swaps MultiScan's reference attachments for export-friendly content: real images (or notes) for captures, tab-separated text for tables.
+    /// - Parameter keepingCaptureReferences: leave capture references as they are — for text that stays *inside* the app (the Digest), where the editor's attachment views draw the illustration. Tables are still resolved.
     static func resolveAttachments(
         in text: NSAttributedString,
         captures: [CaptureSnapshot],
         options: ExportOptions,
         baseFont: PlatformFont,
-        hasImages: inout Bool
+        hasImages: inout Bool,
+        keepingCaptureReferences: Bool = false
     ) -> NSAttributedString {
         guard RichTextArchiver.containsAttachments(text) else { return text }
         let capturesByID = Dictionary(captures.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -243,6 +245,7 @@ nonisolated enum TextExporter {
         InlineAttachments.enumerateAttachments(in: result) { attachment, range in
             switch InlineAttachments.kind(of: attachment) {
             case .capture(let id):
+                if keepingCaptureReferences { return }
                 let capture = capturesByID[id]
                 let piece = NSMutableAttributedString()
                 if options.includeCaptures, let data = capture?.imageData, let image = imageAttachment(from: data) {

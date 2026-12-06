@@ -38,6 +38,51 @@ nonisolated enum SharedImportInbox {
     private static let stagingSuffix = "staging"
     private static let importingSuffix = "importing"
 
+    // MARK: File names from outside
+
+    /// A name that is safe to use as **one** path component, made from a name MultiScan was handed — an item provider's `suggestedName` (whatever the sharing app chose), an `IntentFile`'s filename (whatever a shortcut set).
+    ///
+    /// Such a name is joined onto a directory, so it must not be able to leave it: path separators become hyphens (which also keeps a title like "A/B Test" meaningful, where taking the last component would leave "B Test"), and "." / ".." — which *are* path components — are refused. Control characters go too, and the base name is kept to a length every file system takes; the extension, which says what the file is, is always kept whole.
+    static func safeFileName(_ proposed: String, fallback: String = "File") -> String {
+        var scalars = String.UnicodeScalarView()
+        for scalar in proposed.unicodeScalars {
+            if scalar == "/" || scalar == ":" || scalar == "\\" {
+                scalars.append("-")
+            } else if !CharacterSet.controlCharacters.contains(scalar) {
+                scalars.append(scalar)
+            }
+        }
+        let cleaned = String(scalars).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, cleaned != ".", cleaned != ".." else { return fallback }
+
+        let fileExtension = (cleaned as NSString).pathExtension
+        let base = (cleaned as NSString).deletingPathExtension
+        guard base.count > maximumBaseNameLength else { return cleaned }
+        let shortened = String(base.prefix(maximumBaseNameLength)).trimmingCharacters(in: .whitespaces)
+        return fileExtension.isEmpty ? shortened : "\(shortened).\(fileExtension)"
+    }
+
+    private static let maximumBaseNameLength = 120
+
+    /// Whether `name` names a file directly inside a directory — nothing that climbs out of it or reaches into another. What the app requires of a manifest's file names before it reads them: the manifest sits in the App Group container, which the app does not get to assume only its own extension has written.
+    static func isSingleFileName(_ name: String) -> Bool {
+        !name.isEmpty && name != "." && name != ".." && !name.contains("/")
+    }
+
+    /// `preferred`, or "name 2.ext", "name 3.ext"… — whichever isn't in `taken` yet. Compared without regard to case: the volumes these files land on usually are.
+    static func uniqueFileName(for preferred: String, among taken: some Collection<String>) -> String {
+        let used = Set(taken.map { $0.lowercased() })
+        guard used.contains(preferred.lowercased()) else { return preferred }
+        let base = (preferred as NSString).deletingPathExtension
+        let ext = (preferred as NSString).pathExtension
+        var counter = 2
+        while true {
+            let candidate = ext.isEmpty ? "\(base) \(counter)" : "\(base) \(counter).\(ext)"
+            if !used.contains(candidate.lowercased()) { return candidate }
+            counter += 1
+        }
+    }
+
     private static func inboxDirectory() throws -> URL {
         guard let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupIdentifier) else {
             throw InboxError.containerUnavailable
@@ -62,9 +107,9 @@ nonisolated enum SharedImportInbox {
             directory.appendingPathComponent(SharedImportInbox.filesDirectoryName, isDirectory: true)
         }
 
-        /// Moves a file into the batch, uniquing its name against the files already staged.
+        /// Moves a file into the batch under `preferredName` — made safe to use as a file name first (it comes from the app that is sharing), then uniqued against the files already staged.
         mutating func add(fileAt url: URL, preferredName: String) throws {
-            let name = uniqueName(for: preferredName)
+            let name = SharedImportInbox.uniqueFileName(for: SharedImportInbox.safeFileName(preferredName), among: fileNames)
             try FileManager.default.moveItem(at: url, to: filesDirectory.appendingPathComponent(name))
             fileNames.append(name)
         }
@@ -79,19 +124,6 @@ nonisolated enum SharedImportInbox {
 
         func discard() {
             try? FileManager.default.removeItem(at: directory)
-        }
-
-        private func uniqueName(for preferredName: String) -> String {
-            guard fileNames.contains(preferredName) else { return preferredName }
-            let url = URL(fileURLWithPath: preferredName)
-            let base = url.deletingPathExtension().lastPathComponent
-            let ext = url.pathExtension
-            var counter = 2
-            while true {
-                let candidate = ext.isEmpty ? "\(base) \(counter)" : "\(base) \(counter).\(ext)"
-                if !fileNames.contains(candidate) { return candidate }
-                counter += 1
-            }
         }
     }
 
@@ -116,10 +148,12 @@ nonisolated enum SharedImportInbox {
         let createdAt: Date
         fileprivate let fileNames: [String]
 
-        /// The shared files, in the order they were shared.
+        /// The shared files, in the order they were shared. A manifest entry that isn't a plain file name is left out: it could only point somewhere other than the batch's own `files` folder.
         var fileURLs: [URL] {
             let files = directory.appendingPathComponent(SharedImportInbox.filesDirectoryName, isDirectory: true)
-            return fileNames.map { files.appendingPathComponent($0) }
+            return fileNames
+                .filter(SharedImportInbox.isSingleFileName)
+                .map { files.appendingPathComponent($0) }
         }
 
         fileprivate init(directory: URL, name: String?, createdAt: Date, fileNames: [String]) {

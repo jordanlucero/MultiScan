@@ -797,160 +797,143 @@ nonisolated enum TextManipulationService {
 
     // MARK: - Page Number Token Removal
 
-    /// Removes a page number token and adjacent whitespace from an attributed string, in place.
+    /// Which lines of a page a number to remove may be on. A detection says *where* it saw the number — the page's first line, its last, or the text in between — and removal has to look there and nowhere else: the same digits very often occur in the body as well ("There were 42 soldiers…" on the page numbered 42), and taking the first match on the page deleted the body's number and left the page number standing.
+    enum PageNumberScope: Equatable, Sendable {
+        /// The first non-empty line (a page number or running header at the top).
+        case firstLine
+        /// The last non-empty line.
+        case lastLine
+        /// Every non-empty line between those two — where `detectConsecutiveNumbers` looks.
+        case interior
+        /// Any line: for callers that have nothing but the number.
+        case anywhere
+    }
+
+    /// A page number to remove: its text as written ("42", "1,234") and where on the page it was detected.
+    struct PageNumberToken: Equatable, Sendable {
+        let text: String
+        let scope: PageNumberScope
+
+        init(_ text: String, scope: PageNumberScope = .anywhere) {
+            self.text = text
+            self.scope = scope
+        }
+    }
+
+    /// Removes a page number from an attributed string, in place — see `removalRange(forPageNumberToken:in:scope:)` for what exactly goes.
     /// Deleting a range from `NSMutableAttributedString` preserves surrounding formatting.
-    static func removePageNumberToken(_ numberText: String, in text: NSMutableAttributedString) {
-        let plainText = text.string
-        guard let range = removalRange(forPageNumberToken: numberText, in: plainText) else { return }
-        text.deleteCharacters(in: NSRange(range, in: plainText))
+    static func removePageNumberToken(_ numberText: String, in text: NSMutableAttributedString, scope: PageNumberScope = .anywhere) {
+        guard let range = removalRange(forPageNumberToken: numberText, in: text.string, scope: scope) else { return }
+        text.deleteCharacters(in: range)
     }
 
-    /// Computes the removal range for a page number token and its adjacent whitespace.
-    /// Only covers the number text (not the entire line), but collapses the whole line
-    /// (including newline) if removing the token would leave it empty.
-    /// Searches for the first standalone occurrence of `numberText` (surrounded by
-    /// non-digit/non-comma characters). Returns nil when the token isn't found.
-    static func removalRange(forPageNumberToken numberText: String, in plainText: String) -> Range<String.Index>? {
+    static func removePageNumberToken(_ token: PageNumberToken, in text: NSMutableAttributedString) {
+        removePageNumberToken(token.text, in: text, scope: token.scope)
+    }
+
+    /// The range to delete for a page number: the first standalone occurrence of `numberText` (not part of a longer number) on the lines `scope` allows. `nil` when it isn't there.
+    ///
+    /// - **The whole line goes** — with its line break — when the line *is* a page number: the digits alone, or one of the forms the detector recognizes ("Page 42", "p. 42", "- 42 -"). Removing only the digits from those left "Page", "p.", and "- -" behind.
+    /// - **Only the number goes**, with the spaces before it (or, at the start of a line, after it), when it shares its line with other text: "Chapter 1    42" → "Chapter 1".
+    ///
+    /// Everything is measured in UTF-16 units on `NSString` line ranges, which is what the attributed string is edited in and which count a "\r\n" the same way everywhere.
+    static func removalRange(forPageNumberToken numberText: String, in plainText: String, scope: PageNumberScope = .anywhere) -> NSRange? {
         guard !plainText.isEmpty, !numberText.isEmpty else { return nil }
+        let string = plainText as NSString
+        let lines = textLines(of: string)
 
-        // Find the number as a standalone token in the plain text
-        guard let tokenRange = findStandaloneToken(numberText, in: plainText) else {
-            return nil
-        }
+        for index in lineIndices(for: scope, in: lines, of: string) {
+            let line = lines[index].content
+            guard let token = standaloneTokenRange(numberText, in: string, within: line) else { continue }
 
-        let tokenStart = tokenRange.lowerBound
-        let tokenEnd = tokenRange.upperBound
-
-        // Find line boundaries
-        let lineStart = findLineStart(in: plainText, before: tokenStart)
-        let lineEnd = findLineEnd(in: plainText, after: tokenEnd)
-
-        // Check if removing the token leaves an empty line
-        let beforeToken = plainText[plainText.index(plainText.startIndex, offsetBy: lineStart)..<plainText.index(plainText.startIndex, offsetBy: tokenStart)]
-        let afterToken = plainText[plainText.index(plainText.startIndex, offsetBy: tokenEnd)..<plainText.index(plainText.startIndex, offsetBy: lineEnd)]
-        let remainingContent = String(beforeToken) + String(afterToken)
-
-        var removeStart: Int
-        var removeEnd: Int
-
-        if remainingContent.trimmingCharacters(in: .whitespaces).isEmpty {
-            // Line becomes empty — collapse it (remove line + newline)
-            removeStart = lineStart
-            removeEnd = lineEnd
-            // Include the newline character
-            if removeEnd < plainText.count {
-                // Not last line: include trailing newline
-                removeEnd += 1
-            } else if removeStart > 0 {
-                // Last line: include preceding newline
-                removeStart -= 1
-            }
-        } else {
-            // Line has other content — remove token + adjacent whitespace
-            removeStart = tokenStart
-            removeEnd = tokenEnd
-
-            // Try to extend to preceding whitespace (spaces/tabs, not newlines)
-            var precedingSpaces = 0
-            var checkPos = removeStart - 1
-            while checkPos >= lineStart {
-                let idx = plainText.index(plainText.startIndex, offsetBy: checkPos)
-                let ch = plainText[idx]
-                if ch == " " || ch == "\t" {
-                    precedingSpaces += 1
-                    checkPos -= 1
-                } else {
-                    break
-                }
+            let before = string.substring(with: NSRange(location: line.location, length: token.location - line.location))
+            let after = string.substring(with: NSRange(location: NSMaxRange(token), length: NSMaxRange(line) - NSMaxRange(token)))
+            let isPageNumberLine = extractPageNumber(from: string.substring(with: line))?.numberText == numberText
+            if isPageNumberLine || isBlank(before + after) {
+                return wholeLineRange(at: index, in: lines)
             }
 
-            if precedingSpaces > 0 {
-                removeStart -= precedingSpaces
-            } else {
-                // No preceding space — try following whitespace
-                var followingSpaces = 0
-                checkPos = removeEnd
-                while checkPos < lineEnd {
-                    let idx = plainText.index(plainText.startIndex, offsetBy: checkPos)
-                    let ch = plainText[idx]
-                    if ch == " " || ch == "\t" {
-                        followingSpaces += 1
-                        checkPos += 1
-                    } else {
-                        break
-                    }
-                }
-                removeEnd += followingSpaces
+            // The number shares its line: take it with the spaces before it, or — at the start of the line — the spaces after it.
+            var start = token.location
+            var end = NSMaxRange(token)
+            while start > line.location, isSpaceOrTab(string.character(at: start - 1)) { start -= 1 }
+            if start == token.location {
+                while end < NSMaxRange(line), isSpaceOrTab(string.character(at: end)) { end += 1 }
             }
-        }
-
-        // Map character offsets to String indices
-        let startIdx = plainText.index(plainText.startIndex, offsetBy: removeStart)
-        let endIdx = plainText.index(plainText.startIndex, offsetBy: removeEnd)
-        return startIdx..<endIdx
-    }
-
-    /// Finds the first standalone occurrence of a token in text.
-    /// "Standalone" means the character before and after are not digits or commas.
-    /// Returns the character offset range, or nil if not found.
-    private static func findStandaloneToken(_ token: String, in text: String) -> Range<Int>? {
-        var searchStart = text.startIndex
-        while let range = text.range(of: token, range: searchStart..<text.endIndex) {
-            let offset = text.distance(from: text.startIndex, to: range.lowerBound)
-            let endOffset = offset + token.count
-
-            // Check character before
-            let beforeOK: Bool
-            if range.lowerBound == text.startIndex {
-                beforeOK = true
-            } else {
-                let before = text[text.index(before: range.lowerBound)]
-                beforeOK = !before.isNumber && before != ","
-            }
-
-            // Check character after
-            let afterOK: Bool
-            if range.upperBound == text.endIndex {
-                afterOK = true
-            } else {
-                let after = text[range.upperBound]
-                afterOK = !after.isNumber && after != ","
-            }
-
-            if beforeOK && afterOK {
-                return offset..<endOffset
-            }
-
-            // Move past this match
-            searchStart = text.index(after: range.lowerBound)
+            return NSRange(location: start, length: end - start)
         }
         return nil
     }
 
-    /// Returns the character offset of the start of the line containing `position`.
-    private static func findLineStart(in text: String, before position: Int) -> Int {
-        var pos = position - 1
-        while pos >= 0 {
-            let idx = text.index(text.startIndex, offsetBy: pos)
-            if text[idx] == "\n" {
-                return pos + 1
-            }
-            pos -= 1
-        }
-        return 0
+    // MARK: - Lines
+
+    /// One line of a text: its characters, and the same range with its line break.
+    private struct TextLine {
+        let content: NSRange
+        let enclosing: NSRange
     }
 
-    /// Returns the character offset of the end of the line containing or starting at `position` (exclusive, before newline).
-    private static func findLineEnd(in text: String, after position: Int) -> Int {
-        var pos = position
-        while pos < text.count {
-            let idx = text.index(text.startIndex, offsetBy: pos)
-            if text[idx] == "\n" {
-                return pos
-            }
-            pos += 1
+    /// The lines of `string`, empty ones included, by every line break Foundation knows ("\n", "\r\n", "\r", U+2028…).
+    private static func textLines(of string: NSString) -> [TextLine] {
+        var lines: [TextLine] = []
+        string.enumerateSubstrings(in: NSRange(location: 0, length: string.length), options: [.byLines, .substringNotRequired]) { _, content, enclosing, _ in
+            lines.append(TextLine(content: content, enclosing: enclosing))
         }
-        return text.count
+        return lines
+    }
+
+    /// Nothing but whitespace — or an inline attachment's placeholder, which the analysis never sees (it reads the plain-text mirror, where placeholders are stripped).
+    private static func isBlank(_ text: String) -> Bool {
+        text.allSatisfy { $0.isWhitespace || $0 == "\u{FFFC}" }
+    }
+
+    private static func isSpaceOrTab(_ unit: unichar) -> Bool {
+        unit == 0x20 || unit == 0x09
+    }
+
+    private static func isNumberOrComma(_ unit: unichar) -> Bool {
+        guard let scalar = Unicode.Scalar(unit) else { return false }
+        return scalar == "," || scalar.properties.numericType != nil
+    }
+
+    /// The lines a scope allows, in the order they should be tried.
+    private static func lineIndices(for scope: PageNumberScope, in lines: [TextLine], of string: NSString) -> [Int] {
+        if scope == .anywhere { return Array(lines.indices) }
+        let nonEmpty = lines.indices.filter { !isBlank(string.substring(with: lines[$0].content)) }
+        switch scope {
+        case .firstLine: return Array(nonEmpty.prefix(1))
+        case .lastLine: return Array(nonEmpty.suffix(1))
+        case .interior: return Array(nonEmpty.dropFirst().dropLast())
+        case .anywhere: return Array(lines.indices)
+        }
+    }
+
+    /// A whole line and one line break: its own, or — for a last line that has none — the one before it.
+    private static func wholeLineRange(at index: Int, in lines: [TextLine]) -> NSRange {
+        let line = lines[index]
+        if line.enclosing.length > line.content.length || index == 0 {
+            return line.enclosing
+        }
+        let previousEnd = NSMaxRange(lines[index - 1].content)
+        return NSRange(location: previousEnd, length: NSMaxRange(line.content) - previousEnd)
+    }
+
+    /// The first occurrence of `token` inside `range` that isn't part of a longer number: the characters on either side are neither digits nor commas.
+    private static func standaloneTokenRange(_ token: String, in string: NSString, within range: NSRange) -> NSRange? {
+        var search = range
+        while search.length > 0 {
+            let found = string.range(of: token, options: .literal, range: search)
+            guard found.location != NSNotFound, found.length > 0 else { return nil }
+
+            let beforeOK = found.location == 0 || !isNumberOrComma(string.character(at: found.location - 1))
+            let afterOK = NSMaxRange(found) == string.length || !isNumberOrComma(string.character(at: NSMaxRange(found)))
+            if beforeOK && afterOK { return found }
+
+            // Move past this match
+            let next = found.location + 1
+            search = NSRange(location: next, length: NSMaxRange(range) - next)
+        }
+        return nil
     }
 
     // MARK: - Line Removal
@@ -963,65 +946,44 @@ nonisolated enum TextManipulationService {
         in text: NSMutableAttributedString,
         stripNumbers: Bool = false
     ) {
-        let plainText = text.string
-        guard let range = lineRemovalRange(matching: normalizedTarget, in: plainText, stripNumbers: stripNumbers) else { return }
-        text.deleteCharacters(in: NSRange(range, in: plainText))
+        guard let range = lineRemovalRange(matching: normalizedTarget, in: text.string, stripNumbers: stripNumbers) else { return }
+        text.deleteCharacters(in: range)
     }
 
-    /// Computes the removal range (line + newline) for the first line matching `normalizedTarget`.
+    /// Computes the removal range (line + line break) for the first line matching `normalizedTarget`.
     ///
     /// When `stripNumbers` is true, uses OCR-aware fuzzy matching: strips trailing/leading page numbers,
     /// applies OCR normalization (digit-letter confusions), and allows edit distance ≤ 2.
+    ///
+    /// Lines come from `textLines(of:)`. (They used to come from splitting on "\n" and adding up `Character` counts — but a "\r\n" is *one* `Character` and the split leaves its "\r" on the line, so every CRLF before the match pushed the range one further off and a neighboring piece of text was deleted instead.)
     static func lineRemovalRange(
         matching normalizedTarget: String,
         in plainText: String,
         stripNumbers: Bool = false
-    ) -> Range<String.Index>? {
-        let lines = plainText.components(separatedBy: "\n")
+    ) -> NSRange? {
+        let string = plainText as NSString
+        let lines = textLines(of: string)
 
         // Pre-compute OCR-normalized target for fuzzy matching
         let ocrTarget = stripNumbers ? ocrNormalize(normalizedTarget) : ""
 
-        var charOffset = 0
-        for (lineIndex, line) in lines.enumerated() {
-            let normalizedLine = normalize(line)
-            let compareText: String
-            if stripNumbers {
-                let decomposed = decomposeHeaderLine(normalizedLine)
-                let coreText = decomposed.coreText.isEmpty ? normalizedLine : decomposed.coreText
-                compareText = ocrNormalize(coreText)
-            } else {
-                compareText = normalizedLine
-            }
+        for (index, line) in lines.enumerated() {
+            let normalizedLine = normalize(string.substring(with: line.content))
 
             let isMatch: Bool
             if stripNumbers {
+                let decomposed = decomposeHeaderLine(normalizedLine)
+                let coreText = decomposed.coreText.isEmpty ? normalizedLine : decomposed.coreText
+                let compareText = ocrNormalize(coreText)
                 let maxAllowed = maxEditDistance(for: min(compareText.count, ocrTarget.count))
                 isMatch = editDistance(compareText, ocrTarget) <= maxAllowed
             } else {
-                isMatch = compareText == normalizedTarget
+                isMatch = normalizedLine == normalizedTarget
             }
 
             if isMatch {
-                // Calculate the range to remove (line + newline)
-                var removeStart = charOffset
-                var removeLength = line.count
-
-                if lineIndex < lines.count - 1 {
-                    // Not the last line: include trailing newline
-                    removeLength += 1
-                } else if lineIndex > 0 {
-                    // Last line: include preceding newline
-                    removeStart -= 1
-                    removeLength += 1
-                }
-
-                // Map character offsets to String indices
-                let startIdx = plainText.index(plainText.startIndex, offsetBy: removeStart)
-                let endIdx = plainText.index(startIdx, offsetBy: removeLength)
-                return startIdx..<endIdx
+                return wholeLineRange(at: index, in: lines)
             }
-            charOffset += line.count + 1 // +1 for the \n separator
         }
 
         // No match found

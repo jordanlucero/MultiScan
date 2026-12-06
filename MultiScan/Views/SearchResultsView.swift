@@ -24,7 +24,7 @@ struct SearchResultsView: View {
                     term: term,
                     isSearching: isSearching,
                     onOpenProject: { router.open(project: $0) },
-                    onOpenPage: { router.open(project: $0, page: $1) }
+                    onOpenPage: { router.open(project: $0, page: $1, pageID: $2) }
                 )
             }
         }
@@ -49,7 +49,8 @@ struct SearchResultsList: View {
     let term: String
     let isSearching: Bool
     let onOpenProject: (UUID) -> Void
-    let onOpenPage: (UUID, Int) -> Void
+    /// Project, the page's number, and the page itself: the number is only where it was when the search ran.
+    let onOpenPage: (UUID, Int, UUID) -> Void
 
     var body: some View {
         List {
@@ -70,7 +71,7 @@ struct SearchResultsList: View {
                 Section("Pages") {
                     ForEach(results.pages) { hit in
                         Button {
-                            onOpenPage(hit.projectID, hit.pageNumber)
+                            onOpenPage(hit.projectID, hit.pageNumber, hit.id)
                         } label: {
                             PageSearchRow(hit: hit, term: term)
                         }

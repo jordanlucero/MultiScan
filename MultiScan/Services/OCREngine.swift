@@ -11,14 +11,18 @@
 //  ## Engines
 //  | Kind        | Runs where                           | How                                                                |
 //  |-------------|--------------------------------------|--------------------------------------------------------------------|
-//  | `vision`    | on device, every platform            | `VisionDocumentRecognizer` (RecognizeDocumentsRequest)             |
+//  | `vision`    | on device, every platform            | `VisionDocumentRecognizer` (RecognizeDocumentsRequest) — **Fast** in Settings |
+//  | `appleIntelligence` | on device, wherever Apple Intelligence is available | the system language model (Foundation Models), given the page image — **Quality** in Settings, and the default where it can run (see `AppleIntelligenceTranscriber.swift`) |
 //  | `coreAI`    | on device, every platform            | a `.aimodel` resource folder loaded through `CoreAILanguageModel` into a Foundation Models `LanguageModelSession`, prompted with the page image (requires the `coreai-models` package — see `ModelTranscriber.swift`) |
 //  | `modelServer` | macOS, talking to a model server   | OpenAI-compatible `POST /v1/chat/completions` (streamed) with the page image as a base64 `image_url`. LM Studio and Ollama are presets; any server speaking that dialect works (llama.cpp's server, mlx-lm, Jan, a machine elsewhere on the network) |
 //
 //  ## Configuration storage
 //  `OCREngineSettings` is the usual `@Observable` + UserDefaults write-through object (see `Preferences.swift` for the pattern). It is read once per import by `ProjectImportPipeline`, so flipping the engine mid-import doesn't change engines halfway through a project.
 //
-//  2.0 ships the picker in **DEBUG builds only** (Settings ▸ OCR Engine). Release builds always use Vision until a downloadable model exists. The macOS sandbox's outgoing-network entitlement that the model server needs is likewise granted to Debug builds only (`ENABLE_OUTGOING_NETWORK_CONNECTIONS[config=Debug]`); when the engine ships, drop the condition.
+//  ## What ships
+//  Settings ▸ OCR Engine is in every build with the two engines everyone has: **Fast** (Apple Vision) and **Quality** (Apple Intelligence). Quality is what a device uses until someone chooses otherwise — *when Apple Intelligence can run there*; anywhere else, and whenever it is switched off or still downloading, imports use Vision and the picker is dimmed (`OCREngineSettings.configuration` resolves this each time it is read, so the stored preference is never rewritten).
+//  Below the picker, also in every build: **Always ask which model to use** (`asksEachImport`). With only the two standard engines to choose from the question is a system alert; when a Core AI model or a model server is in play it is a sheet (`EngineChoiceSheet`) listing every model, with the chosen engine's runtime options.
+//  `coreAI` and `modelServer` stay **DEBUG builds only** (the sections below that): Release builds never use them, whatever is stored. The runtime options are a Debug feature too — Apple Intelligence's included (`AppleIntelligenceOptions`; a Release build always reads with the standard ones). The macOS sandbox's outgoing-network entitlement that the model server needs is likewise granted to Debug builds only (`ENABLE_OUTGOING_NETWORK_CONNECTIONS[config=Debug]`); when that engine ships, drop the condition.
 //
 
 import Foundation
@@ -27,6 +31,8 @@ import Observation
 /// The primary OCR engine.
 nonisolated enum OCREngineKind: String, CaseIterable, Codable, Sendable {
     case vision
+    /// The system's on-device language model (Foundation Models), reading the page image.
+    case appleIntelligence
     case coreAI
     /// A model server speaking the OpenAI chat-completions dialect over HTTP (LM Studio, Ollama, …).
     case modelServer
@@ -39,18 +45,25 @@ nonisolated enum OCREngineKind: String, CaseIterable, Codable, Sendable {
     var label: LocalizedStringResource {
         switch self {
         case .vision: LocalizedStringResource("Apple Vision", comment: "OCR engine name")
+        case .appleIntelligence: LocalizedStringResource("Apple Intelligence", comment: "OCR engine name: the system's on-device language model")
         case .coreAI: LocalizedStringResource("On-device model (Core AI)", comment: "OCR engine name")
         case .modelServer: LocalizedStringResource("Local model server", comment: "OCR engine name")
         }
     }
 
-    /// Engines that can run on the current platform at all.
+    /// The two engines every build offers: Fast and Quality.
+    static let standard: [OCREngineKind] = [.vision, .appleIntelligence]
+
+    /// Engines this build may use on this platform. Whether Apple Intelligence can run *right now* is a separate question (`OCREngineSettings.isAppleIntelligenceAvailable`).
     static var availableOnThisPlatform: [OCREngineKind] {
-        #if os(macOS)
+        #if !DEBUG
+        // Core AI models and model servers are a Debug feature for now.
+        return standard
+        #elseif os(macOS)
         return allCases
         #else
         // A phone can't host a model server; the setting would be a trap.
-        return [.vision, .coreAI]
+        return standard + [.coreAI]
         #endif
     }
 
@@ -58,10 +71,26 @@ nonisolated enum OCREngineKind: String, CaseIterable, Codable, Sendable {
     func provenanceIdentifier(modelName: String?) -> String {
         switch self {
         case .vision: return "vision"
+        case .appleIntelligence: return Self.appleIntelligenceProvenance
         case .coreAI: return "coreai:" + (modelName ?? "unknown")
         // (Pages read while this engine was called "LM Studio" carry "lmstudio:<model>"; both just mean "not Vision" to the app.)
         case .modelServer: return "server:" + (modelName ?? "unknown")
         }
+    }
+
+    /// What `Page.ocrEngine` says on a page Apple Intelligence wrote.
+    static let appleIntelligenceProvenance = "appleintelligence"
+
+    /// A stored `Page.ocrEngine` as a person should see it ("Recognized by …"): the engine's name where the identifier is one of ours, Apple Vision with the reason where a model's text wasn't used, and the identifier itself for a model that has only that.
+    static func displayName(forProvenance provenance: String) -> String {
+        if provenance == appleIntelligenceProvenance { return String(localized: OCREngineKind.appleIntelligence.label) }
+        if provenance == "vision" { return String(localized: OCREngineKind.vision.label) }
+        for prefix in ["vision(fallback: ", "vision(failed: "] where provenance.hasPrefix(prefix) {
+            var reason = String(provenance.dropFirst(prefix.count))
+            if reason.hasSuffix(")") { reason.removeLast() }
+            return String(localized: "\(String(localized: OCREngineKind.vision.label)) (\(reason))", comment: "Scan submenu: the page kept Apple Vision's text, and why the model's wasn't used")
+        }
+        return provenance
     }
 }
 
@@ -112,6 +141,9 @@ nonisolated struct OCREngineConfiguration: Equatable, Sendable {
     /// Model server: the longest side of the page image sent to the model, in pixels.
     var serverImageMaxPixelSize = ModelServerTranscriber.defaultImageMaxPixelSize
 
+    /// Apple Intelligence: how the system model is run. The standard options unless a Debug build's settings say otherwise.
+    var appleIntelligence = AppleIntelligenceOptions.standard
+
     /// The instruction sent to transformer engines. Users can tune it in the debug pane; the default asks for faithful markdown.
     var transcriptionPrompt: String
 
@@ -138,6 +170,7 @@ nonisolated struct OCREngineConfiguration: Equatable, Sendable {
     var usesTransformer: Bool {
         switch kind {
         case .vision: return false
+        case .appleIntelligence: return true
         case .coreAI: return coreAIModelURL != nil
         case .modelServer: return true
         }
@@ -162,14 +195,31 @@ final class OCREngineSettings {
     private static let serverMaxOutputTokensKey = "ocrServerMaxOutputTokens"
     private static let serverAllowsReasoningKey = "ocrServerAllowsReasoning"
     private static let serverImageMaxPixelSizeKey = "ocrServerImageMaxPixelSize"
+    private static let appleIntelligenceDebugOptionsKey = "ocrAppleIntelligenceDebugOptions"
 
     /// The image sizes offered in Settings (longest side, pixels).
     static let imageSizeChoices = [1024, 1536, 2048, 3072]
 
     private let defaults: UserDefaults
 
+    /// The engine the user wants. **Not necessarily the one an import uses** — `configuration.kind` is: Quality needs Apple Intelligence to be available at that moment, and a Release build has only the two standard engines. Nothing stored means Quality (`defaultKind`).
     var kind: OCREngineKind {
         didSet { defaults.set(kind.rawValue, forKey: Self.kindKey) }
+    }
+
+    /// What a device uses until someone chooses: Quality, which `effectiveKind` turns into Fast wherever Apple Intelligence can't run.
+    static let defaultKind = OCREngineKind.appleIntelligence
+
+    /// Whether Apple Intelligence can read pages right now. Asked each time, never cached: the answer changes when the user turns Apple Intelligence on or off, and when the model finishes downloading.
+    private let appleIntelligenceAvailability: () -> Bool
+
+    var isAppleIntelligenceAvailable: Bool { appleIntelligenceAvailability() }
+
+    /// The engine an import started now would use.
+    var effectiveKind: OCREngineKind {
+        guard OCREngineKind.availableOnThisPlatform.contains(kind) else { return .vision }
+        if kind == .appleIntelligence, !isAppleIntelligenceAvailable { return .vision }
+        return kind
     }
 
     var smartSeparateEnabled: Bool {
@@ -187,7 +237,26 @@ final class OCREngineSettings {
     }
 
     var serverBaseURL: URL {
-        didSet { defaults.set(serverBaseURL.absoluteString, forKey: Self.serverBaseURLKey) }
+        didSet {
+            defaults.set(serverBaseURL.absoluteString, forKey: Self.serverBaseURLKey)
+            // A different server: its own key, or none. The key in memory was entered for the previous one and must not go out with the next request (see `ModelServerCredentialStore`).
+            guard persistsAPIKey, ModelServerCredentialStore.origin(of: serverBaseURL) != ModelServerCredentialStore.origin(of: oldValue) else { return }
+            isSwitchingServer = true
+            serverAPIKey = ModelServerCredentialStore.load(for: serverBaseURL) ?? ""
+            isSwitchingServer = false
+        }
+    }
+
+    /// Set while `serverAPIKey` is being replaced with another server's stored key, so that isn't written back as an edit.
+    @ObservationIgnored private var isSwitchingServer = false
+
+    /// The API key to send to the server at `url`: the configured key when that is the configured server, otherwise the one stored for that server (an import being resumed may have been started with another).
+    func apiKey(forServerAt url: URL) -> String? {
+        if ModelServerCredentialStore.origin(of: url) == ModelServerCredentialStore.origin(of: serverBaseURL) {
+            return serverAPIKey.isEmpty ? nil : serverAPIKey
+        }
+        guard persistsAPIKey else { return nil }
+        return ModelServerCredentialStore.load(for: url)
     }
 
     var serverModelID: String {
@@ -197,8 +266,8 @@ final class OCREngineSettings {
     /// Optional bearer token for the model server. Kept in the keychain, not in UserDefaults; the shared instance loads it once and writes changes through.
     var serverAPIKey: String {
         didSet {
-            guard persistsAPIKey, serverAPIKey != oldValue else { return }
-            ModelServerCredentialStore.save(serverAPIKey)
+            guard persistsAPIKey, !isSwitchingServer, serverAPIKey != oldValue else { return }
+            ModelServerCredentialStore.save(serverAPIKey, for: serverBaseURL)
         }
     }
 
@@ -220,6 +289,23 @@ final class OCREngineSettings {
         didSet { defaults.set(serverImageMaxPixelSize, forKey: Self.serverImageMaxPixelSizeKey) }
     }
 
+    /// **Debug feature.** How Apple Intelligence is run, as far as the system lets an app say (sampling, temperature, an answer limit, guardrails, thinking) — and whether it is also given Vision's text (the hybrid fallback). Edited in the Debug sections of Settings and in the model sheet; `configuration` hands it to imports in Debug builds only.
+    var appleIntelligenceDebugOptions: AppleIntelligenceOptions {
+        didSet {
+            guard appleIntelligenceDebugOptions != oldValue else { return }
+            defaults.set(try? JSONEncoder().encode(appleIntelligenceDebugOptions), forKey: Self.appleIntelligenceDebugOptionsKey)
+        }
+    }
+
+    /// Whether this build reads with the Debug runtime options (`appleIntelligenceDebugOptions`).
+    static var usesDebugRuntimeOptions: Bool {
+        #if DEBUG
+        true
+        #else
+        false
+        #endif
+    }
+
     /// Only the instance backed by `UserDefaults.standard` touches the keychain; test instances keep the key in memory.
     private let persistsAPIKey: Bool
 
@@ -237,15 +323,9 @@ final class OCREngineSettings {
         didSet { defaults.set(transformerTimeout, forKey: Self.timeoutKey) }
     }
 
-    /// The configuration the pipeline snapshots at the start of an import.
-    /// Release builds ignore the stored kind and always transcribe with Vision — the model picker is a debug feature in 2.0.
+    /// The configuration the pipeline snapshots at the start of an import: the wanted engine where it can run (`effectiveKind`), Apple Vision otherwise.
     var configuration: OCREngineConfiguration {
-        #if DEBUG
-        let effectiveKind = OCREngineKind.availableOnThisPlatform.contains(kind) ? kind : .vision
-        #else
-        let effectiveKind = OCREngineKind.vision
-        #endif
-        return OCREngineConfiguration(
+        OCREngineConfiguration(
             kind: effectiveKind,
             smartSeparateEnabled: smartSeparateEnabled,
             coreAIModelURL: coreAIModelURL,
@@ -256,29 +336,38 @@ final class OCREngineSettings {
             serverMaxOutputTokens: serverMaxOutputTokens > 0 ? serverMaxOutputTokens : nil,
             serverAllowsReasoning: serverAllowsReasoning,
             serverImageMaxPixelSize: serverImageMaxPixelSize,
+            appleIntelligence: Self.usesDebugRuntimeOptions ? appleIntelligenceDebugOptions : .standard,
             transcriptionPrompt: transcriptionPrompt,
-            transformerTimeout: transformerTimeout
+            // Within reason, whatever the field says: 0 made every page time out at once (and the circuit breaker gave up on the model after three), and a figure too large for `Duration` trapped on the first page.
+            transformerTimeout: min(max(transformerTimeout, Self.timeoutRange.lowerBound), Self.timeoutRange.upperBound)
         )
     }
 
-    /// Only `shared` should back the app; tests pass their own suite.
-    init(defaults: UserDefaults) {
+    /// The per-page deadline an import will actually use, in seconds.
+    static let timeoutRange: ClosedRange<TimeInterval> = 5...3600
+
+    /// Only `shared` should back the app; tests pass their own suite — and say whether Apple Intelligence is there, so they don't depend on the machine they run on.
+    init(defaults: UserDefaults, appleIntelligenceAvailability: @escaping () -> Bool = { AppleIntelligenceTranscriber.isAvailable }) {
         self.defaults = defaults
+        self.appleIntelligenceAvailability = appleIntelligenceAvailability
         let fallback = OCREngineConfiguration.default
-        kind = defaults.string(forKey: Self.kindKey).flatMap(OCREngineKind.init(storedValue:)) ?? fallback.kind
+        kind = defaults.string(forKey: Self.kindKey).flatMap(OCREngineKind.init(storedValue:)) ?? Self.defaultKind
         smartSeparateEnabled = defaults.object(forKey: Self.smartSeparateKey) == nil ? fallback.smartSeparateEnabled : defaults.bool(forKey: Self.smartSeparateKey)
         asksEachImport = defaults.bool(forKey: Self.asksEachImportKey)
         coreAIModelURL = defaults.string(forKey: Self.coreAIModelURLKey).map { URL(fileURLWithPath: $0) }
-        serverBaseURL = defaults.string(forKey: Self.serverBaseURLKey).flatMap(URL.init(string:)) ?? fallback.serverBaseURL
+        let storedServerURL = defaults.string(forKey: Self.serverBaseURLKey).flatMap(URL.init(string:)) ?? fallback.serverBaseURL
+        serverBaseURL = storedServerURL
         serverModelID = defaults.string(forKey: Self.serverModelIDKey) ?? fallback.serverModelID
         persistsAPIKey = defaults === UserDefaults.standard
-        serverAPIKey = persistsAPIKey ? (ModelServerCredentialStore.load() ?? "") : ""
+        serverAPIKey = persistsAPIKey ? (ModelServerCredentialStore.load(for: storedServerURL) ?? "") : ""
         // Absent = never set → the default; a stored 0 is the user's "server default" / "no limit".
         serverContextLength = (defaults.object(forKey: Self.serverContextLengthKey) as? Int) ?? ModelServerTranscriber.defaultContextLength
         serverMaxOutputTokens = (defaults.object(forKey: Self.serverMaxOutputTokensKey) as? Int) ?? ModelServerTranscriber.defaultMaxOutputTokens
         serverAllowsReasoning = defaults.bool(forKey: Self.serverAllowsReasoningKey)
         let storedImageSize = defaults.integer(forKey: Self.serverImageMaxPixelSizeKey)
         serverImageMaxPixelSize = storedImageSize > 0 ? storedImageSize : ModelServerTranscriber.defaultImageMaxPixelSize
+        appleIntelligenceDebugOptions = defaults.data(forKey: Self.appleIntelligenceDebugOptionsKey)
+            .flatMap { try? JSONDecoder().decode(AppleIntelligenceOptions.self, from: $0) } ?? .standard
         transcriptionPrompt = defaults.string(forKey: Self.promptKey) ?? fallback.transcriptionPrompt
         let storedTimeout = defaults.double(forKey: Self.timeoutKey)
         transformerTimeout = storedTimeout > 0 ? storedTimeout : fallback.transformerTimeout
@@ -290,22 +379,31 @@ final class OCREngineSettings {
 
     // MARK: Choosing an engine per import
 
-    /// Whether imports should stop to ask which model to use. Release builds have Apple Vision only, so there is nothing to ask.
-    var shouldAskEachImport: Bool {
-        #if DEBUG
-        asksEachImport
-        #else
-        false
-        #endif
+    /// Whether imports should stop to ask which model to use (Settings ▸ OCR Engine ▸ Always ask which model to use). Nothing is asked when Apple Vision turns out to be all there is.
+    var shouldAskEachImport: Bool { asksEachImport }
+
+    /// Whether there could be anything to ask: Apple Intelligence is available, or this build has other engines. The toggle is dimmed otherwise.
+    var canAskEachImport: Bool {
+        isAppleIntelligenceAvailable || OCREngineKind.availableOnThisPlatform.count > OCREngineKind.standard.count
     }
 
-    /// The engines an import could use right now, Apple Vision first: the on-device model when one is installed, and the models the configured server reports (asked with a short timeout — a server that isn't running simply contributes nothing; embedding models and models the server says can't read images are left out).
-    ///
-    /// TODO: Revisit the cap on server models. An alert has room for a handful of buttons, so only the first `maximumServerModels` are offered (the configured model always among them); a server with a long list needs a real picker.
+    /// The engines an import could use right now, Apple Vision first: Apple Intelligence when it is available, the Core AI model when one is installed, and **every** model the configured server reports that can read a page (asked with a short timeout — a server that isn't running simply contributes nothing; embedding models and models the server says can't read images are left out).
     func engineOptions() async -> [OCREngineOption] {
+        await engineChoices().options
+    }
+
+    /// `engineOptions()`, with what the server said about its models (for the sheet's runtime options).
+    func engineChoices() async -> (options: [OCREngineOption], catalog: ModelServerCatalog?) {
+        var catalog: ModelServerCatalog?
         var base = configuration
         base.kind = .vision
         var options = [OCREngineOption(title: String(localized: OCREngineKind.vision.label), configuration: base)]
+
+        if isAppleIntelligenceAvailable {
+            var system = base
+            system.kind = .appleIntelligence
+            options.append(OCREngineOption(title: String(localized: OCREngineKind.appleIntelligence.label), configuration: system))
+        }
 
         #if DEBUG
         if OCREngineKind.availableOnThisPlatform.contains(.coreAI), let modelURL = coreAIModelURL {
@@ -315,11 +413,10 @@ final class OCREngineSettings {
         }
 
         if OCREngineKind.availableOnThisPlatform.contains(.modelServer) {
-            let catalog = try? await ModelServerAPI.catalog(baseURL: serverBaseURL, apiKey: serverAPIKey, timeout: 3)
+            catalog = try? await ModelServerAPI.catalog(baseURL: serverBaseURL, apiKey: serverAPIKey, timeout: 3)
             // Models that can read a page (no embedding models), loaded ones first; the model chosen in Settings leads when the server still has it.
             let listed = catalog?.transcriptionModels.map(\.id) ?? []
-            var models = listed.filter { $0 == serverModelID } + listed.filter { $0 != serverModelID }
-            models = Array(models.prefix(Self.maximumServerModels))
+            let models = listed.filter { $0 == serverModelID } + listed.filter { $0 != serverModelID }
             for model in models {
                 var server = base
                 server.kind = .modelServer
@@ -328,10 +425,16 @@ final class OCREngineSettings {
             }
         }
         #endif
-        return options
+        return (options, catalog)
     }
 
-    static let maximumServerModels = 3
+    /// The configuration for reading with `option` **as the settings stand now**. The model sheet edits runtime options while it is up, so the configuration an option was listed with may be out of date by the time it is chosen.
+    func configuration(choosing option: OCREngineOption) -> OCREngineConfiguration {
+        var chosen = configuration
+        chosen.kind = option.configuration.kind
+        chosen.serverModelID = option.configuration.serverModelID
+        return chosen
+    }
 }
 
 /// One engine an import can be read with, as offered when MultiScan asks ("Apple Vision", an on-device model, a model on the server).
@@ -346,13 +449,18 @@ nonisolated struct OCREngineOption: Identifiable, Sendable, Equatable {
         self.title = title
         self.configuration = configuration
     }
+
+    /// Whether this is one of the engines beyond the two every build has (a Core AI model, a model on a server). With one of those among the options the question is asked in a sheet, not an alert.
+    var isBeyondStandardEngines: Bool {
+        !OCREngineKind.standard.contains(configuration.kind)
+    }
 }
 
 extension OCREngineConfiguration {
     /// What to call the engine while it is working ("Using Apple Vision", "Using qwen3-vl").
     var engineDisplayName: String {
         switch kind {
-        case .vision: String(localized: OCREngineKind.vision.label)
+        case .vision, .appleIntelligence: String(localized: kind.label)
         case .coreAI: coreAIModelURL?.lastPathComponent ?? String(localized: OCREngineKind.coreAI.label)
         case .modelServer: serverModelID.isEmpty ? String(localized: OCREngineKind.modelServer.label) : serverModelID
         }

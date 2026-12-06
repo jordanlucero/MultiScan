@@ -13,7 +13,7 @@
 //  - `POST /api/v1/models/unload` — unload an instance.
 //
 //  The rules MultiScan follows (`ModelServerCatalog.plan(for:)`):
-//  1. **A model that is already loaded is used as it is**, with the context it was loaded with. MultiScan never unloads or reloads a model on its own; only the buttons in Settings do.
+//  1. **A model that is already loaded is used as it is**, with the context it was loaded with. MultiScan never unloads or reloads a model on its own; only the Model options buttons (Settings, and the model sheet) do.
 //  2. **A model that isn't loaded is loaded by MultiScan**, with the context length from Settings, *before* the first page — never left to the server's load-on-request.
 //  3. Requests then name the loaded **instance**. (⚠️ Loading a model that is already loaded creates a second instance — "model:2" — and a second copy in memory. Always look before loading; `ModelServerAPI.load` is only called from a plan that found nothing loaded.)
 //
@@ -141,12 +141,12 @@ nonisolated enum ModelServerAPI {
         request.timeoutInterval = timeout
         authorize(&request, apiKey: apiKey)
         do {
-            let (data, response) = try await ModelServerTranscriber.session.data(for: request)
+            let (data, response) = try await ModelServerTranscriber.boundedData(for: request)
             if let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode), let catalog = decodeCatalog(data) {
                 return catalog
             }
         } catch let error as URLError {
-            throw ModelServerTranscriber.transcriptionError(for: error, address: baseURL.absoluteString)
+            throw ModelServerTranscriber.transcriptionError(for: error, address: ModelServerCredentialStore.displayAddress(of: baseURL))
         }
         let identifiers = try await ModelServerTranscriber.listModels(baseURL: baseURL, apiKey: apiKey, timeout: timeout)
         return ModelServerCatalog(models: identifiers.map { ServerModel(id: $0) }, managesModels: false)
@@ -216,14 +216,14 @@ nonisolated enum ModelServerAPI {
         request.httpBody = try JSONEncoder().encode(body)
         authorize(&request, apiKey: apiKey)
         do {
-            let (data, response) = try await ModelServerTranscriber.session.data(for: request)
+            let (data, response) = try await ModelServerTranscriber.boundedData(for: request)
             guard let http = response as? HTTPURLResponse else { throw ModelTranscriptionError.malformedResponse }
             guard (200..<300).contains(http.statusCode) else {
                 throw ModelTranscriptionError.server(status: http.statusCode, message: ModelServerTranscriber.errorMessage(from: data))
             }
             return data
         } catch let error as URLError {
-            throw ModelServerTranscriber.transcriptionError(for: error, address: baseURL.absoluteString)
+            throw ModelServerTranscriber.transcriptionError(for: error, address: ModelServerCredentialStore.displayAddress(of: baseURL))
         }
     }
 

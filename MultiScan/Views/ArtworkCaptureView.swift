@@ -5,7 +5,7 @@
 //  The macOS-screenshot-style capture overlay: the page image with a draggable, resizable rectangle; confirm to crop that region into a `PageCapture` that lands inline in the page text.
 //
 //  ## Flow
-//  1. Something opens a session — right-click / long-press on the viewer (seeded at that point), the Edit menu or More menu (seeded on the page's center), a page's context menu, or an existing capture's "Recapture…" (seeded with its rectangle).
+//  1. Something opens a session — right-click / long-press on the viewer (seeded at that point), the Edit menu or the review toolbar's Capture Artwork tool (seeded on the page's center), or an existing capture's "Recapture…" (seeded with its rectangle).
 //  2. `ArtworkCaptureView` decodes the page the way the viewer shows it (`PlatformImage.processedCGImage`: EXIF + rotation + adjustments baked in) and lets the user adjust the rectangle. Everything is in **normalized, upper-left-origin coordinates of that displayed image** — the same space `PageCapture.normalizedRect` is stored in, so a recapture starts exactly where the old one was.
 //  3. Capture → `CaptureService.makeCapture` crops off the main actor, encodes HEIC + a 400 px thumbnail, and creates (or updates) the `PageCapture`. The host (`ReviewView`) then inserts the reference attachment into the page text.
 //

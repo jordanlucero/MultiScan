@@ -157,6 +157,10 @@ enum ImportJournal {
         var placeholderName: String?
         /// How many launches have already picked this import up again (absent = none). See `ProjectImportPipeline.maximumAutomaticResumes`.
         var resumeCount: Int?
+        /// How many pages the project should have once this job's pages are all in (absent in entries written before this was recorded).
+        var expectedPageCount: Int?
+        /// `false` from the moment the job starts until its last page has been inserted. An import interrupted before that is short of pages — the scans that hadn't gone in were only ever in memory — and `resumeInterruptedImports` says so instead of quietly finishing a shorter project.
+        var pagesInserted: Bool?
 
         init(configuration: OCREngineConfiguration, smartSeparate: Bool, optimize: Bool, isNewProject: Bool, placeholderName: String?) {
             engineKind = configuration.kind.rawValue
@@ -198,10 +202,24 @@ enum ImportJournal {
         store(journal, in: defaults)
     }
 
+    /// Records that every page of the job is in the project: from here on an interruption costs nothing but time.
+    static func markPagesInserted(for uuid: UUID, in defaults: UserDefaults = .standard) {
+        var journal = load(from: defaults)
+        guard var entry = journal[uuid] else { return }
+        entry.pagesInserted = true
+        journal[uuid] = entry
+        store(journal, in: defaults)
+    }
+
     static func remove(_ uuid: UUID, from defaults: UserDefaults = .standard) {
         var journal = load(from: defaults)
         guard journal.removeValue(forKey: uuid) != nil else { return }
         store(journal, in: defaults)
+    }
+
+    /// Forgets every import (the store was reset: there are no projects left to resume one in).
+    static func removeAll(from defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: key)
     }
 
     private static func store(_ journal: [UUID: Entry], in defaults: UserDefaults) {
@@ -218,11 +236,14 @@ enum ImportJournal {
     static func configuration(for entry: Entry, settings: OCREngineSettings) -> OCREngineConfiguration {
         var configuration = settings.configuration
         if let kind = OCREngineKind(storedValue: entry.engineKind), OCREngineKind.availableOnThisPlatform.contains(kind) {
-            #if DEBUG
-            configuration.kind = kind
-            #endif
+            // An import that was being read by Apple Intelligence goes on with Apple Vision when Apple Intelligence has gone since (switched off, or its model is being updated): the pages are read now rather than left waiting for it.
+            configuration.kind = kind == .appleIntelligence && !settings.isAppleIntelligenceAvailable ? .vision : kind
         }
-        if let url = URL(string: entry.serverBaseURL) { configuration.serverBaseURL = url }
+        if let url = URL(string: entry.serverBaseURL) {
+            configuration.serverBaseURL = url
+            // The key that goes with *that* server — not whichever is configured now.
+            configuration.serverAPIKey = settings.apiKey(forServerAt: url)
+        }
         configuration.serverModelID = entry.serverModelID
         configuration.smartSeparateEnabled = entry.smartSeparate
         return configuration

@@ -37,6 +37,11 @@ nonisolated struct ChapterSection: Identifiable {
     var pages: [Page]
 
     var title: String? { mark?.title }
+
+    /// Whether the section's pages are folded away, given the folded chapters (`NavigationState.collapsedChapters`). Only a section with a header can be: the fold state is kept by first page, and a page can stop opening a chapter while it is in there (its mark removed, or handed on by a move) — the leading, untitled group then had its pages hidden and nothing on screen to bring them back.
+    func isFolded(in collapsed: Set<PersistentIdentifier>) -> Bool {
+        mark != nil && collapsed.contains(id)
+    }
 }
 
 nonisolated enum ChapterSections {

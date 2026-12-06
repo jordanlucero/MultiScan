@@ -210,6 +210,48 @@ struct IncrementalImportTests {
         #expect(cache.pages[1].plainText.contains("ALPHA"))
     }
 
+    @Test("Files picked for an open project are read when the addition's turn in the queue comes")
+    func anAdditionsFilesAreReadInItsTurn() async throws {
+        let document = Fixtures.makeProject(named: "Queued \(UUID().uuidString.prefix(8))", texts: ["old one"], in: context)
+        defer {
+            context.delete(document)
+            try? context.save()
+        }
+        final class Seen { var atSecondRead: [String?] = []; var order: [String] = [] }
+        let seen = Seen()
+        let pipeline = self.pipeline
+        let context = self.context
+        let vision = self.vision
+
+        // Two additions asked for one right after the other. Read up front, both sets of files were in hand (a PDF: rendered) before the first page of either was in the project.
+        let first = Task {
+            try await pipeline.addPages(to: document, in: context, engine: vision) {
+                seen.order.append("first read")
+                return [(data: Self.textScan("FIRSTADDED"), fileName: "first.jpg")]
+            }
+        }
+        let second = Task {
+            try await pipeline.addPages(to: document, in: context, engine: vision) {
+                seen.order.append("second read")
+                // The first addition is in the project, and read, by the time the second one's files are touched.
+                seen.atSecondRead = Fixtures.sortedPages(of: document).filter { $0.recognitionState == .recognized }.map(\.originalFileName)
+                return [(data: Self.textScan("SECONDADDED"), fileName: "second.jpg")]
+            }
+        }
+        _ = try await first.value
+        let result = try await second.value
+
+        #expect(seen.order == ["first read", "second read"])
+        #expect(seen.atSecondRead == ["page-1.jpg", "first.jpg"])
+        #expect(result.firstNewPageNumber == 3)
+        #expect(Fixtures.sortedPages(of: document).map(\.originalFileName) == ["page-1.jpg", "first.jpg", "second.jpg"])
+
+        // Nothing to add is not an error, and nothing is added.
+        let nothing = try await pipeline.addPages(to: document, in: context, engine: vision) { [] }
+        #expect(nothing.firstNewPageNumber == nil)
+        #expect(document.totalPages == 3)
+    }
+
     @Test("With Smart Separate on, a two-page scan becomes two pages that share one stored scan")
     func aSpreadIsSeparatedAsItIsRead() async throws {
         let settings = OCREngineSettings.shared

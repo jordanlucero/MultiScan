@@ -46,7 +46,8 @@ final class ShareModel {
 
         // A single shared file names the project, like a single folder does for an in-app import.
         if providers.count == 1, let suggested = providers[0].suggestedName, !suggested.isEmpty {
-            name = URL(fileURLWithPath: suggested).deletingPathExtension().lastPathComponent
+            // A title, not a path: "A/B Test.pdf" names the project "A/B Test", not "B Test".
+            name = (suggested as NSString).deletingPathExtension
         } else {
             name = nil
         }

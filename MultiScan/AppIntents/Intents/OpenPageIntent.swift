@@ -25,7 +25,7 @@ struct OpenPageIntent: OpenIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult {
-        router.open(project: target.projectID, page: target.pageNumber)
+        router.open(project: target.projectID, page: target.pageNumber, pageID: target.id)
         return .result()
     }
 }

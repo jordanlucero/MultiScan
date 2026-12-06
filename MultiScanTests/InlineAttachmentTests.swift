@@ -121,4 +121,49 @@ struct InlineAttachmentTests {
         #expect(page.attributedText.string == "Line one")
         #expect(page.unwrappedCaptures.isEmpty)
     }
+
+    // MARK: Illustrations in the Digest, and on a page that is turned
+
+    @Test func theDigestKeepsIllustrationsAsIllustrations() async {
+        let captureID = UUID()
+        let font = PageTextStyle.storageFont
+        let pageText = NSMutableAttributedString(string: "Text before the picture.\n", attributes: [.font: font])
+        pageText.append(InlineAttachments.attributedString(for: InlineAttachments.makeCaptureAttachment(captureID: captureID), font: font))
+        pageText.append(NSAttributedString(string: "\nText after the picture.", attributes: [.font: font]))
+
+        let snapshot = TextExporter.PageSnapshot(pageNumber: 1, fileName: "page.jpg", textData: RichTextArchiver.richTextData(from: pageText), wordCount: nil, charCount: nil)
+        let digest = await DigestComposer.compose(from: [snapshot], typography: .default).attributedText
+
+        // Still the reference the attachment views draw from — not the words "[Illustration]".
+        #expect(InlineAttachments.captureIDs(in: digest) == [captureID])
+        #expect(!digest.string.contains("["))
+
+        // Leaving the app is another matter: there the reference is resolved (to a note, when there is no image to embed).
+        var hasImages = false
+        let exported = TextExporter.resolveAttachments(in: digest, captures: [], options: DigestComposer.digestOptions, baseFont: font, hasImages: &hasImages)
+        #expect(InlineAttachments.captureIDs(in: exported).isEmpty)
+    }
+
+    @Test func turningAPageTurnsItsIllustrationsWithIt() throws {
+        let document = Fixtures.makeProject(texts: ["A page with a picture"], in: container.mainContext)
+        let page = Fixtures.sortedPages(of: document)[0]
+        let original = CGRect(x: 0.1, y: 0.2, width: 0.3, height: 0.2)
+        let capture = PageCapture(page: page, imageData: nil, thumbnailData: nil, normalizedRect: original, pixelSize: CGSize(width: 300, height: 200))
+        container.mainContext.insert(capture)
+        page.captures?.append(capture)
+
+        // A quarter turn clockwise: the top-left corner of the page becomes its top-right.
+        page.rotateDisplay(by: 90)
+        #expect(page.rotation == 90)
+        let turned = capture.normalizedRect
+        #expect(abs(turned.minX - 0.6) < 0.0001 && abs(turned.minY - 0.1) < 0.0001)
+        #expect(abs(turned.width - 0.2) < 0.0001 && abs(turned.height - 0.3) < 0.0001)
+
+        // All the way round (270 is "counterclockwise" three times over) and it is where it started.
+        page.rotateDisplay(by: 270)
+        #expect(page.rotation == 0)
+        let back = capture.normalizedRect
+        #expect(abs(back.minX - original.minX) < 0.0001 && abs(back.minY - original.minY) < 0.0001)
+        #expect(abs(back.width - original.width) < 0.0001 && abs(back.height - original.height) < 0.0001)
+    }
 }

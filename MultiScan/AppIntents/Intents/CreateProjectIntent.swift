@@ -43,9 +43,12 @@ struct CreateProjectIntent: AppIntent, LongRunningIntent, CancellableIntent {
     nonisolated enum CreateProjectError: Error, CustomLocalizedStringResourceConvertible {
         case nothingToScan
         case projectUnavailable
+        /// The store couldn't be loaded, or belongs to a newer version of the app (`AppModelContainer.isStoreUsable`). Shared with the other intents that write.
+        case libraryUnavailable
 
         var localizedStringResource: LocalizedStringResource {
             switch self {
+            case .libraryUnavailable: "MultiScan can’t open its library right now. Open the app for details."
             case .nothingToScan: "No images or PDF pages were found to scan."
             case .projectUnavailable: "The project was created but could not be loaded."
             }
@@ -54,6 +57,8 @@ struct CreateProjectIntent: AppIntent, LongRunningIntent, CancellableIntent {
 
     @MainActor
     func perform() async throws -> some ReturnsValue<ProjectEntity> & ProvidesDialog {
+        // With the recovery screen up, the container is an empty stand-in: a project created in it would be reported as created and be gone when the app quits.
+        guard AppModelContainer.isStoreUsable else { throw CreateProjectError.libraryUnavailable }
         let stagingDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("intent-import-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: stagingDirectory) }
@@ -62,27 +67,43 @@ struct CreateProjectIntent: AppIntent, LongRunningIntent, CancellableIntent {
         let requestedName = self.name
         let progress = self.progress
 
-        let projectID: UUID = try await performBackgroundTask { @MainActor @Sendable in
+        let (projectID, omissions): (UUID, [String]) = try await performBackgroundTask { @MainActor @Sendable in
             // `stageFiles` is `@concurrent`, so the copy/write loop runs off the main actor.
             let urls = try await Self.stageFiles(files, in: stagingDirectory)
 
             let pipeline = ProjectImportPipeline.shared
-            let prepared = try await pipeline.prepare(urls: urls) { estimate in
-                progress.totalUnitCount = Int64(max(estimate, 1))
-            }
-            guard !prepared.images.isEmpty else { throw CreateProjectError.nothingToScan }
-
-            let total = Int64(prepared.images.count)
-            progress.totalUnitCount = total
-
             let trimmedName = requestedName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let chosenName = trimmedName.isEmpty ? prepared.suggestedName : trimmedName
-            let projectName = chosenName ?? ProjectImportPipeline.defaultProjectName()
+            var omissions: [String] = []
+            var total: Int64 = 1
 
-            // Only a placeholder name may be replaced by the model's suggestion; a Shortcut that named the project keeps its name.
-            return try await pipeline.createProject(named: projectName, images: prepared.images, allowsAutomaticTitle: chosenName == nil) { fraction in
-                progress.completedUnitCount = Int64((fraction * Double(total)).rounded(.down))
+            // The files are read — a PDF rendered — when this project's turn in the import queue comes, like every other import: rendered on arrival, a Shortcut's PDF went through beside whatever was already importing. (No one to ask "which model?" here: the engine is what Settings says.)
+            let projectID = try await pipeline.importQueuedProject(
+                placeholderName: trimmedName.isEmpty ? nil : trimmedName,
+                engine: EngineChoice(configuration: OCREngineSettings.shared.configuration),
+                onPageProgress: { fraction in
+                    progress.completedUnitCount = Int64((fraction * Double(total)).rounded(.down))
+                }
+            ) {
+                let prepared = try await pipeline.prepare(urls: urls) { estimate in
+                    progress.totalUnitCount = Int64(max(estimate, 1))
+                }
+                guard !prepared.images.isEmpty else { throw CreateProjectError.nothingToScan }
+                // A PDF that came in without some of its pages: said in the result, as it is in the app.
+                omissions = prepared.failures.map { "\($0.fileName): \($0.message)" }
+
+                total = Int64(prepared.images.count)
+                progress.totalUnitCount = total
+
+                // Only a placeholder name may be replaced by the model's suggestion; a Shortcut that named the project keeps its name.
+                let chosenName = trimmedName.isEmpty ? prepared.suggestedName : trimmedName
+                return ProjectImportPipeline.QueuedInput(
+                    name: chosenName ?? ProjectImportPipeline.defaultProjectName(),
+                    images: prepared.images,
+                    allowsAutomaticTitle: chosenName == nil
+                )
             }
+            guard let projectID else { throw CreateProjectError.nothingToScan }
+            return (projectID, omissions)
         } onCancel: { _ in
             // The OCR loop observes task cancellation; the staging directory is removed by `defer`.
         }
@@ -90,9 +111,15 @@ struct CreateProjectIntent: AppIntent, LongRunningIntent, CancellableIntent {
         guard let entity = await store.projectEntity(uuid: projectID) else {
             throw CreateProjectError.projectUnavailable
         }
+        guard !omissions.isEmpty else {
+            return .result(
+                value: entity,
+                dialog: IntentDialog("Created “\(entity.name)” with \(entity.pageCount) pages.")
+            )
+        }
         return .result(
             value: entity,
-            dialog: IntentDialog("Created “\(entity.name)” with \(entity.pageCount) pages.")
+            dialog: IntentDialog("Created “\(entity.name)” with \(entity.pageCount) pages. \(omissions.joined(separator: " "))")
         )
     }
 
@@ -101,8 +128,16 @@ struct CreateProjectIntent: AppIntent, LongRunningIntent, CancellableIntent {
     private nonisolated static func stageFiles(_ files: [IntentFile], in directory: URL) async throws -> [URL] {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         var urls: [URL] = []
+        var stagedNames: [String] = []
         for (index, file) in files.enumerated() {
-            let fileName = file.filename.isEmpty ? "file-\(index + 1)" : file.filename
+            // The filename is whatever the shortcut made it. It becomes one path component of the staging directory (never a way out of it), and its own: two files that share a name — two photos called "image.jpg" is ordinary in Shortcuts — used to fail the run with "file exists", or, handed over as data, quietly replace one another and come in as the same page twice.
+            var safeName = SharedImportInbox.safeFileName(file.filename, fallback: "file-\(index + 1)")
+            // The import goes by what a file *is*, which on disk is its extension. A file handed over without one ("Scan") was passed by as unsupported.
+            if (safeName as NSString).pathExtension.isEmpty, let fileExtension = file.type?.preferredFilenameExtension {
+                safeName += "." + fileExtension
+            }
+            let fileName = SharedImportInbox.uniqueFileName(for: safeName, among: stagedNames)
+            stagedNames.append(fileName)
             let destination = directory.appendingPathComponent(fileName)
             if let sourceURL = file.fileURL {
                 let accessed = sourceURL.startAccessingSecurityScopedResource()

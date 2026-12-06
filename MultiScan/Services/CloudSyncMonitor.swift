@@ -19,6 +19,9 @@ import Observation
 final class CloudSyncMonitor {
     static let shared = CloudSyncMonitor()
 
+    /// UserDefaults key for when iCloud last *finished* bringing changes down to this device without an error. `SchemaValidationService.mayHeal` reads it: proof that sync was working, which is what tells a project that has stopped arriving from a device that was offline.
+    nonisolated static let lastSuccessfulImportKey = "multiScanLastSuccessfulCloudImport"
+
     /// A CloudKit import (records coming down into the local store) is running.
     private(set) var isDownloading = false
 
@@ -43,17 +46,21 @@ final class CloudSyncMonitor {
                   event.type == .import else { return }
             let identifier = event.identifier
             let isRunning = event.endDate == nil
+            let finishedAt = event.succeeded ? event.endDate : nil
             Task { @MainActor in
-                CloudSyncMonitor.shared.record(importEvent: identifier, isRunning: isRunning)
+                CloudSyncMonitor.shared.record(importEvent: identifier, isRunning: isRunning, finishedAt: finishedAt)
             }
         }
     }
 
-    private func record(importEvent identifier: UUID, isRunning: Bool) {
+    private func record(importEvent identifier: UUID, isRunning: Bool, finishedAt: Date?) {
         if isRunning {
             activeImports.insert(identifier)
         } else {
             activeImports.remove(identifier)
+        }
+        if let finishedAt {
+            UserDefaults.standard.set(finishedAt, forKey: Self.lastSuccessfulImportKey)
         }
         let downloading = !activeImports.isEmpty
         if downloading != isDownloading { isDownloading = downloading }
@@ -65,7 +72,7 @@ extension Document {
     ///
     /// CloudKit delivers `Document`, `Page`, and `SharedScan` records separately and in no guaranteed order, so both gaps are ordinary while a project is syncing down. A `Page` record carries its image and text with it, so a page that is present is complete. Stored columns and relationship faults only — no image is read.
     var isAwaitingCloudData: Bool {
-        let pages = unwrappedPages
+        let pages = lightweightPages()
         if totalPages > pages.count { return true }
         return pages.contains { $0.splitPosition != 0 && $0.sharedScan == nil }
     }

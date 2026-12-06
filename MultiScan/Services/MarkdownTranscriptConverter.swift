@@ -45,15 +45,9 @@ nonisolated enum MarkdownTranscriptConverter {
         return build(from: parsed)
     }
 
-    /// Markdown-based engines often wrap the whole answer in ```markdown … ``` despite instructions. Remove exactly one outer fence.
+    /// Markdown-based engines often wrap the whole answer in ```markdown … ``` despite instructions. Removes exactly one such fence — by the transcriber's rule (`ModelTranscriber.strippingOuterCodeFence`), which leaves a page that *is* a code listing alone. A looser rule here undid that care on the very next step.
     static func stripOuterCodeFence(_ text: String) -> String {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("```"), trimmed.hasSuffix("```") else { return text }
-        var lines = trimmed.components(separatedBy: "\n")
-        guard lines.count >= 2 else { return text }
-        lines.removeFirst() // ```markdown
-        lines.removeLast()  // ```
-        return lines.joined(separator: "\n")
+        ModelTranscriber.strippingOuterCodeFence(text)
     }
 
     // MARK: - Building
@@ -72,6 +66,8 @@ nonisolated enum MarkdownTranscriptConverter {
         var kind: Kind
         /// Identity of the innermost block component, so two adjacent paragraphs stay separate.
         var identity: Int
+        /// Identity of the list item the block sits in directly, when it is in one. An item can hold several blocks (two paragraphs, a paragraph and a quote); they share this.
+        var listItem: Int?
         var runs: [(text: String, inline: InlinePresentationIntent?)]
     }
 
@@ -84,11 +80,11 @@ nonisolated enum MarkdownTranscriptConverter {
         for run in parsed.runs {
             let text = String(parsed[run.range].characters)
             let intent = run.presentationIntent
-            let (kind, identity) = classify(intent)
+            let (kind, identity, listItem) = classify(intent)
             if let last = blocks.last, last.identity == identity, last.kind == kind {
                 blocks[blocks.count - 1].runs.append((text, run.inlinePresentationIntent))
             } else {
-                blocks.append(Block(kind: kind, identity: identity, runs: [(text, run.inlinePresentationIntent)]))
+                blocks.append(Block(kind: kind, identity: identity, listItem: listItem, runs: [(text, run.inlinePresentationIntent)]))
             }
         }
 
@@ -98,6 +94,8 @@ nonisolated enum MarkdownTranscriptConverter {
         var tableCells: [Int: [Int: [Int: String]]] = [:]   // table → row → column → text
         var tableOrder: [Int] = []
         var pendingTableID: Int?
+        /// List items whose marker has been written. An item's later blocks continue it on a line of their own, without a second "2. ".
+        var markedListItems: Set<Int> = []
 
         func flushPendingTable() {
             guard let id = pendingTableID, let rows = tableCells[id] else { pendingTableID = nil; return }
@@ -141,8 +139,11 @@ nonisolated enum MarkdownTranscriptConverter {
 
             case .listItem(let ordinal):
                 appendParagraphBreakIfNeeded(output, font: base)
-                let marker = ordinal.map { "\($0). " } ?? "• "
-                output.append(NSAttributedString(string: marker, attributes: [.font: base]))
+                // One marker per item, not per block: an item of two paragraphs used to come out as two items with the same number.
+                if block.listItem.map({ markedListItems.insert($0).inserted }) ?? true {
+                    let marker = ordinal.map { "\($0). " } ?? "• "
+                    output.append(NSAttributedString(string: marker, attributes: [.font: base]))
+                }
                 output.append(inlineText(block.runs, font: base))
                 output.append(NSAttributedString(string: "\n", attributes: [.font: base]))
 
@@ -188,10 +189,11 @@ nonisolated enum MarkdownTranscriptConverter {
     }
 
     /// Maps a run's block structure to a block kind and an identity for grouping.
-    private static func classify(_ intent: PresentationIntent?) -> (Block.Kind, Int) {
-        guard let intent else { return (.paragraph, -1) }
+    private static func classify(_ intent: PresentationIntent?) -> (kind: Block.Kind, identity: Int, listItem: Int?) {
+        guard let intent else { return (.paragraph, -1, nil) }
         // Components are ordered innermost-first.
         var listOrdinal: Int?
+        var listItemIdentity: Int?
         var inList = false
         var tableIndex: Int?
         var rowIndex: Int?
@@ -201,14 +203,22 @@ nonisolated enum MarkdownTranscriptConverter {
         var isCode = false
         var isBreak = false
         var innermostIdentity = -1
+        // Components run from the innermost outwards. A nested item is described by the *first* list item and the *first* list met — the ones it sits in directly; letting the enclosing ones overwrite them gave an inner bullet its parent's number ("2. inner bullet") and inner numbers a bullet.
+        var sawListItem = false
+        var innermostListIsOrdered: Bool?
 
         for (index, component) in intent.components.enumerated() {
             if index == 0 { innermostIdentity = component.identity }
             switch component.kind {
             case .header(let level): heading = level
-            case .listItem(let ordinal): listOrdinal = ordinal
-            case .orderedList: inList = true
-            case .unorderedList: inList = true; if listOrdinal != nil { listOrdinal = nil }
+            case .listItem(let ordinal):
+                if !sawListItem { listOrdinal = ordinal; listItemIdentity = component.identity; sawListItem = true }
+            case .orderedList:
+                inList = true
+                if innermostListIsOrdered == nil { innermostListIsOrdered = true }
+            case .unorderedList:
+                inList = true
+                if innermostListIsOrdered == nil { innermostListIsOrdered = false }
             case .table: tableIndex = component.identity
             case .tableRow(let row): rowIndex = row
             case .tableCell(let column): columnIndex = column
@@ -222,18 +232,16 @@ nonisolated enum MarkdownTranscriptConverter {
         }
 
         if let tableIndex, let rowIndex, let columnIndex {
-            return (.tableCell(table: tableIndex, row: rowIndex, column: columnIndex), innermostIdentity)
+            return (.tableCell(table: tableIndex, row: rowIndex, column: columnIndex), innermostIdentity, nil)
         }
-        if isBreak { return (.thematicBreak, innermostIdentity) }
-        if let heading { return (.heading(heading), innermostIdentity) }
+        if isBreak { return (.thematicBreak, innermostIdentity, nil) }
+        if let heading { return (.heading(heading), innermostIdentity, nil) }
         if inList || listOrdinal != nil {
-            // Ordered lists report the ordinal on the list item; unordered lists report ordinal too (1-based position) — distinguish by the list kind.
-            let components = intent.components
-            let isOrdered = components.contains { if case .orderedList = $0.kind { return true } else { return false } }
-            return (.listItem(ordinal: isOrdered ? listOrdinal : nil), innermostIdentity)
+            // Ordered lists report the ordinal on the list item; unordered lists report ordinal too (1-based position) — distinguish by the kind of the list the item is in.
+            return (.listItem(ordinal: innermostListIsOrdered == true ? listOrdinal : nil), innermostIdentity, listItemIdentity)
         }
-        if isCode { return (.codeBlock, innermostIdentity) }
-        if isQuote { return (.blockQuote, innermostIdentity) }
-        return (.paragraph, innermostIdentity)
+        if isCode { return (.codeBlock, innermostIdentity, nil) }
+        if isQuote { return (.blockQuote, innermostIdentity, nil) }
+        return (.paragraph, innermostIdentity, nil)
     }
 }

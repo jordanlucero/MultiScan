@@ -7,7 +7,7 @@
 //  The import pipeline (`ProjectImportPipeline`) reads a project one page at a time, in two stages, so pages can be shown — and the project opened — while the import is still running:
 //
 //  1. **`readLayout(of:fileName:smartSeparate:)`** — decode the scan, turn it upright (EXIF), and run `VisionDocumentRecognizer` → `VisionDocumentLayout` + transcript. **Always**, whatever the primary engine, and always on the pixels as imported. With Smart Separate on, `PageSplitter` looks at the line geometry; a two-page scan comes back as two regions, each read by Vision again as its own page (a half's paragraph grouping is not a sub-rectangle of the spread's) and each with its own thumbnail. Nothing is cropped on disk: the pipeline stores the scan once (`SharedScan`) and each page records its region (`Page.imageCrop`).
-//  2. **`primaryText(for:layoutData:…)`** — the text that goes into `richTextData`: Vision's transcript as it stands, or — with a transformer engine — the model's markdown via `MarkdownTranscriptConverter`. A transformer failure or timeout falls back to Vision's text and is recorded in `ocrEngine` as `vision(fallback: …)`.
+//  2. **`primaryText(for:layoutData:…)`** — the text that goes into `richTextData`: Vision's transcript as it stands, or — with a transformer engine — the model's markdown via `MarkdownTranscriptConverter`. (Apple Intelligence reads the picture itself; a page Vision found no text on isn't sent to it.) A transformer failure or timeout falls back to Vision's text and is recorded in `ocrEngine` as `vision(fallback: …)`.
 //
 //  The stages are separate because the engine may not be known when the import starts ("always ask which model"): Vision gets going at once, and the model reads each page when the user has answered.
 //
@@ -65,10 +65,13 @@ nonisolated enum OCRService {
         var richTextData: Data?
         var engine = OCREngineKind.vision.provenanceIdentifier(modelName: nil)
 
-        if let transcriber, configuration.usesTransformer {
+        // A page Vision found nothing on is left to Vision when the transcriber says so (Apple Intelligence answers "[Illustration]" for a blank page): it stays a blank page.
+        let hasNothingToRead = transcriber?.skipsPagesWithoutVisionText == true && visionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        if let transcriber, configuration.usesTransformer, !hasNothingToRead {
             do {
                 let markdown = try await ModelTranscriber.withTimeout(configuration.transformerTimeout) {
-                    try await transcriber.transcribe(image, orientation: .up, prompt: configuration.transcriptionPrompt)
+                    try await transcriber.transcribe(image, orientation: .up, prompt: configuration.transcriptionPrompt, visionTranscript: visionText)
                 }
                 let attributed = MarkdownTranscriptConverter.attributedString(fromMarkdown: ModelTranscriber.cleanedTranscript(markdown))
                 if attributed.length > 0 {
@@ -82,7 +85,11 @@ nonisolated enum OCRService {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                logger.error("Transformer transcription failed for \(fileName, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                // The deadline cancelled the call, so the transcriber never saw a failure of its own: tell it (the circuit breaker counts these).
+                if case ModelTranscriptionError.timedOut(let seconds) = error {
+                    transcriber.deadlineExpired(after: seconds)
+                }
+                logger.error("Transformer transcription failed for \(fileName, privacy: .private): \(error.localizedDescription, privacy: .public)")
                 engine = "vision(fallback: \(error.localizedDescription.prefix(80)))"
             }
         }
@@ -119,7 +126,7 @@ nonisolated enum OCRService {
     static func readLayout(of data: Data, fileName: String, smartSeparate: Bool) async throws -> LayoutPass {
         guard let decoded = PlatformImage.decodedImage(from: data),
               let upright = PlatformImage.oriented(decoded.image, decoded.orientation) else {
-            logger.error("Failed to load image: \(fileName, privacy: .public)")
+            logger.error("Failed to load image: \(fileName, privacy: .private)")
             throw OCRError.imageLoadError
         }
 
@@ -144,7 +151,7 @@ nonisolated enum OCRService {
                 ))
             }
             if regions.count == 2 { return LayoutPass(regions: regions) }
-            logger.warning("Smart Separate wanted to split \(fileName, privacy: .public) but a region was too small to use; keeping the whole scan")
+            logger.warning("Smart Separate wanted to split \(fileName, privacy: .private) but a region was too small to use; keeping the whole scan")
         }
 
         return LayoutPass(regions: [LayoutPass.Region(crop: nil, layoutData: layout.encoded(), transcript: layout.transcript, thumbnailData: nil, splitPosition: 0)])
@@ -172,7 +179,7 @@ nonisolated enum OCRService {
             )
         }
         guard let image = PlatformImage.recognitionImage(from: source, userRotation: 0) else {
-            logger.error("Failed to load image: \(fileName, privacy: .public)")
+            logger.error("Failed to load image: \(fileName, privacy: .private)")
             throw OCRError.imageLoadError
         }
         return try await recognize(image, layout: layout, fileName: fileName, configuration: configuration, transcriber: transcriber)

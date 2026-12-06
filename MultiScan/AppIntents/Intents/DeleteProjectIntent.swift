@@ -15,6 +15,9 @@ struct DeleteProjectIntent: DeleteIntent {
     )
     nonisolated static var allowedExecutionTargets: IntentExecutionTargets { .main }
 
+    /// Deleting projects takes an unlocked device: without this the intent runs — confirmation dialog and all — from the Lock Screen, for whoever is holding the phone.
+    nonisolated static var authenticationPolicy: IntentAuthenticationPolicy { .requiresAuthentication }
+
     nonisolated init() {}
 
     @Parameter(title: "Projects", requestValueDialog: "Which projects should be deleted?")
@@ -27,6 +30,7 @@ struct DeleteProjectIntent: DeleteIntent {
     // Witnesses of App Intents' nonisolated requirements are inferred nonisolated; this one writes the main context, so it must say @MainActor.
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        guard AppModelContainer.isStoreUsable else { throw CreateProjectIntent.CreateProjectError.libraryUnavailable }
         guard !entities.isEmpty else {
             return .result(dialog: IntentDialog("No projects were selected."))
         }
@@ -35,7 +39,7 @@ struct DeleteProjectIntent: DeleteIntent {
             actionName: .do,
             dialog: IntentDialog("Delete \(entities.count) projects (\(names))? This cannot be undone.")
         )
-        let deleted = try ProjectMaintenance.deleteProjects(
+        let deleted = try await ProjectMaintenance.deleteProjects(
             uuids: entities.map(\.id),
             context: AppModelContainer.shared.mainContext
         )

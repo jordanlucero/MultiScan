@@ -22,7 +22,8 @@ struct ShareView: View {
                     .font(.headline)
                 Text("Open MultiScan to start scanning.")
                     .foregroundStyle(.secondary)
-                Button { model.cancel() } label: {
+                // The items were staged: this completes the request. (`cancel()` here told the host app the share had been cancelled.)
+                Button { model.finish() } label: {
                 Image(systemName: "checkmark")
             }
                 .buttonStyle(.glassProminent)

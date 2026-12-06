@@ -74,6 +74,9 @@ nonisolated final class Page {
     var visionLayoutData: Data?
 
     /// Vision's plain transcript of this page's image (`DocumentObservation.Container.Text.transcript`), stored even when another engine wrote `richTextData`, so both results survive side by side. `nil` for legacy rows and for pages created before 2.0.
+    ///
+    /// **Encrypted in CloudKit**, like `plainText` and for the same reason: it is a complete, readable copy of the page's text in an ordinary record field. CloudKit accepts encryption only on a field that is new to the schema — this one is, as long as schema 3 has not been promoted (a development environment that already has a plain `CD_visionTranscript` must be reset before `-initializeCloudKitSchema` runs again). No `#Index` on it, ever.
+    @Attribute(.allowsCloudEncryption)
     var visionTranscript: String?
 
     /// Identifier of the OCR engine whose output became `richTextData` at import — see `OCREngineKind.provenanceIdentifier(…)` (e.g. `"vision"`, `"server:qwen2.5-vl-7b"`). `nil` for legacy rows (which were all Vision).
@@ -115,7 +118,10 @@ nonisolated final class Page {
             RichTextArchiver.attributedString(from: richTextData)
         }
         set {
-            richTextData = RichTextArchiver.richTextData(from: newValue)
+            // Text that can't be encoded with its attachments is stored without them; text that can't be encoded at all leaves the blob as it was. Writing `nil` here replaced a page's formatted text with nothing.
+            if let data = RichTextArchiver.richTextData(from: newValue) ?? RichTextArchiver.rtfData(from: newValue) {
+                richTextData = data
+            }
             plainText = InlineAttachments.searchablePlainText(of: newValue)
             // Anything written into a page that was found empty (an illustration captured on it, say) ends the "No text" state.
             if recognitionState == .empty, newValue.length > 0 { recognitionState = .recognized }
@@ -246,7 +252,17 @@ nonisolated final class Page {
 
     /// `true` once the page's text has been changed since import or the page was marked reviewed — what "this will replace the page's text" confirmations key on. Imports stamp `createdAt` and `lastModified` together; every later text write moves `lastModified`.
     var hasBeenEditedOrReviewed: Bool {
-        isDone || lastModified.timeIntervalSince(createdAt) > 2
+        isDone || isTextEditedSinceRead
+    }
+
+    /// Whether the text has been written since it was last read from the image (import, Recognize Text Again, Restore Apple Vision Text, Smart Separate).
+    var isTextEditedSinceRead: Bool {
+        lastModified.timeIntervalSince(createdAt) > 2
+    }
+
+    /// The text now on the page is a reading of its image, not someone's edit. Every path that *reads* a page calls this after writing the text — writing moves `lastModified`, and without this a page read again once counted as "edited" for good, so every later confirmation warned about work that was never done.
+    func markTextAsRead() {
+        createdAt = lastModified
     }
 
     /// The localized "Page N" label used by thumbnails, the page grid, rotors, and accessibility labels.
@@ -344,6 +360,20 @@ nonisolated final class Document {
         pages ?? []
     }
 
+    /// The project's pages for a caller that only needs their small columns — page number, review mark, dates, identity, file name, split position — and none of what makes a page row heavy.
+    ///
+    /// ⚠️ **Walking `pages` loads every page's whole row**, and a row holds the page's thumbnail and both plain transcripts inline (only the scan and the rich text are external files). Measured on a 3,000-page library: about 150 MB to read one integer per page. Home's cards, the launch-time integrity pass, the uuid backfill, and the Spotlight fingerprints all did exactly that, for every project.
+    ///
+    /// So the pages are fetched first with only those columns (`propertiesToFetch`), and the relationship is read while they are held: SwiftData hands back the page objects it already has instead of loading them again (the same walk then costs about 6 MB). The result is the relationship's own array — same pages, same observation, same pending changes as `unwrappedPages`. Reading any other property of one of these pages loads that page's row, which is the point: the card that shows one thumbnail loads one. If the fetch can't run (no context yet, a store that refuses it) this is simply `unwrappedPages`.
+    func lightweightPages() -> [Page] {
+        guard let modelContext else { return unwrappedPages }
+        let id = persistentModelID
+        var descriptor = FetchDescriptor<Page>(predicate: #Predicate { $0.document?.persistentModelID == id })
+        descriptor.propertiesToFetch = [\.pageNumber, \.isDone, \.lastModified, \.uuid, \.plainTextUpdatedAt, \.originalFileName, \.splitPosition]
+        let loaded = try? modelContext.fetch(descriptor)
+        return withExtendedLifetime(loaded) { unwrappedPages }
+    }
+
     /// Pages sorted by page number — the order every list, export, and the Digest show.
     var sortedPages: [Page] {
         unwrappedPages.sorted { $0.pageNumber < $1.pageNumber }
@@ -398,7 +428,7 @@ nonisolated final class Document {
 
     /// Returns the most recently modified page (for thumbnail preview)
     var lastModifiedPage: Page? {
-        unwrappedPages.max(by: { $0.lastModified < $1.lastModified })
+        lightweightPages().max(by: { $0.lastModified < $1.lastModified })
     }
 
     /// Returns the date of the most recent modification (project metadata or any page)
@@ -409,7 +439,7 @@ nonisolated final class Document {
     /// Completion percentage as integer (0-100)
     var completionPercentage: Int {
         guard totalPages > 0 else { return 0 }
-        return Int(Double(unwrappedPages.filter { $0.isDone }.count) / Double(totalPages) * 100)
+        return Int(Double(lightweightPages().count(where: \.isDone)) / Double(totalPages) * 100)
     }
 
     /// Formatted storage size string (e.g., "45.2 MB")
@@ -442,6 +472,16 @@ nonisolated final class Document {
 }
 
 nonisolated extension Page {
+    /// Turns the page's picture by `degrees` clockwise (a multiple of 90; non-destructive, like `rotation` itself) — and takes the rectangles of its illustrations along. A capture's `normalizedRect` is in the page *as displayed*; left behind, it pointed at the wrong part of the turned page (where Recapture… starts, and where Rejoin puts the illustration on the whole scan).
+    func rotateDisplay(by degrees: Int) {
+        rotation = (((rotation + degrees) % 360) + 360) % 360
+        // Each capture once, however the relationship lists it: a rectangle turned twice is in the wrong place again.
+        var turned = Set<PersistentIdentifier>()
+        for capture in unwrappedCaptures where turned.insert(capture.persistentModelID).inserted {
+            capture.normalizedRect = NormalizedGeometry.clampedToUnit(NormalizedGeometry.rotated(capture.normalizedRect, clockwise: degrees))
+        }
+    }
+
     /// What this page contributes to its project's storage figure: its own image, thumbnail, text, layout, and captures. A shared scan is not included — it belongs to the project, however many pages show it. Reads this page's blobs (one image), not the project's.
     var storageBytes: Int64 {
         var bytes = Int64(imageData?.count ?? 0)

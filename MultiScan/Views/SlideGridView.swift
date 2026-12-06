@@ -116,7 +116,7 @@ struct SlideGridView: View {
                 LazyVGrid(columns: columns, spacing: 12) {
                     ForEach(sections) { section in
                         Section {
-                            if !collapsed.contains(section.id) {
+                            if !section.isFolded(in: collapsed) {
                                 ForEach(section.pages) { page in
                                     Button {
                                         navigationState.goToPage(pageNumber: page.pageNumber)
@@ -180,7 +180,7 @@ struct SlideGridView: View {
             .animation(.default, value: isAddingPages)
             .pageMenuDialogs(menuRequests, navigationState: navigationState)
             // The "which model?" question for pages added from this sheet: it is the frontmost presenter while it is up.
-            .engineChoiceAlert()
+            .engineChoicePrompt()
             .searchable(text: $searchText, prompt: "Search")
             .navigationTitle("Pages")
             .navigationBarTitleDisplayMode(.inline)

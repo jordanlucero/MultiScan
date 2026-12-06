@@ -36,7 +36,7 @@ struct PageTextControllerTests {
         let page = Fixtures.sortedPages(of: document)[0]
         let controller = PageTextController(page: page)
 
-        controller.removePageNumberTokens(["42"], actionName: "Remove Page Number")
+        controller.removePageNumberTokens([.init("42", scope: .firstLine)], actionName: "Remove Page Number")
         #expect(page.plainText == "Chapter One\nBody")
 
         controller.removeLine(matching: "chapter one", stripNumbers: true, actionName: "Remove Header")
@@ -44,7 +44,7 @@ struct PageTextControllerTests {
 
         // No-op edits don't dirty the page
         let before = page.lastModified
-        controller.removePageNumberTokens(["99"], actionName: "Nothing")
+        controller.removePageNumberTokens([.init("99")], actionName: "Nothing")
         #expect(page.lastModified == before)
     }
 

@@ -125,6 +125,8 @@ final class PageTextView: UITextView {
         // System-provided formatting controls (edit menu / keyboard) — the app
         // deliberately ships no in-app formatting buttons on iOS.
         textView.allowsEditingTextAttributes = editable
+        // Pasted and dropped content loses its pictures and files (see the `UITextPasteDelegate` conformance below).
+        textView.pasteDelegate = textView
         textView.isFindInteractionEnabled = true
         textView.alwaysBounceVertical = true
         textView.keyboardDismissMode = .interactive
@@ -138,6 +140,32 @@ final class PageTextView: UITextView {
         ]
         // Smart quotes/dashes and autocorrection stay at the system defaults (on) — see the file comment.
         return textView
+    }
+}
+
+extension PageTextView: UITextPasteDelegate {
+    /// What a paste or a drop puts into the text: the pasted strings as they are, minus every attachment that isn't one of MultiScan's own references.
+    ///
+    /// A pasted photo is not a supported attachment — the Mac editor refuses them (`importsGraphics = false`) — and nothing downstream drops one: its full bytes would be stored inside the page's text and again in the project's export cache, re-encoded on every save. A folder or package attachment is worse (see `InlineAttachments.kind(of:)`). MultiScan's capture and table references are kept, so an illustration can be moved by cut and paste.
+    func textPasteConfigurationSupporting(
+        _ textPasteConfigurationSupporting: any UITextPasteConfigurationSupporting,
+        combineItemAttributedStrings itemStrings: [NSAttributedString],
+        for textRange: UITextRange
+    ) -> NSAttributedString {
+        let combined = NSMutableAttributedString()
+        for string in itemStrings { combined.append(string) }
+
+        var foreign: [NSRange] = []
+        InlineAttachments.enumerateAttachments(in: combined) { attachment, range in
+            switch InlineAttachments.kind(of: attachment) {
+            case .capture, .table: break
+            case .image, .unknown: foreign.append(range)
+            }
+        }
+        for range in foreign.reversed() {
+            combined.deleteCharacters(in: range)
+        }
+        return combined
     }
 }
 

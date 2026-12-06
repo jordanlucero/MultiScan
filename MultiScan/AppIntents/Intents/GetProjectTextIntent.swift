@@ -14,6 +14,9 @@ struct GetProjectTextIntent: AppIntent {
         categoryName: "Projects"
     )
 
+    /// The whole recognized text of a scanned document is not for a locked device (the default policy allows an intent to run there).
+    nonisolated static var authenticationPolicy: IntentAuthenticationPolicy { .requiresAuthentication }
+
     nonisolated init() {}
 
     @Parameter(title: "Project", requestValueDialog: "Which project?")

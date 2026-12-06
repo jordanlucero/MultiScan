@@ -27,6 +27,7 @@ struct MultiScanCommands: Commands {
     @FocusedBinding(\.showDigest) private var showDigest
     @FocusedBinding(\.showChapterEditor) private var showChapterEditor
     @FocusedBinding(\.showPageNumbering) private var showPageNumbering
+    @FocusedBinding(\.showProgress) private var showProgress
     @FocusedValue(\.pageActions) private var pageActions
 
     private var document: Document? { navigationState?.selectedDocument }
@@ -38,6 +39,8 @@ struct MultiScanCommands: Commands {
         formatCommands
         imageCommands
         viewCommands
+        // View ▸ Customize Toolbar… (and Show / Hide Toolbar on the Mac) for the review toolbar. It is unavailable where the toolbar in front isn't customizable (Home).
+        ToolbarCommands()
 
         #if os(macOS)
         // ⚠️ WORKAROUND: goes away with the custom Settings window (see SettingsView.swift).
@@ -88,7 +91,8 @@ struct MultiScanCommands: Commands {
             Button("Smart Separate Pages…", systemImage: "rectangle.split.2x1") {
                 pageActions?.separateProject?()
             }
-            .disabled(pageActions?.separateProject == nil)
+            // Not while the project is importing: the import owns the page structure until it finishes.
+            .disabled(pageActions?.separateProject == nil || navigationState?.isStructureLocked == true)
         }
     }
 
@@ -153,7 +157,7 @@ struct MultiScanCommands: Commands {
                 showDeletePageConfirmation = true
             }
             .keyboardShortcut(.delete, modifiers: [.command])
-            .disabled(currentPage == nil || (document?.totalPages ?? 0) <= 1 || showDeletePageConfirmation == nil)
+            .disabled(currentPage == nil || (document?.totalPages ?? 0) <= 1 || showDeletePageConfirmation == nil || navigationState?.isStructureLocked == true)
         }
     }
 
@@ -192,7 +196,7 @@ struct MultiScanCommands: Commands {
     /// Display options for the page image only: rotation, the two adjustments, HDR. Anything that changes the page's content or structure (capturing artwork, separating / rejoining a scan, reading the text again) is under Edit.
     private var imageCommands: some Commands {
         CommandMenu("Image") {
-            PageRotationButtons(page: currentPage, showsKeyboardShortcuts: true)
+            PageRotationButtons(page: currentPage, navigationState: navigationState, showsKeyboardShortcuts: true)
 
             Divider()
 
@@ -222,6 +226,16 @@ struct MultiScanCommands: Commands {
 
             Toggle("Show Smart Cleanup", isOn: $showSmartCleanup)
                 .keyboardShortcut("K", modifiers: [.command, .shift])
+
+            // Review progress. The Mac has a window for it, which shows whichever project is in front; on iPad it is the Progress tool's popover.
+            #if os(macOS)
+            ProgressWindowCommand()
+            #else
+            Button("Show Progress", systemImage: "flag.pattern.checkered") {
+                showProgress = true
+            }
+            .disabled(showProgress == nil)
+            #endif
 
             Divider()
 

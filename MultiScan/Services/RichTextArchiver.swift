@@ -318,8 +318,9 @@ nonisolated enum RichTextArchiver {
     }
 
     /// Normalizes editor content for persistence (canonical storage font).
-    static func normalizedForStorage(_ attributedString: NSAttributedString) -> NSAttributedString {
-        normalizing(attributedString, to: PageTextStyle.storageFont, baseSizeOfExisting: PageTextStyle.displayFont.pointSize)
+    /// - Parameter displayBaseSize: the body size the text was normalized to **when it was put on screen**. On iOS the display font follows Dynamic Type, so "the display font's size right now" is not necessarily that: text shown at 17 pt and saved after the user raised the text size to 23 pt was taken for 0.74× body text and stored at 9.6 pt instead of 13. The editor passes the size it actually used; the default is for text that was just normalized.
+    static func normalizedForStorage(_ attributedString: NSAttributedString, displayBaseSize: CGFloat = PageTextStyle.displayFont.pointSize) -> NSAttributedString {
+        normalizing(attributedString, to: PageTextStyle.storageFont, baseSizeOfExisting: displayBaseSize)
     }
 
     /// Normalizes persisted content for on-screen editing (platform body font + label color).

@@ -29,7 +29,7 @@ struct RichTextSidebar: View {
     /// Smart Cleanup analysis for this project.
     let cleanup: SmartCleanupModel
 
-    /// Hides the Statistics and Smart Cleanup panes. Used by the compact (iPhone) layout, where this view is a bottom sheet and those features live in the More menu.
+    /// Hides the Statistics and Smart Cleanup panes. Used by the compact (iPhone) layout, where this view is a bottom sheet and those features live in the toolbar's overflow menu.
     var hideBottomPanels = false
 
     /// The import running in this project, if one is — tells a waiting page whether it is being read, queued, or left over.

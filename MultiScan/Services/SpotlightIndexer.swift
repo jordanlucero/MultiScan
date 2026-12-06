@@ -41,6 +41,8 @@ actor SpotlightIndexer {
     }
 
     private var manifest: Manifest?
+    /// Counts the times the manifest was changed from outside a reconcile pass (the reindex requests). A pass works on its own copy across suspensions; when this has moved, that copy is out of date and must not be written back — it would undo the request.
+    private var manifestGeneration = 0
     private var pendingReconcile: Task<Void, Never>?
     private var isReconciling = false
     private var needsAnotherPass = false
@@ -120,6 +122,8 @@ actor SpotlightIndexer {
     func reconcile() async {
         // Under test the store is a throwaway; reconciling it would wipe the user's real index.
         guard CSSearchableIndex.isIndexingAvailable(), !AppModelContainer.isRunningTests else { return }
+        // The same goes for a store that couldn't be loaded (the container is an empty stand-in — every indexed project would look deleted) or that belongs to a newer build.
+        guard await AppModelContainer.isStoreUsable else { return }
         if isReconciling {
             needsAnotherPass = true
             return
@@ -135,15 +139,17 @@ actor SpotlightIndexer {
 
     /// Re-donates specific projects (and their pages) — `IndexedEntityQuery.reindexEntities`.
     func reindex(projects ids: [UUID]) async {
+        let store = await ProjectStore.shared
+        // Before the manifest is read, not after: a copy held across this wait could be written back over what a reconcile pass saved meanwhile.
+        guard let fingerprints = await store.fingerprints() else { return }
         var manifest = loadManifest()
         for id in ids { manifest.projects[id.uuidString] = nil }
-        let store = await ProjectStore.shared
-        let fingerprints = await store.fingerprints()
         let projectSet = Set(ids)
         for (pageID, projectID) in fingerprints.pageProject where projectSet.contains(projectID) {
             manifest.pages[pageID.uuidString] = nil
         }
         saveManifest(manifest)
+        manifestGeneration += 1
         await reconcile()
     }
 
@@ -152,17 +158,21 @@ actor SpotlightIndexer {
         var manifest = loadManifest()
         for id in ids { manifest.pages[id.uuidString] = nil }
         saveManifest(manifest)
+        manifestGeneration += 1
         await reconcile()
     }
 
     /// Drops everything and rebuilds — `IndexedEntityQuery.reindexAllEntities`.
     func reindexAll() async {
+        // First, so a pass that is running stops writing its copy of the manifest back.
+        manifestGeneration += 1
         do {
             try await Self.index.deleteAllSearchableItems()
         } catch {
             Self.logger.error("deleteAllSearchableItems failed: \(error.localizedDescription, privacy: .public)")
         }
         clearManifest()
+        manifestGeneration += 1
         await reconcile()
     }
 
@@ -170,8 +180,16 @@ actor SpotlightIndexer {
 
     private func reconcileOnce() async {
         let store = await ProjectStore.shared
-        let current = await store.fingerprints()
+        // A fetch that failed is not an empty library: nothing is concluded from it.
+        guard let current = await store.fingerprints() else { return }
         var manifest = loadManifest()
+        let generation = manifestGeneration
+        /// Whether the manifest is still the one this pass started from. When a reindex request changed it meanwhile, the pass stops (its copy would overwrite the request) and the next one starts over.
+        func isCurrent() -> Bool {
+            if generation == manifestGeneration { return true }
+            needsAnotherPass = true
+            return false
+        }
 
         let deletedPages = manifest.pages.keys.compactMap { key -> UUID? in
             guard let id = UUID(uuidString: key), current.pages[id] == nil else { return nil }
@@ -193,11 +211,13 @@ actor SpotlightIndexer {
             // Deletions first so a page that moved between projects is never briefly duplicated.
             if !deletedPages.isEmpty {
                 try await Self.index.deleteAppEntities(identifiedBy: deletedPages, ofType: PageEntity.self)
+                guard isCurrent() else { return }
                 for id in deletedPages { manifest.pages[id.uuidString] = nil }
                 saveManifest(manifest)
             }
             if !deletedProjects.isEmpty {
                 try await Self.index.deleteAppEntities(identifiedBy: deletedProjects, ofType: ProjectEntity.self)
+                guard isCurrent() else { return }
                 for id in deletedProjects { manifest.projects[id.uuidString] = nil }
                 saveManifest(manifest)
             }
@@ -206,6 +226,7 @@ actor SpotlightIndexer {
             if !changedProjects.isEmpty {
                 let entities = await store.projectEntities(uuids: changedProjects)
                 try await Self.index.indexAppEntities(entities)
+                guard isCurrent() else { return }
                 for entity in entities { manifest.projects[entity.id.uuidString] = current.projects[entity.id] }
                 saveManifest(manifest)
             }
@@ -217,6 +238,7 @@ actor SpotlightIndexer {
                 batch.append(pageID)
                 if batch.count == Self.batchSize {
                     try await indexPages(batch, fingerprints: current, manifest: &manifest, store: store)
+                    guard isCurrent() else { return }
                     batch.removeAll(keepingCapacity: true)
                 }
             }
@@ -239,9 +261,12 @@ actor SpotlightIndexer {
             guard let projectID = fingerprints.pageProject[id] else { continue }
             groups[projectID, default: []].append(id)
         }
+        let generation = manifestGeneration
         let entities = await store.pageEntities(byProject: groups)
         guard !entities.isEmpty else { return }
         try await Self.index.indexAppEntities(entities)
+        // Changed from outside while this batch was out: the caller notices and starts over; this copy is not written.
+        guard generation == manifestGeneration else { return }
         for entity in entities { manifest.pages[entity.id.uuidString] = fingerprints.pages[entity.id] }
         saveManifest(manifest)
     }

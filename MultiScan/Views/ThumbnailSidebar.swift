@@ -255,7 +255,7 @@ struct ThumbnailPageList: View {
         LazyVStack(spacing: 10) {
             ForEach(sections) { section in
                 Section {
-                    if !collapsed.contains(section.id) {
+                    if !section.isFolded(in: collapsed) {
                         ForEach(section.pages) { page in
                             ThumbnailView(
                                 page: page,

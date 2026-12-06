@@ -59,7 +59,7 @@ struct ProjectStoreTests {
         #expect(pages.map(\.pageNumber) == [1, 2])
         #expect(pages.map(\.text) == ["First page text", "Second"])
 
-        let fingerprints = await store.fingerprints()
+        let fingerprints = try #require(await store.fingerprints())
         #expect(fingerprints.projects[uuid] != nil)
         #expect(fingerprints.pages.count == 2)
         #expect(fingerprints.pageProject.values.allSatisfy { $0 == uuid })
@@ -90,12 +90,12 @@ struct ProjectStoreTests {
         #expect(await ProjectMaintenance.backfillIdentityAndPlainText(context: container.mainContext) == 0)
     }
 
-    @Test func deleteProjectsRemovesByIdentity() throws {
+    @Test func deleteProjectsRemovesByIdentity() async throws {
         let keep = Fixtures.makeProject(named: "Keep", texts: ["a"], in: container.mainContext)
         let remove = Fixtures.makeProject(named: "Remove", texts: ["b", "c"], in: container.mainContext)
         let removeID = try #require(remove.uuid)
 
-        let deleted = try ProjectMaintenance.deleteProjects(uuids: [removeID, UUID()], context: container.mainContext)
+        let deleted = try await ProjectMaintenance.deleteProjects(uuids: [removeID, UUID()], context: container.mainContext)
         #expect(deleted == 1)
 
         let remaining = try container.mainContext.fetch(FetchDescriptor<Document>())

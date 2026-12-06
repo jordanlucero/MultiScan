@@ -115,6 +115,30 @@ struct ChapterSectionTests {
         #expect(outline(document) == "a b | Two: f g h c d e")
     }
 
+    @Test func undoingAMoveLeavesChapterEditsMadeSinceAlone() {
+        let (state, document, undo) = makeState()
+        undo.beginUndoGrouping()
+        // "f" opens "Two"; dragged into "One", the mark passes to "g".
+        state.applyReorder(of: [page("f", in: document).persistentModelID],
+                           toChapter: page("c", in: document).persistentModelID,
+                           before: page("d", in: document).persistentModelID)
+        undo.endUndoGrouping()
+        #expect(page("g", in: document).sectionTitle == "Two")
+
+        // Afterwards, by hand: a new chapter on "a", and a title corrected. Neither registers an undo of its own.
+        page("a", in: document).sectionTitle = "Preface"
+        page("c", in: document).sectionTitle = "Chapter One"
+
+        undo.undo()
+        // The move is taken back, with the mark it moved…
+        #expect(Fixtures.sortedPages(of: document).map(\.plainText) == ["a", "b", "c", "d", "e", "f", "g", "h"])
+        #expect(page("f", in: document).sectionTitle == "Two")
+        #expect(page("g", in: document).sectionTitle == nil)
+        // …and nothing else: restoring every mark as it was before the move threw these away.
+        #expect(page("a", in: document).sectionTitle == "Preface")
+        #expect(page("c", in: document).sectionTitle == "Chapter One")
+    }
+
     @Test func selectionAndCacheFollowAReorderAcrossChapters() {
         let (state, document, _) = makeState()
         state.goToPage(pageNumber: 4) // "d"

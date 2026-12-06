@@ -2,7 +2,7 @@
 //  PageMenuControls.swift
 //  MultiScan
 //
-//  Menu building blocks shared by every place that offers page actions: the per-page context menu (thumbnail sidebar + iPhone page grid), the iPad/iPhone "More" menu, and the macOS menu bar.
+//  Menu building blocks shared by every place that offers page actions: the per-page context menu (thumbnail sidebar + iPhone page grid), the review toolbar and its iPad/iPhone overflow menu, and the menu bar.
 //
 //  These are deliberately *pieces* rather than one monolithic menu — each call site keeps its own grouping (Section vs Divider) and ordering, but the item bodies and their labels/symbols live in exactly one place.
 //
@@ -53,31 +53,48 @@ extension Page {
 /// Rotate Clockwise / Rotate Counterclockwise.
 struct PageRotationButtons: View {
     let page: Page?
+    /// Performs the rotation, so it can be undone (`NavigationState.rotatePage`).
+    let navigationState: NavigationState?
 
     /// Adds ⌘R / ⌘⇧R. Only the macOS Image menu should set this — duplicating the shortcut on context menus would make it ambiguous.
     var showsKeyboardShortcuts = false
 
     var body: some View {
-        Button {
-            rotate(by: 90)
-        } label: {
-            Label("Rotate Clockwise", systemImage: "rotate.right")
-        }
-        .keyboardShortcut(showsKeyboardShortcuts ? KeyboardShortcut("R", modifiers: [.command]) : nil)
-        .disabled(page == nil)
+        PageRotationButton(page: page, navigationState: navigationState, direction: .clockwise, showsKeyboardShortcut: showsKeyboardShortcuts)
+        PageRotationButton(page: page, navigationState: navigationState, direction: .counterclockwise, showsKeyboardShortcut: showsKeyboardShortcuts)
+    }
+}
 
-        Button {
-            rotate(by: 270)
-        } label: {
-            Label("Rotate Counterclockwise", systemImage: "rotate.left")
-        }
-        .keyboardShortcut(showsKeyboardShortcuts ? KeyboardShortcut("R", modifiers: [.command, .shift]) : nil)
-        .disabled(page == nil)
+/// One of the two rotation commands, on its own — the review toolbar offers each as a separate item.
+struct PageRotationButton: View {
+    enum Direction {
+        case clockwise, counterclockwise
     }
 
-    private func rotate(by degrees: Int) {
-        guard let page else { return }
-        page.rotation = (page.rotation + degrees) % 360
+    let page: Page?
+    /// Performs the rotation, so it can be undone (`NavigationState.rotatePage`).
+    let navigationState: NavigationState?
+    let direction: Direction
+
+    /// Adds ⌘R (clockwise) / ⌘⇧R (counterclockwise). See `PageRotationButtons.showsKeyboardShortcuts`.
+    var showsKeyboardShortcut = false
+
+    var body: some View {
+        Button {
+            // `rotatePage` goes through `rotateDisplay`, which also turns the page's capture rectangles; never assign `rotation` directly.
+            if let page, let navigationState {
+                navigationState.rotatePage(page, by: direction == .clockwise ? 90 : 270)
+            }
+        } label: {
+            switch direction {
+            case .clockwise: Label("Rotate Clockwise", systemImage: "rotate.right")
+            case .counterclockwise: Label("Rotate Counterclockwise", systemImage: "rotate.left")
+            }
+        }
+        .keyboardShortcut(showsKeyboardShortcut
+            ? KeyboardShortcut("R", modifiers: direction == .clockwise ? [.command] : [.command, .shift])
+            : nil)
+        .disabled(page == nil || navigationState == nil)
     }
 }
 
@@ -104,22 +121,24 @@ struct PageAdjustmentToggles: View {
     }
 }
 
-/// "Capture Artwork…" — opens the crop overlay for a page. Shown wherever a page is in context (viewer context menu, page context menu, Edit menu, iPhone More menu).
+/// "Capture Artwork…" — opens the crop overlay for a page. Shown wherever a page is in context (viewer context menu, Edit menu, the review toolbar — on iOS its overflow menu).
 struct CaptureArtworkButton: View {
     let page: Page?
     let action: () -> Void
     var showsKeyboardShortcut = false
+    /// `false` for a Mac toolbar item — see `ReviewView`'s `toolTitlesShowEllipsis`.
+    var showsEllipsis = true
 
     var body: some View {
         Button(action: action) {
-            Label("Capture Artwork…", systemImage: "crop")
+            Label(showsEllipsis ? "Capture Artwork…" : "Capture Artwork", systemImage: "crop")
         }
         .keyboardShortcut(showsKeyboardShortcut ? KeyboardShortcut("A", modifiers: [.command, .shift]) : nil)
         .disabled(page == nil)
     }
 }
 
-/// Smart Separate for one page: Separate into Two Pages… (a whole scan) or Rejoin Separated Pages… (a page that was separated), and View Original Scan… — the whole image a separated page was cut from. The menu bar shows these as Edit ▸ Smart Separate; the page context menu and the iOS More menu list them inline.
+/// Smart Separate for one page: Separate into Two Pages… (a whole scan) or Rejoin Separated Pages… (a page that was separated), and View Original Scan… — the whole image a separated page was cut from. The menu bar shows these as Edit ▸ Smart Separate; the page context menu and the iOS overflow menu list them inline.
 struct SmartSeparateMenuItems: View {
     let page: Page?
     let actions: PageActions
@@ -175,7 +194,7 @@ struct PageRecognitionMenuItems: View {
     }
 }
 
-/// The **Scan** submenu of a page's menus (context menu, iOS More menu): where the page came from — its file name, and what recognized its text when that wasn't Apple Vision — then Smart Separate's items and reading the text again. Everything here that replaces or merges page text is confirmed by the host before it acts.
+/// The **Scan** submenu of a page's menus (context menu, iOS overflow menu): where the page came from — its file name, and what recognized its text when that wasn't Apple Vision — then Smart Separate's items and reading the text again. Everything here that replaces or merges page text is confirmed by the host before it acts.
 struct PageScanMenu: View {
     let page: Page
     let actions: PageActions
@@ -187,7 +206,7 @@ struct PageScanMenu: View {
                     Text(fileName)
                 }
                 if let engine = page.ocrEngine, engine != "vision" {
-                    Text("Recognized by \(engine)", comment: "Scan submenu: OCR engine that produced the page text")
+                    Text("Recognized by \(OCREngineKind.displayName(forProvenance: engine))", comment: "Scan submenu: OCR engine that produced the page text")
                 }
             }
 
@@ -204,11 +223,12 @@ struct PageScanMenu: View {
 /// The **Adjust** submenu: how the page's picture is shown — rotation, contrast, black point. Display only; nothing here changes the stored image.
 struct PageAdjustMenu: View {
     let page: Page
+    let navigationState: NavigationState
 
     var body: some View {
         Menu {
             Section {
-                PageRotationButtons(page: page)
+                PageRotationButtons(page: page, navigationState: navigationState)
             }
             Section {
                 PageAdjustmentToggles(page: page)
@@ -229,7 +249,7 @@ struct PageNumberMenu: View {
     let document: Document
     /// Asks for the number printed on this page (an alert with a text field, owned by the host).
     let onSetPrintedNumber: () -> Void
-    /// Opens the Page Numbering sheet. The item is left out where the host can't.
+    /// Opens the Page Numbering sheet. The item is left out where the host can't — or where the host's menu already has Page Numbering… elsewhere (the iOS overflow menu's Project section).
     var onOpenNumbering: (() -> Void)?
 
     var body: some View {
@@ -340,23 +360,46 @@ struct PageOrderButton: View {
 
 // MARK: - Chapters
 
-/// "Set Chapter Title…" / "Edit Chapter Title…" + "Remove Chapter Mark". The editing alert is owned by whoever presents these (`chapterTitleEditor`).
+/// "Mark Chapter Start…" / "Edit Chapter Title…" + "Remove Chapter Mark". The editing alert is owned by whoever presents these (`chapterTitleEditor`).
 struct ChapterMenuItems: View {
     let page: Page?
     let onEdit: () -> Void
 
     var body: some View {
-        let hasChapter = page?.sectionTitle != nil
+        ChapterTitleButton(page: page, onEdit: onEdit)
+        RemoveChapterMarkButton(page: page)
+    }
+}
+
+/// "Mark Chapter Start…", or "Edit Chapter Title…" on a page that starts a chapter. On its own it is the review toolbar's chapter item.
+struct ChapterTitleButton: View {
+    let page: Page?
+    let onEdit: () -> Void
+    /// `false` for a Mac toolbar item — see `ReviewView`'s `toolTitlesShowEllipsis`.
+    var showsEllipsis = true
+
+    var body: some View {
         Button(action: onEdit) {
-            Label(hasChapter ? "Edit Chapter Title…" : "Mark Chapter Start…", systemImage: "bookmark")
+            if page?.sectionTitle != nil {
+                Label(showsEllipsis ? "Edit Chapter Title…" : "Edit Chapter Title", systemImage: "bookmark")
+            } else {
+                Label(showsEllipsis ? "Mark Chapter Start…" : "Mark Chapter Start", systemImage: "bookmark")
+            }
         }
         .disabled(page == nil)
+    }
+}
 
-        if hasChapter {
+/// "Remove Chapter Mark" — there only for a page that starts a chapter.
+struct RemoveChapterMarkButton: View {
+    let page: Page?
+
+    var body: some View {
+        if let page, page.sectionTitle != nil {
             Button {
-                page?.sectionTitle = nil
-                page?.sectionTitleIsAutomatic = false
-                page?.document?.lastModified = Date()
+                page.sectionTitle = nil
+                page.sectionTitleIsAutomatic = false
+                page.document?.lastModified = Date()
             } label: {
                 Label("Remove Chapter Mark", systemImage: "bookmark.slash")
             }
@@ -485,7 +528,7 @@ struct PageContextMenuItems: View {
 
         Section {
             PageScanMenu(page: page, actions: actions)
-            PageAdjustMenu(page: page)
+            PageAdjustMenu(page: page, navigationState: navigationState)
         }
 
         // Reordering (undoable, through NavigationState)
@@ -599,11 +642,13 @@ extension View {
 
 /// Opens the export panel.
 struct ExportProjectTextButton: View {
+    /// `false` for a Mac toolbar item — see `ReviewView`'s `toolTitlesShowEllipsis`.
+    var showsEllipsis = true
     var action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            Label("Export Project Text…", systemImage: "square.and.arrow.up.on.square")
+            Label(showsEllipsis ? "Export Project Text…" : "Export Project Text", systemImage: "square.and.arrow.up.on.square")
         }
     }
 }
@@ -658,7 +703,7 @@ struct PageStatisticsLabel: View {
                 Section("\(document.name) — project page \(page.pageNumber)") {
                     PageNumberMenu(page: page, document: document, onSetPrintedNumber: {}, onOpenNumbering: {})
                     PageScanMenu(page: page, actions: actions)
-                    PageAdjustMenu(page: page)
+                    PageAdjustMenu(page: page, navigationState: navigationState)
                     // The whole menu, as the sidebar and the page grid attach it.
                     Text("Right-click for the page’s whole menu")
                         .foregroundStyle(.secondary)

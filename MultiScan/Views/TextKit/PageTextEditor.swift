@@ -41,6 +41,12 @@ struct PageTextEditor: NSViewRepresentable {
         }
     }
 
+    /// The panel showing the editor is going away (hidden inspector, a layout change) while the page stays: the controller keeps the text for the next view.
+    static func dismantleNSView(_ nsView: NSScrollView, coordinator: Coordinator) {
+        guard let textView = nsView.documentView as? PageTextView else { return }
+        coordinator.controller?.editorViewWillGoAway(textView)
+    }
+
     func makeCoordinator() -> Coordinator {
         Coordinator()
     }
@@ -80,6 +86,11 @@ struct PageTextEditor: UIViewRepresentable {
             context.coordinator.controller = controller
             controller.attach(uiView)
         }
+    }
+
+    /// The iPhone's text sheet steps aside for every other sheet and dialog, and comes back with a new text view for the same page: the controller keeps the text for it.
+    static func dismantleUIView(_ uiView: PageTextView, coordinator: Coordinator) {
+        coordinator.controller?.editorViewWillGoAway(uiView)
     }
 
     func makeCoordinator() -> Coordinator {

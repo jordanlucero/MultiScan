@@ -41,11 +41,14 @@ nonisolated enum PageSeparationError: LocalizedError {
     case pageUnavailable
     case imageUnavailable
     case regionTooSmall
+    /// Pages are being imported into the project: the import owns its page numbers until it finishes.
+    case projectImporting
 
     var errorDescription: String? {
         switch self {
+        case .projectImporting: String(localized: "This can’t be done while pages are being imported into the project. Try again when the import has finished.")
         case .pageUnavailable: String(localized: "The page is no longer part of this project.")
-        case .imageUnavailable: String(localized: "The page's image isn't available on this device yet.")
+        case .imageUnavailable: String(localized: "The page's image isn't yet finished downloading.")
         case .regionTooSmall: String(localized: "One of the two pages would be too small to use.")
         }
     }
@@ -117,8 +120,19 @@ enum PageSeparationService {
 
     /// Splits the candidate's page in two. Returns the new second page.
     /// - Important: replaces the page's text with a fresh reading of each half. Confirm with the user first when `candidate.wasEditedOrReviewed`.
+    /// - Parameters:
+    ///   - configuration: the engine that reads the halves.
+    ///   - transcriber: the model client to read them with. A caller separating many pages passes **one** for all of them — a client per page means a circuit breaker per page, which never sees three failures in a row, and a server that has stopped answering then costs two full timeouts for every page.
     @discardableResult
-    static func separate(_ candidate: SeparationCandidate, in document: Document, context: ModelContext) async throws -> Page {
+    static func separate(
+        _ candidate: SeparationCandidate,
+        in document: Document,
+        context: ModelContext,
+        configuration: OCREngineConfiguration = OCREngineSettings.shared.configuration,
+        transcriber: (any PageTranscribing)? = nil
+    ) async throws -> Page {
+        // The structure of a project that is importing belongs to the import (it numbers pages from a count it keeps across suspensions, and a page it is reading must stay the page it sent off).
+        guard !ProjectImportPipeline.shared.isImporting(document) else { throw PageSeparationError.projectImporting }
         guard let page = document.unwrappedPages.first(where: { $0.persistentModelID == candidate.pageID }), canSeparate(page) else {
             throw PageSeparationError.pageUnavailable
         }
@@ -131,11 +145,16 @@ enum PageSeparationService {
             rotation: rotation,
             displayRegions: [candidate.first.cgRect, candidate.second.cgRect],
             fileName: baseFileName,
-            configuration: OCREngineSettings.shared.configuration
+            configuration: configuration,
+            transcriber: transcriber ?? ModelTranscriber.make(for: configuration)
         )
 
-        // The page may have gone away while its halves were being read.
-        guard page.modelContext != nil, canSeparate(page), halves.count == 2 else { throw PageSeparationError.pageUnavailable }
+        // The page — or its whole project — may have gone away while its halves were being read, and an import may have started. Checked here, in the same turn as the changes below.
+        guard document.modelContext != nil, !document.isDeleted,
+              page.modelContext != nil, !page.isDeleted, canSeparate(page), halves.count == 2 else {
+            throw PageSeparationError.pageUnavailable
+        }
+        guard !ProjectImportPipeline.shared.isImporting(document) else { throw PageSeparationError.projectImporting }
 
         // For the storage figure: what this page accounted for before, against the two pages and the scan afterwards.
         let storageBefore = document.cachedStorageBytes
@@ -186,11 +205,11 @@ enum PageSeparationService {
             target.isDone = false
             let text = PageRecognitionService.apply(half.recognized, to: target, keeping: captures[index])
             target.recognitionState = text.length == 0 ? .empty : .recognized
+            target.markTextAsRead()
         }
 
-        // Export cache: the first page's entry is replaced, later entries shift, the second page's entry is added.
-        TextExportCacheService.replaceEntry(for: page, in: document)
-        TextExportCacheService.insertEntries(for: [second], in: document, shiftingFrom: second.pageNumber, by: 1)
+        // Export cache: the first page's entry is replaced, later entries shift, the second page's entry is added — in one step. (As two — replace, then insert — a project with no cache to decode had it rebuilt by the first, already complete, and the second then shifted it again and added the second page twice.)
+        TextExportCacheService.recordSeparation(of: page, into: second, in: document)
 
         document.lastModified = Date()
         let cacheGrowth = Int64(document.textExportCache?.count ?? 0) - cacheBytesBefore
@@ -212,13 +231,13 @@ enum PageSeparationService {
         rotation: Int,
         displayRegions: [CGRect],
         fileName: String,
-        configuration: OCREngineConfiguration
+        configuration: OCREngineConfiguration,
+        transcriber: (any PageTranscribing)?
     ) async throws -> [Half] {
         // The upright scan (plus the page's own crop, if it ever has one); halves are cut from it so their thumbnails match what the viewer will show.
         guard let upright = PlatformImage.recognitionImage(from: source, userRotation: 0) else {
             throw PageSeparationError.imageUnavailable
         }
-        let transcriber = ModelTranscriber.make(for: configuration)
         var halves: [Half] = []
         for displayRegion in displayRegions {
             try Task.checkCancellation()
@@ -244,14 +263,24 @@ enum PageSeparationService {
     @discardableResult
     static func rejoin(_ page: Page, navigationState: NavigationState, context: ModelContext) async throws -> Page {
         guard let scan = page.sharedScan, let document = page.document else { throw PageSeparationError.pageUnavailable }
+        // Removing the other half is a structural change, which a project that is importing refuses — and a rejoin that went ahead anyway left that half in place without its scan.
+        guard !ProjectImportPipeline.shared.isImporting(document) else { throw PageSeparationError.projectImporting }
         guard let imageData = scan.imageData else { throw PageSeparationError.imageUnavailable }
+
+        // The only wait. Everything below reads the models as they are afterwards and changes them in one turn.
+        let thumbnailData = await thumbnail(of: imageData)
+        guard document.modelContext != nil, !document.isDeleted,
+              page.modelContext != nil, !page.isDeleted,
+              scan.modelContext != nil, !scan.isDeleted, page.sharedScan === scan else {
+            throw PageSeparationError.pageUnavailable
+        }
+        guard !ProjectImportPipeline.shared.isImporting(document) else { throw PageSeparationError.projectImporting }
 
         let halves = scan.unwrappedPages.sorted {
             $0.splitPosition != $1.splitPosition ? $0.splitPosition < $1.splitPosition : $0.pageNumber < $1.pageNumber
         }
         guard let survivor = halves.first else { throw PageSeparationError.pageUnavailable }
         let others = Array(halves.dropFirst())
-        let thumbnailData = await thumbnail(of: imageData)
 
         // For the storage figure (taken after the wait above, so nothing else moves it in between): what the halves and their scan account for now.
         let storageBefore = document.cachedStorageBytes
@@ -292,12 +321,17 @@ enum PageSeparationService {
                 survivor.sectionTitle = title
                 survivor.sectionTitleIsAutomatic = other.sectionTitleIsAutomatic
             }
+            // Moved or dropped, never both: `deletePage` hands a mark still on the page it removes to the page after it, which gave the rejoined page and its successor the same chapter.
+            other.sectionTitle = nil
+            other.sectionTitleIsAutomatic = false
             if let removed = other.uuid, let plan = document.printedNumbering {
                 let updated = plan.reanchoring(deleted: removed, to: survivor.uuid)
                 document.printedNumbering = updated.ranges.isEmpty ? nil : updated
             }
         }
         let allReviewed = halves.allSatisfy(\.isDone)
+        // Joining texts is not editing them: the page counts as edited afterwards only if one of its halves was.
+        let anyHalfEdited = halves.contains(where: \.isTextEditedSinceRead)
 
         // The survivor takes the scan back before the other pages go, so the scan is never without a reader's copy.
         survivor.imageData = imageData
@@ -311,6 +345,7 @@ enum PageSeparationService {
         survivor.visionTranscript = transcripts.isEmpty ? nil : transcripts.joined(separator: "\n")
         survivor.isDone = allReviewed
         survivor.attributedText = NSAttributedString(attributedString: combined)
+        if !anyHalfEdited { survivor.markTextAsRead() }
 
         let survivorID = survivor.persistentModelID
         let currentID = navigationState.currentPage?.persistentModelID
@@ -318,7 +353,8 @@ enum PageSeparationService {
             // `deletePage` renumbers, syncs the cache, and deletes the scan once its last reader is gone.
             navigationState.deletePage(other, modelContext: context)
         }
-        if scan.modelContext != nil, !scan.isDeleted {
+        // Only once nothing reads it any more — a half that is still there still needs its picture.
+        if scan.modelContext != nil, !scan.isDeleted, scan.unwrappedPages.allSatisfy({ $0.isDeleted || $0.modelContext == nil }) {
             document.sharedScans?.removeAll { $0.persistentModelID == scan.persistentModelID }
             context.delete(scan)
         }
@@ -352,7 +388,7 @@ enum PageRecognitionService {
     static func recognizeAgain(_ page: Page, configuration: OCREngineConfiguration = OCREngineSettings.shared.configuration) async throws {
         guard let source = page.imageSource else { throw PageSeparationError.imageUnavailable }
         let recognized = try await read(source: source, rotation: page.rotation, fileName: page.originalFileName ?? page.title, configuration: configuration)
-        guard page.modelContext != nil else { throw PageSeparationError.pageUnavailable }
+        guard page.modelContext != nil, !page.isDeleted else { throw PageSeparationError.pageUnavailable }
         commit(recognized, to: page)
     }
 
@@ -392,6 +428,7 @@ enum PageRecognitionService {
         // Read by hand, a page is no longer waiting — and a reading that finds nothing is the "No text" state, as it is at import.
         page.recognitionState = text.length == 0 ? .empty : .recognized
         page.isDone = false
+        page.markTextAsRead()
         if let document = page.document {
             TextExportCacheService.replaceEntry(for: page, in: document)
             document.lastModified = Date()

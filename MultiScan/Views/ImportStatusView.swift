@@ -9,7 +9,7 @@
 //  - `ImportStatusButton` — the same entry as a toolbar button, for the iPhone page grid.
 //  - `PageReadingIndicator` — the spinner that sits to the left of a page's label while the page is waiting to be read.
 //  - `PageTextStatusView` / `EmptyPageTextView` — what the text panel shows in place of the editor for a page that hasn't been read yet, and for one that was read and had no text.
-//  - `engineChoiceAlert()` — the "which model?" question, for whichever view is in front.
+//  - `engineChoicePrompt()` — the "which model?" question, for whichever view is in front: an alert, or `EngineChoiceSheet` (its own file) when there is more to choose from than the two standard engines.
 //
 
 import SwiftUI
@@ -191,8 +191,8 @@ struct EmptyPageTextView: View {
 // MARK: - "Which model?"
 
 /// Presents the pipeline's pending engine question as an alert: one button per engine, Apple Vision first.
-private struct EngineChoiceAlert: ViewModifier {
-    /// `false` while something else of this view's is in front (a sheet that asks for itself); the alert then belongs to that.
+private struct EngineChoicePrompt: ViewModifier {
+    /// `false` while something else of this view's is in front (a sheet that asks for itself); the question then belongs to that.
     let isActive: Bool
 
     private let pipeline = ProjectImportPipeline.shared
@@ -200,33 +200,47 @@ private struct EngineChoiceAlert: ViewModifier {
     func body(content: Content) -> some View {
         let request = pipeline.engineRequest
 
-        content.alert(
-            "Choose a Model",
-            isPresented: Binding(
-                get: { isActive && pipeline.engineRequest != nil },
-                set: { presented in
-                    guard !presented, let id = request?.id else { return }
-                    // A button's action answers first; this only catches an alert that went away some other way.
+        content
+            // Apple Vision or Apple Intelligence: two buttons.
+            .alert(
+                "Choose a Model",
+                isPresented: Binding(
+                    get: { isActive && pipeline.engineRequest?.presentsSheet == false },
+                    set: { presented in
+                        guard !presented, let id = request?.id else { return }
+                        // A button's action answers first; this only catches an alert that went away some other way.
+                        Task {
+                            if pipeline.engineRequest?.id == id { pipeline.answerEngineRequest(nil) }
+                        }
+                    }
+                ),
+                presenting: request
+            ) { request in
+                ForEach(request.options) { option in
+                    Button(option.title) { pipeline.answerEngineRequest(option) }
+                }
+            } message: { _ in
+                Text("MultiScan will use it to read the pages you’re importing.")
+            }
+            // More than that (a Core AI model, a server's models): the sheet. Closing it any way but with its button keeps Apple Vision's text.
+            .sheet(item: Binding(
+                get: { isActive && request?.presentsSheet == true ? request : nil },
+                set: { newValue in
+                    guard newValue == nil, let id = request?.id else { return }
                     Task {
                         if pipeline.engineRequest?.id == id { pipeline.answerEngineRequest(nil) }
                     }
                 }
-            ),
-            presenting: request
-        ) { request in
-            ForEach(request.options) { option in
-                Button(option.title) { pipeline.answerEngineRequest(option) }
+            )) { request in
+                EngineChoiceSheet(request: request)
             }
-        } message: { _ in
-            Text("MultiScan will use it to read the pages you’re importing.")
-        }
     }
 }
 
 extension View {
-    /// Asks which model should read an import, when the pipeline wants to know (Settings ▸ OCR Engine ▸ Always ask). Attach it to every view that can be frontmost while an import starts.
-    func engineChoiceAlert(isActive: Bool = true) -> some View {
-        modifier(EngineChoiceAlert(isActive: isActive))
+    /// Asks which model should read an import, when the pipeline wants to know (Settings ▸ OCR Engine ▸ Always ask which model to use): an alert for the two standard engines, `EngineChoiceSheet` when there are more. Attach it to every view that can be frontmost while an import starts.
+    func engineChoicePrompt(isActive: Bool = true) -> some View {
+        modifier(EngineChoicePrompt(isActive: isActive))
     }
 }
 

@@ -127,9 +127,8 @@ extension ProjectEntity: Transferable {
     nonisolated static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(exportedContentType: .rtf) { entity in
             let data = try await entity.exportedText().rtfDataOrThrow()
-            let url = FileManager.default.temporaryDirectory
-                .appendingPathComponent(UUID().uuidString, isDirectory: true)
-            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            // In an export folder, so it is swept up with the share sheet's files rather than staying in the container indefinitely.
+            let url = try ExportFile.makeFolder()
             let file = url.appendingPathComponent(entity.exportFileName).appendingPathExtension("rtf")
             try data.write(to: file)
             return SentTransferredFile(file)

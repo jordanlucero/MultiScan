@@ -70,6 +70,13 @@ nonisolated enum TextTableRendering {
             if target.upperBound < string.length, string.character(at: target.upperBound) == 0x0A {
                 target.length += 1
             }
+            // A table starts a paragraph. With text right in front of the attachment, the first cell would join that text's paragraph and take its style — losing its place in the table, and saving back as a table with an empty first cell.
+            var replacement = replacement
+            if target.location > 0, let previous = Unicode.Scalar(string.character(at: target.location - 1)), !CharacterSet.newlines.contains(previous) {
+                let separated = NSMutableAttributedString(string: "\n", attributes: result.attributes(at: target.location - 1, effectiveRange: nil))
+                separated.append(replacement)
+                replacement = separated
+            }
             result.replaceCharacters(in: target, with: replacement)
         }
         return result

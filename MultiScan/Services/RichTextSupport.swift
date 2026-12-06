@@ -82,7 +82,11 @@ nonisolated struct RichText: Sendable {
     var fileBaseName: String {
         let forbidden = CharacterSet(charactersIn: "/:\\?%*|\"<>")
         let cleaned = suggestedName.components(separatedBy: forbidden).joined(separator: "-").trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleaned.isEmpty ? String(localized: "Exported Text", comment: "Default export file name") : String(cleaned.prefix(120))
+        guard !cleaned.isEmpty else { return String(localized: "Exported Text", comment: "Default export file name") }
+        // By bytes, not characters: a file name may be 255 bytes long, and 120 characters of Chinese or emoji is more than that — the export file then couldn't be written and Share did nothing.
+        var name = String(cleaned.prefix(120))
+        while name.utf8.count > 180 { name.removeLast() }
+        return name
     }
 }
 
@@ -101,7 +105,8 @@ extension RichText {
         #else
         var items: [String: Any] = [UTType.plainText.identifier: plainText]
         if let rtfData { items[UTType.rtf.identifier] = rtfData }
-        if let rtfdData { items[UTType.rtfd.identifier] = rtfdData }
+        // The flattened form's own type. `UTType.rtfd` is the package on disk; under that name receivers don't recognize this data and fall back to RTF, so illustrations never pasted.
+        if let rtfdData { items[UTType.flatRTFD.identifier] = rtfdData }
         UIPasteboard.general.items = [items]
         UINotificationFeedbackGenerator().notificationOccurred(.success)
         #endif

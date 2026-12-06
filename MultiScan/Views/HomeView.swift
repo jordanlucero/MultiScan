@@ -34,17 +34,10 @@ struct HomeView: View {
     /// Share-sheet imports are prepared outside this view; they show the same placeholder card.
     private let sharedImports = SharedImportCoordinator.shared
 
-    /// One placeholder card per project that is on its way but has no `Document` yet: everything in the pipeline's queue, plus a share-sheet batch being read.
+    /// One placeholder card per project that is on its way but has no `Document` yet: everything in the pipeline's queue, share-sheet batches included.
     private var placeholders: [ProjectImportPipeline.PendingProject] {
-        var result = pipeline.pendingProjects
-        if sharedImports.isPreparing {
-            result.insert(Self.sharedImportPlaceholder, at: 0)
-        }
-        return result
+        pipeline.pendingProjects
     }
-
-    /// Fixed identity, so the share-sheet placeholder is the same card from one body evaluation to the next.
-    private static let sharedImportPlaceholder = ProjectImportPipeline.PendingProject()
 
     // Settings
 
@@ -131,7 +124,7 @@ struct HomeView: View {
         // `pipeline.progress` is read only for the announcement, so it lives in a modifier
         .modifier(OCRProgressAnnouncer())
         // "Which model should read this?" — when Settings says to ask.
-        .engineChoiceAlert()
+        .engineChoicePrompt()
         // App-wide search: projects by name, pages by recognized text. The system `searchInApp` intent lands here with the field presented and populated.
         .searchable(
             text: $router.searchText,
@@ -190,17 +183,28 @@ struct HomeView: View {
 
     private func deleteDocument(_ document: Document) {
         let uuid = document.uuid
-        // A project that is still importing: stop the reading first (this is how an import is cancelled), then delete it in the same turn.
-        pipeline.cancelImport(of: document)
-        modelContext.delete(document)
-        do {
-            try modelContext.save()
-            MultiScanShortcuts.updateAppShortcutParameters()
-            // Donations outlive the data they point at unless we prune them.
-            ProjectMaintenance.deleteDonations(forProjects: [uuid].compactMap { $0 })
-        } catch {
-            print("Failed to delete document: \(error)")
+        Task {
+            // Another window may have this project open: it goes back to Home first. (No wait at all when none does.)
+            if let uuid { await router.closeWindows(showing: [uuid]) }
+            guard Self.isLive(document) else { return }
+
+            // A project that is still importing: stop the reading first (this is how an import is cancelled), then delete it in the same turn.
+            pipeline.cancelImport(of: document)
+            modelContext.delete(document)
+            do {
+                try modelContext.save()
+                MultiScanShortcuts.updateAppShortcutParameters()
+                // Donations outlive the data they point at unless we prune them.
+                ProjectMaintenance.deleteDonations(forProjects: [uuid].compactMap { $0 })
+            } catch {
+                print("Failed to delete document: \(error)")
+            }
         }
+    }
+
+    /// Still in the store. A model that was deleted — and saved — must not be read again: SwiftData traps.
+    private static func isLive(_ model: any PersistentModel) -> Bool {
+        model.modelContext != nil && !model.isDeleted
     }
 
     /// Re-encodes every page image as HEIC, keeping the smaller of the two. Encoding runs on the cooperative pool; the model writes stay here on the main actor.
@@ -210,19 +214,33 @@ struct HomeView: View {
 
         Task {
             defer { isOptimizing = false }
+            // ⚠️ Each re-encode is a wait, and the project stays usable meanwhile: it can be deleted (Delete… is enabled on its card), a page of it can be deleted, a scan separated or rejoined. So after every wait the model is checked before it is touched — a deleted one traps — and the image is only replaced if it is still the one that was re-encoded.
+            var unsaved = 0
             for page in document.unwrappedPages {
-                guard let imageData = page.imageData,
-                      let compressed = await PlatformImage.heicReencodingInBackground(imageData),
+                guard Self.isLive(document) else { return }
+                guard Self.isLive(page), let imageData = page.imageData else { continue }
+                guard let compressed = await PlatformImage.heicReencodingInBackground(imageData),
                       compressed.count < imageData.count else { continue }
+                guard Self.isLive(page), page.imageData?.count == imageData.count else { continue }
                 page.imageData = compressed
+                // Saved as it goes: a long project's re-encoded images otherwise sit in memory as unsaved changes until the last page, and quitting before then throws the work away.
+                unsaved += 1
+                if unsaved >= 16 {
+                    try? modelContext.save()
+                    unsaved = 0
+                }
             }
+            guard Self.isLive(document) else { return }
             // Scans shared by separated pages are stored once, on their own records.
             for scan in document.unwrappedSharedScans {
-                guard let imageData = scan.imageData,
-                      let compressed = await PlatformImage.heicReencodingInBackground(imageData),
+                guard Self.isLive(document) else { return }
+                guard Self.isLive(scan), let imageData = scan.imageData else { continue }
+                guard let compressed = await PlatformImage.heicReencodingInBackground(imageData),
                       compressed.count < imageData.count else { continue }
+                guard Self.isLive(scan), scan.imageData?.count == imageData.count else { continue }
                 scan.imageData = compressed
             }
+            guard Self.isLive(document) else { return }
             document.recalculateStorageSize()
             try? modelContext.save()
         }
@@ -352,9 +370,13 @@ struct DocumentGridItem: View {
         let pageCount = document.totalPages == 1
             ? String(localized: "1 page")
             : String(localized: "\(document.totalPages) pages")
-        let dateString = document.lastModifiedDate.formatted(date: .abbreviated, time: .shortened)
+        // One read of the pages' small columns for both figures (each of `lastModifiedDate` and `completionPercentage` reads the pages on its own).
+        let pages = document.lightweightPages()
+        let modified = [pages.lazy.map(\.lastModified).max(), document.lastModified, document.createdAt].compactMap { $0 }.max() ?? document.createdAt
+        let dateString = modified.formatted(date: .abbreviated, time: .shortened)
+        let percentage = document.totalPages > 0 ? Int(Double(pages.count(where: \.isDone)) / Double(document.totalPages) * 100) : 0
 
-        return String(localized: "\(emojiPrefix)\(document.name), \(pageCount), \(document.completionPercentage.formatted(.percent)) reviewed, last modified \(dateString)", comment: "VoiceOver label for a project card: emoji, name, page count, percent reviewed, last-modified date")
+        return String(localized: "\(emojiPrefix)\(document.name), \(pageCount), \(percentage.formatted(.percent)) reviewed, last modified \(dateString)", comment: "VoiceOver label for a project card: emoji, name, page count, percent reviewed, last-modified date")
     }
 }
 

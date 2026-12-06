@@ -4,14 +4,15 @@
 //
 //  Transformer-based page transcription — the alternative to Vision as the *primary* OCR engine.
 //
-//  Two concrete transcribers, one protocol:
+//  Three concrete transcribers, one protocol:
+//  - `AppleIntelligenceTranscriber` (its own file) — the system's on-device model, the **Quality** engine every build offers. It reads the page from the picture, and is not called for a page Vision found no text on (`skipsPagesWithoutVisionText`).
 //  - `CoreAITranscriber` — an on-device model exported with Apple's `coreai-models` tooling (`.aimodel` + tokenizer in a resource folder), loaded through `CoreAILanguageModel(resourcesAt:)` and driven with the Foundation Models `LanguageModelSession` API. Compiled only when the `CoreAILanguageModels` module is present (`canImport`), i.e. once the `https://github.com/apple/coreai-models` package is added to the app target; until then the factory returns the explanatory `CoreAIUnavailableTranscriber`.
 //  - `ModelServerTranscriber` — macOS: talks to a model server over the OpenAI-compatible HTTP API (`POST {base}/v1/chat/completions`), sending the page as a base64 JPEG `image_url` part. LM Studio and Ollama are presets in Settings; llama.cpp's server, mlx-lm, Jan, or a machine elsewhere on the network work the same way.
 //
 //  Both return **markdown**; `MarkdownTranscriptConverter` turns it into stored attributed text. `OCRService` runs Vision first regardless and falls back to Vision's transcript if a transcriber throws or times out.
 //
 //  ## What the app needs for the server engine to work at all
-//  - **App Sandbox ▸ Outgoing Connections (Client)** on macOS — `ENABLE_OUTGOING_NETWORK_CONNECTIONS` in the target's build settings. Without it the sandbox refuses the connection before it leaves the process (this was missing; every request failed). Granted to Debug builds only while the engine picker is Debug-only.
+//  - **App Sandbox ▸ Outgoing Connections (Client)** on macOS — `ENABLE_OUTGOING_NETWORK_CONNECTIONS` in the target's build settings. Without it the sandbox refuses the connection before it leaves the process (this was missing; every request failed). Granted to Debug builds only while the model server is a Debug-only engine.
 //  - **`NSAllowsLocalNetworking`** in `Info.plist` — App Transport Security otherwise blocks plain `http://` to a local server. It covers loopback, `.local` names, and local IP addresses only; ATS stays on for everything else.
 //  - **`NSLocalNetworkUsageDescription`** — the system asks before the app may reach another device on the local network (not needed for a server on the same Mac).
 //
@@ -22,7 +23,7 @@
 //  - **One deadline.** `withTimeout` (the user's "timeout per page") bounds the whole exchange — a model load on the first page included — and cancels the request; the request's own idle timeout is set just above it so the two never race.
 //  - **Bounded output, and a cut-off answer is never stored.** `max_tokens` (Settings ▸ Output limit) caps a model that runs on. An answer that ends with `finish_reason: "length"` — cut off by that limit or by the context window — is thrown away and the page keeps Vision's complete text, saying why: half a page that looks whole is the worse outcome.
 //  - **Loops are stopped when they start.** `endsInRepetitionLoop` watches the tail of the stream; a model stuck repeating one line is dropped (closing the connection stops it) instead of being left to write to its limit.
-//  - **Fields beyond the basic dialect are optional.** `reasoning_effort` and `stream_options` (token counts, logged) go out first; a server that answers 400 gets the request again without them, and the rest of the import uses that form.
+//  - **Fields beyond the basic dialect are optional.** `reasoning_effort` and `stream_options` (token counts, logged) go out first; a server that answers 400 or 422 gets the request again without them, and the rest of the import uses that form.
 //  - **Tidy transcripts.** `cleanedTranscript` drops a reasoning model's `<think>…</think>` preamble and the code fence some models wrap their whole answer in.
 //  - **Errors a person can act on.** "Couldn't reach the model server at … — is it running?" rather than a URL error code; the server's own error message when it sends one.
 //  - **Circuit breaker.** `GuardedTranscriber` stops calling a transcriber after three consecutive failures, so an import of 300 pages against a server that went away costs three failures, not 300 timeouts. The remaining pages keep Vision's text and say why in `Page.ocrEngine`.
@@ -52,6 +53,25 @@ nonisolated protocol PageTranscribing: Sendable {
     ///   - image: the page bitmap; `orientation` tells the model how to turn it upright (`OCRService` hands over upright bitmaps, so this is `.up` in practice).
     ///   - prompt: the user-editable instruction (`OCREngineConfiguration.transcriptionPrompt`).
     func transcribe(_ image: CGImage, orientation: CGImagePropertyOrientation, prompt: String) async throws -> String
+
+    /// Whether a page Vision found no text on should be left alone: the transcriber isn't called, and the page stays Vision's (blank). For a model that makes something of an empty page, or that works from Vision's text.
+    var skipsPagesWithoutVisionText: Bool { get }
+
+    /// `transcribe(_:orientation:prompt:)` with what Vision read from the same bitmap, for a transcriber that wants it. The default ignores the text.
+    func transcribe(_ image: CGImage, orientation: CGImagePropertyOrientation, prompt: String, visionTranscript: String) async throws -> String
+
+    /// The caller's deadline for one page ran out (`ModelTranscriber.withTimeout`). The call itself can't tell: the deadline *cancels* it, and a cancellation is also what a deleted project looks like. `GuardedTranscriber` counts it as a failure; nothing else needs to care.
+    func deadlineExpired(after seconds: TimeInterval)
+}
+
+nonisolated extension PageTranscribing {
+    var skipsPagesWithoutVisionText: Bool { false }
+
+    func transcribe(_ image: CGImage, orientation: CGImagePropertyOrientation, prompt: String, visionTranscript: String) async throws -> String {
+        try await transcribe(image, orientation: orientation, prompt: prompt)
+    }
+
+    func deadlineExpired(after seconds: TimeInterval) {}
 }
 
 nonisolated enum ModelTranscriptionError: LocalizedError, Sendable {
@@ -69,6 +89,22 @@ nonisolated enum ModelTranscriptionError: LocalizedError, Sendable {
     case repeatingOutput
     /// The circuit breaker opened: earlier pages failed, so this one wasn't attempted.
     case suspended(after: String)
+    /// Apple Intelligence can't run right now (switched off, or its model isn't on the device yet).
+    case appleIntelligenceUnavailable
+    /// The system model wouldn't work on this page's content (its guardrails, or a refusal).
+    case declined
+    /// The page's text and an answer of the same length don't fit the system model's context window.
+    case pageTooLong
+    /// The model's text isn't the page's: measured against Vision's reading, too much is missing or new (`AppleIntelligenceTranscriber.isFaithful`). Only the hybrid fallback throws it.
+    case unfaithfulTranscript
+
+    /// Whether the failure is about *this page* rather than about the model: it answered, or could have, and the next page may be fine. `GuardedTranscriber` doesn't count these toward giving up on the model.
+    var isAboutThePage: Bool {
+        switch self {
+        case .emptyTranscript, .declined, .pageTooLong, .unfaithfulTranscript: true
+        default: false
+        }
+    }
 
     var errorDescription: String? {
         switch self {
@@ -96,6 +132,14 @@ nonisolated enum ModelTranscriptionError: LocalizedError, Sendable {
             return String(localized: "The model started repeating itself and was stopped.")
         case .suspended(let reason):
             return String(localized: "The model was skipped after repeated failures (\(reason)).")
+        case .appleIntelligenceUnavailable:
+            return String(localized: "Apple Intelligence isn't available right now.")
+        case .declined:
+            return String(localized: "Apple Intelligence declined to read this page.")
+        case .pageTooLong:
+            return String(localized: "The page has more text than Apple Intelligence can read at once.")
+        case .unfaithfulTranscript:
+            return String(localized: "Apple Intelligence's text didn't match the page.")
         }
     }
 }
@@ -110,6 +154,8 @@ nonisolated enum ModelTranscriber {
         switch configuration.kind {
         case .vision:
             return nil
+        case .appleIntelligence:
+            return GuardedTranscriber(AppleIntelligenceTranscriber(options: configuration.appleIntelligence))
         case .coreAI:
             guard let url = configuration.coreAIModelURL else { return nil }
             #if canImport(CoreAILanguageModels) && canImport(FoundationModels)
@@ -171,19 +217,24 @@ nonisolated enum ModelTranscriber {
 
     /// A model's answer with the wrapping some models add removed: a reasoning model's `<think>…</think>` block, and a code fence around the *whole* answer (```` ```markdown … ``` ````). Fences inside the transcript are left alone — they may be the page's content.
     static func cleanedTranscript(_ raw: String) -> String {
-        var text = raw
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // Reasoning preamble. An unterminated block (the model ran out of tokens while thinking) leaves nothing usable.
-        while let open = text.range(of: "<think>", options: .caseInsensitive) {
+        // Reasoning preamble: a block that *opens* the answer. An unterminated one (the model ran out of tokens while thinking) leaves nothing usable. A tag further in is the page's own text — a manual about language models, a listing of XML — and stripping from it to the end cut such a page short without a sign.
+        while let open = text.range(of: "<think>", options: [.caseInsensitive, .anchored]) {
             if let close = text.range(of: "</think>", options: .caseInsensitive, range: open.upperBound..<text.endIndex) {
                 text.removeSubrange(open.lowerBound..<close.upperBound)
             } else {
-                text.removeSubrange(open.lowerBound..<text.endIndex)
+                text = ""
             }
+            text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // One fence around everything.
+        return strippingOuterCodeFence(text)
+    }
+
+    /// `text` without a code fence around the *whole* of it — and only one that labels the answer as markdown or text (or carries no label) and isn't the first of several. A page that is one listing (```` ```python ````) is content, and so are separate listings at the top and bottom of a page; unwrapping those turned code into markdown (`__init__` became a bold "init") or prose into code. The one rule, for the transcriber and the markdown converter alike.
+    static func strippingOuterCodeFence(_ raw: String) -> String {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.hasPrefix("```"), text.hasSuffix("```"), text.count > 6 {
             var lines = text.components(separatedBy: "\n")
             if lines.count >= 2, lines.last?.trimmingCharacters(in: .whitespaces) == "```" {
@@ -220,27 +271,45 @@ nonisolated final class GuardedTranscriber: PageTranscribing {
         state.withLock { $0.failures >= Self.failureLimit }
     }
 
+    var skipsPagesWithoutVisionText: Bool { base.skipsPagesWithoutVisionText }
+
     func transcribe(_ image: CGImage, orientation: CGImagePropertyOrientation, prompt: String) async throws -> String {
+        try await guarded { try await base.transcribe(image, orientation: orientation, prompt: prompt) }
+    }
+
+    func transcribe(_ image: CGImage, orientation: CGImagePropertyOrientation, prompt: String, visionTranscript: String) async throws -> String {
+        try await guarded { try await base.transcribe(image, orientation: orientation, prompt: prompt, visionTranscript: visionTranscript) }
+    }
+
+    private func guarded(_ transcribe: () async throws -> String) async throws -> String {
         let (failures, lastError) = state.withLock { ($0.failures, $0.lastError) }
         if failures >= Self.failureLimit {
             throw ModelTranscriptionError.suspended(after: lastError)
         }
         do {
-            let result = try await base.transcribe(image, orientation: orientation, prompt: prompt)
+            let result = try await transcribe()
             state.withLock { $0.failures = 0 }
             return result
         } catch is CancellationError {
             throw CancellationError()
-        } catch ModelTranscriptionError.emptyTranscript {
-            // The model answered; a blank page isn't the model being broken.
+        } catch let error as ModelTranscriptionError where error.isAboutThePage {
+            // The model answered (or would have); a blank page, or one it can't take, isn't the model being broken.
             state.withLock { $0.failures = 0 }
-            throw ModelTranscriptionError.emptyTranscript
+            throw error
         } catch {
             state.withLock {
                 $0.failures += 1
                 $0.lastError = String(error.localizedDescription.prefix(60))
             }
             throw error
+        }
+    }
+
+    /// A page that ran into the deadline is a failure like any other. It has to be reported from outside (`OCRService.recognize`): in `transcribe` above, a timed-out call ends in a `CancellationError`, which is deliberately not counted — so a server that accepted connections and then said nothing cost the full timeout on *every* page, and the breaker never opened.
+    func deadlineExpired(after seconds: TimeInterval) {
+        state.withLock {
+            $0.failures += 1
+            $0.lastError = String((ModelTranscriptionError.timedOut(seconds).errorDescription ?? "").prefix(60))
         }
     }
 }
@@ -427,7 +496,7 @@ nonisolated final class ModelServerTranscriber: PageTranscribing {
         if !state.withLock({ $0.sendsPlainRequests }) {
             do {
                 return try await send(request(extended: true))
-            } catch ModelTranscriptionError.server(400, let message) {
+            } catch ModelTranscriptionError.server(let status, let message) where Self.refusesOptionalFields(status: status) {
                 ModelTranscriber.logger.notice("Model server refused the request (\(message, privacy: .public)); retrying without reasoning_effort/stream_options")
                 let completion = try await send(request(extended: false))
                 state.withLock { $0.sendsPlainRequests = true }
@@ -435,6 +504,11 @@ nonisolated final class ModelServerTranscriber: PageTranscribing {
             }
         }
         return try await send(request(extended: false))
+    }
+
+    /// Whether a status is how a server says "I don't take that field". 400 is the OpenAI dialect's answer (LM Studio, llama.cpp, Ollama); servers built on a validating framework (FastAPI: vLLM, LiteLLM and others) answer 422. Those got no second request, and every page fell back to Vision.
+    static func refusesOptionalFields(status: Int) -> Bool {
+        status == 400 || status == 422
     }
 
     private func send(_ body: ChatRequest) async throws -> Completion {
@@ -458,7 +532,7 @@ nonisolated final class ModelServerTranscriber: PageTranscribing {
             }
             return try await Self.collect(bytes, contentType: http.value(forHTTPHeaderField: "Content-Type") ?? "")
         } catch let error as URLError {
-            throw Self.transcriptionError(for: error, address: baseURL.absoluteString)
+            throw Self.transcriptionError(for: error, address: ModelServerCredentialStore.displayAddress(of: baseURL))
         }
     }
 
@@ -476,8 +550,15 @@ nonisolated final class ModelServerTranscriber: PageTranscribing {
     }
 
     /// Assembles the answer from a server-sent-event stream — or, when the server ignored `stream` and sent one JSON document, from that. Stops reading (which stops the model) once the answer is plainly repeating itself.
-    static func collect<Bytes: AsyncSequence & Sendable>(_ bytes: Bytes, contentType: String) async throws -> Completion where Bytes.Element == UInt8 {
+    /// - Parameter maximumBufferedBytes: the most that is held of a response that isn't (yet) an event stream, and of any one line of one that is.
+    static func collect<Bytes: AsyncSequence & Sendable>(
+        _ bytes: Bytes,
+        contentType: String,
+        maximumBufferedBytes: Int = ModelServerTranscriber.maximumBufferedBytes,
+        maximumAnswerBytes: Int = ModelServerTranscriber.maximumAnswerBytes
+    ) async throws -> Completion where Bytes.Element == UInt8 {
         var completion = Completion()
+        // Only needed for the "one JSON document" case, so only kept until the first event shows this is a stream.
         var raw = Data()
         var sawEvent = false
         var line = Data()
@@ -500,6 +581,8 @@ nonisolated final class ModelServerTranscriber: PageTranscribing {
                 if let reason = choice.finishReason { completion.finishReason = reason }
             }
             if let usage = chunk.usage { completion.usage = usage }
+            // No page is this long. A server that ignores the output limit and never repeats itself would otherwise be collected until the page's deadline.
+            guard completion.text.utf8.count <= maximumAnswerBytes else { throw ModelTranscriptionError.malformedResponse }
 
             // A loop only ever gets longer; look at the tail each time a few lines' worth has arrived.
             if completion.text.utf8.count - checkedLength >= 256 {
@@ -514,11 +597,17 @@ nonisolated final class ModelServerTranscriber: PageTranscribing {
 
         for try await byte in bytes {
             try Task.checkCancellation()
-            raw.append(byte)
+            if !sawEvent {
+                // A server that sends neither events nor an end: stop reading rather than buffer whatever it sends until the page's deadline.
+                guard raw.count < maximumBufferedBytes else { throw ModelTranscriptionError.malformedResponse }
+                raw.append(byte)
+            }
             if byte == UInt8(ascii: "\n") {
                 if try consume(line) { return completion }
                 line.removeAll(keepingCapacity: true)
+                if sawEvent, !raw.isEmpty { raw = Data() }
             } else if byte != UInt8(ascii: "\r") {
+                guard line.count < maximumBufferedBytes else { throw ModelTranscriptionError.malformedResponse }
                 line.append(byte)
             }
         }
@@ -541,13 +630,30 @@ nonisolated final class ModelServerTranscriber: PageTranscribing {
         throw ModelTranscriptionError.malformedResponse
     }
 
+    /// `collect`'s default bound on what it buffers. A page's answer is a few kilobytes; this only limits a server that misbehaves.
+    static let maximumBufferedBytes = 16 * 1024 * 1024
+
+    /// `collect`'s default bound on the answer it assembles from a stream (separate from the bound above, which is about one line and about a response that isn't a stream).
+    static let maximumAnswerBytes = 8 * 1024 * 1024
+
+    /// The whole body of a small response (a model list, the answer to a load request), up to `limit` bytes. `URLSession.data(for:)` has no ceiling, and its timeout only counts silence: a server that keeps sending is buffered for as long as it likes.
+    static func boundedData(for request: URLRequest, limit: Int = 4 * 1024 * 1024) async throws -> (Data, URLResponse) {
+        let (bytes, response) = try await session.bytes(for: request)
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < limit else { throw ModelTranscriptionError.malformedResponse }
+            data.append(byte)
+        }
+        return (data, response)
+    }
+
     /// `GET {base}/v1/models` → model identifiers. `ModelServerAPI.catalog` is what the app asks; this is its answer for a server without LM Studio's API.
     static func listModels(baseURL: URL, apiKey: String? = nil, timeout: TimeInterval = 10) async throws -> [String] {
         var request = URLRequest(url: endpoint("models", base: baseURL))
         request.timeoutInterval = timeout
         if let apiKey, !apiKey.isEmpty { request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization") }
         do {
-            let (data, response) = try await session.data(for: request)
+            let (data, response) = try await boundedData(for: request)
             guard let http = response as? HTTPURLResponse else { throw ModelTranscriptionError.malformedResponse }
             guard (200..<300).contains(http.statusCode) else {
                 throw ModelTranscriptionError.server(status: http.statusCode, message: errorMessage(from: data))
@@ -555,7 +661,7 @@ nonisolated final class ModelServerTranscriber: PageTranscribing {
             guard let list = try? JSONDecoder().decode(ModelList.self, from: data) else { throw ModelTranscriptionError.malformedResponse }
             return list.data.map(\.id)
         } catch let error as URLError {
-            throw transcriptionError(for: error, address: baseURL.absoluteString)
+            throw transcriptionError(for: error, address: ModelServerCredentialStore.displayAddress(of: baseURL))
         }
     }
 
@@ -655,7 +761,20 @@ nonisolated final class ModelServerTranscriber: PageTranscribing {
         enum DetailKeys: String, CodingKey { case reasoningTokens = "reasoning_tokens" }
     }
 
-    struct Failure: Decodable { let message: String }
+    /// A server's error: the OpenAI shape (`"error": {"message": "…"}`) or a bare string (`"error": "model not found"` — Ollama, and others in a stream). The string form used not to decode at all: the event carrying it was skipped, and the page was reported as "the model returned no text" instead of with the server's reason.
+    struct Failure: Decodable {
+        let message: String
+
+        init(from decoder: Decoder) throws {
+            if let text = try? decoder.singleValueContainer().decode(String.self) {
+                message = text
+            } else {
+                message = try decoder.container(keyedBy: CodingKeys.self).decode(String.self, forKey: .message)
+            }
+        }
+
+        private enum CodingKeys: String, CodingKey { case message }
+    }
 
     /// The parts of an answer both response shapes share: a streamed `delta` and a whole `message`. Reasoning arrives as `reasoning_content` (LM Studio, llama.cpp) or `reasoning` (Ollama).
     struct AnswerPart: Decodable {
@@ -713,14 +832,31 @@ nonisolated final class ModelServerTranscriber: PageTranscribing {
 /// The model server's optional API key, in the keychain (a generic password owned by the app). Local servers rarely need one; when they do it is still a credential and doesn't belong in UserDefaults.
 nonisolated enum ModelServerCredentialStore {
     private static let service = "co.jservices.MultiScan.model-server"
-    private static let account = "api-key"
+    /// The account of the single item kept before keys were stored per server.
+    private static let legacyAccount = "api-key"
 
-    private static var baseQuery: [String: Any] {
+    /// **A key belongs to the server it was entered for.** One item for "the server" meant that changing the address — or pausing while typing one — sent the previous server's key to the new host with the very next request, and an import resumed for one server was given whatever key was current. Each server (scheme, host, port) has its own item; a server nobody entered a key for gets none.
+    static func origin(of url: URL) -> String {
+        let scheme = (url.scheme ?? "http").lowercased()
+        let host = (url.host() ?? "").lowercased()
+        let port = url.port ?? (scheme == "https" ? 443 : 80)
+        return "\(scheme)://\(host):\(port)"
+    }
+
+    /// The server's address as it may appear in messages, logs and `Page.ocrEngine`: without the credentials a URL can carry (`http://user:password@host`).
+    static func displayAddress(of url: URL) -> String {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return origin(of: url) }
+        components.user = nil
+        components.password = nil
+        return components.string ?? origin(of: url)
+    }
+
+    private static func query(account: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
     }
 
-    static func load() -> String? {
-        var query = baseQuery
+    private static func read(account: String) -> String? {
+        var query = query(account: account)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
@@ -728,13 +864,31 @@ nonisolated enum ModelServerCredentialStore {
         return String(data: data, encoding: .utf8)
     }
 
-    /// Stores `key`; an empty key removes the item.
-    static func save(_ key: String) {
-        SecItemDelete(baseQuery as CFDictionary)
-        guard !key.isEmpty, let data = key.data(using: .utf8) else { return }
-        var attributes = baseQuery
-        attributes[kSecValueData as String] = data
-        SecItemAdd(attributes as CFDictionary, nil)
+    /// The key stored for the server at `url`. The key from before keys were per server is taken to belong to the server asked about first — the one that was configured — and moves to it.
+    static func load(for url: URL) -> String? {
+        if let key = read(account: origin(of: url)) { return key }
+        guard let legacy = read(account: legacyAccount) else { return nil }
+        save(legacy, for: url)
+        SecItemDelete(query(account: legacyAccount) as CFDictionary)
+        return legacy
+    }
+
+    /// Stores `key` for the server at `url`; an empty key removes the item. Updated in place: deleting first and then adding lost the key whenever the add failed.
+    static func save(_ key: String, for url: URL) {
+        let query = query(account: origin(of: url))
+        guard !key.isEmpty, let data = key.data(using: .utf8) else {
+            SecItemDelete(query as CFDictionary)
+            return
+        }
+        var status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if status == errSecItemNotFound {
+            var attributes = query
+            attributes[kSecValueData as String] = data
+            status = SecItemAdd(attributes as CFDictionary, nil)
+        }
+        if status != errSecSuccess {
+            ModelTranscriber.logger.error("Couldn't store the model server's API key (keychain status \(status))")
+        }
     }
 }
 

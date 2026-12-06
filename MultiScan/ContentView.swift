@@ -13,6 +13,10 @@ struct ContentView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.scenePhase) private var scenePhase
     @State private var selectedDocument: Document?
+    /// Every project in the store. Only watched: when one goes away without this window being asked first — deleted on another device with iCloud sync on — the window must not go on showing it (see `releaseDeletedProject`).
+    @Query private var documents: [Document]
+    /// This window, to the router (`AppRouter.window(_:isShowing:)`).
+    @State private var windowID = UUID()
 
     /// Imports handed over by the share extension.
     private let sharedImports = SharedImportCoordinator.shared
@@ -21,7 +25,7 @@ struct ContentView: View {
         @Bindable var sharedImports = sharedImports
 
         Group {
-            if let document = selectedDocument {
+            if let document = selectedDocument, Self.isLive(document) {
                 // ReviewView adapts to the size class itself (split view vs. compact stack).
                 ReviewView(document: document, onDismiss: dismissDocument)
                     // A deep link can switch straight from one project to another; new identity gives the review view fresh `@State` (navigation, controllers) for the new document.
@@ -41,16 +45,25 @@ struct ContentView: View {
         .onChange(of: router.openRequest, initial: true) { _, request in
             handleOpenRequest(request)
         }
-        .onChange(of: router.wantsHome) { _, wantsHome in
+        // `initial`: the flag may have been set while no window existed to see it change (a share-sheet import with every Mac window closed, a search started from Siri before the first window is up). Left set, every later request for Home was "true again" — no change, nothing happened.
+        .onChange(of: router.wantsHome, initial: true) { _, wantsHome in
             guard wantsHome else { return }
             dismissDocument()
             router.wantsHome = false
         }
-        .onChange(of: router.closeRequest) { _, uuid in
-            guard let uuid else { return }
+        .onChange(of: documents.map(\.persistentModelID)) {
+            releaseDeletedProject()
+        }
+        .onChange(of: router.closingProjects) { _, closing in
             // No animation: the project is deleted a moment from now.
-            if selectedDocument?.uuid == uuid { selectedDocument = nil }
-            router.closeRequest = nil
+            if let uuid = selectedDocument?.uuid, closing.contains(uuid) { selectedDocument = nil }
+        }
+        // The router knows which projects are on screen, so a deletion can ask the windows showing one to let go of it first.
+        .onChange(of: selectedDocument?.uuid, initial: true) { _, uuid in
+            router.window(windowID, isShowing: uuid)
+        }
+        .onDisappear {
+            router.window(windowID, isShowing: nil)
         }
         // Share sheet: pick up files the share extension staged. This view only exists when the store is usable, so the recovery screen never imports.
         .task {
@@ -82,6 +95,8 @@ struct ContentView: View {
         if let current = selectedDocument, current.uuid == request.projectUUID {
             return
         }
+        // A window that already shows the project takes the request (its review view goes to the page). Otherwise one window opens it — the first to ask — not all of them.
+        guard !router.isShowing(request.projectUUID), router.claim(request) else { return }
         guard let document = ProjectMaintenance.document(uuid: request.projectUUID, context: modelContext) else {
             router.consumeOpenRequest()
             return
@@ -89,6 +104,23 @@ struct ContentView: View {
         withAnimation(.easeInOut(duration: 0.25)) {
             selectedDocument = document
         }
+    }
+
+    /// Goes back to Home when the project on screen is no longer in the store. Local deletions ask the window first (`AppRouter.closeWindows`); one that arrives over iCloud asks nobody, and a review view left holding the deleted project traps the next time it reads it.
+    private func releaseDeletedProject() {
+        guard let document = selectedDocument else { return }
+        if Self.isLive(document) {
+            let id = document.persistentModelID
+            let descriptor = FetchDescriptor<Document>(predicate: #Predicate { $0.persistentModelID == id })
+            // Asked of the context, which knows about a project inserted a moment ago; the query above is only what prompts the question.
+            guard (try? modelContext.fetchCount(descriptor)) == 0 else { return }
+        }
+        // No animation: there is nothing left to animate away from.
+        selectedDocument = nil
+    }
+
+    private static func isLive(_ document: Document) -> Bool {
+        document.modelContext != nil && !document.isDeleted
     }
 
     private func dismissDocument() {

@@ -29,18 +29,30 @@ nonisolated enum PDFImportError: LocalizedError {
     }
 }
 
-/// Wrapper to make PDFDocument usable across concurrent contexts
-/// PDFKit is documented as thread-safe for read operations like page access and rendering
-private nonisolated final class SendablePDFDocument: @unchecked Sendable {
-    let document: PDFDocument
+/// Thrown out of the "Start New Project" intent as it is; the framework shows the message only of errors that say so with this protocol (a plain `LocalizedError` becomes "something went wrong").
+nonisolated extension PDFImportError: CustomLocalizedStringResourceConvertible {
+    var localizedStringResource: LocalizedStringResource { "\(errorDescription ?? "")" }
+}
 
-    init(_ document: PDFDocument) {
-        self.document = document
-    }
+/// One page of a PDF, ready to draw on any thread.
+///
+/// `PDFDocument` itself stays on the task that opened it: PDFKit makes no promise about `page(at:)` being called from several threads at once (it creates its page objects lazily). What the render tasks get is the Core Graphics page underneath — `CGPDFPage` drawing *is* thread-safe — and the rotation, both read up front. The page keeps its document alive.
+private nonisolated struct RenderablePage: @unchecked Sendable {
+    let reference: CGPDFPage
+    /// 0, 90, 180, or 270.
+    let rotation: Int
 }
 
 /// Renders PDF pages to HEIC images for the OCR pipeline. Stateless; `renderPDF` is `@concurrent` so a long document never touches the main actor.
 nonisolated enum PDFImportService {
+
+    /// What rendering a PDF produced.
+    struct RenderedPDF: Sendable {
+        /// The pages that rendered, in page order, ready for the OCR pipeline.
+        var pages: [(data: Data, fileName: String)] = []
+        /// 1-based numbers of the pages that couldn't be rendered or encoded and were left out. The caller tells the user: a 300-page PDF that quietly arrives as 298 pages is a mistake nobody notices until the book is exported.
+        var failedPages: [Int] = []
+    }
 
     /// Quickly get the page count from a PDF without rendering
     /// - Parameter url: PDF file URL
@@ -53,10 +65,10 @@ nonisolated enum PDFImportService {
     /// - Parameters:
     ///   - url: PDF file URL
     ///   - dpi: Rendering resolution (default 300 for good OCR quality)
-    /// - Returns: Array of (imageData, fileName) tuples ready for OCR pipeline
+    /// - Returns: the rendered pages, and the numbers of any that failed. Throws only when the PDF can't be opened or *no* page could be rendered.
     /// - Note: Always outputs HEIC for optimal size since we're creating new images, not preserving originals
     @concurrent
-    static func renderPDF(at url: URL, dpi: CGFloat = 300) async throws -> [(data: Data, fileName: String)] {
+    static func renderPDF(at url: URL, dpi: CGFloat = 300) async throws -> RenderedPDF {
         guard let document = PDFDocument(url: url) else {
             throw PDFImportError.cannotLoad
         }
@@ -70,65 +82,64 @@ nonisolated enum PDFImportService {
             throw PDFImportError.noPages
         }
 
-        // Wrap document for safe concurrent access
-        let sendableDoc = SendablePDFDocument(document)
+        // Every page is looked up here, one after another, before anything runs in parallel (see `RenderablePage`).
+        let pages: [RenderablePage?] = (0..<pageCount).map { index in
+            guard let page = document.page(at: index), let reference = page.pageRef else { return nil }
+            return RenderablePage(reference: reference, rotation: page.rotation)
+        }
+
         // Each in-flight page holds a full bitmap plus the HEIC encoder's working buffers, so concurrency is bounded by memory as well as cores — iOS kills the app outright (no crash report) when it exceeds its limit.
         let memoryBound = Int(ProcessInfo.processInfo.physicalMemory / (2 * 1024 * 1024 * 1024))
         let maxConcurrency = max(1, min(ProcessInfo.processInfo.activeProcessorCount, 6, memoryBound))
 
         // Render pages in parallel using TaskGroup
-        let results = try await withThrowingTaskGroup(of: (Int, Data, String)?.self) { group in
-            var collected: [(Int, Data, String)] = []
-            collected.reserveCapacity(pageCount)
+        let rendered = try await withThrowingTaskGroup(of: (Int, Data?).self) { group in
+            var collected = [Data?](repeating: nil, count: pageCount)
             var inFlight = 0
 
-            for pageIndex in 0..<pageCount {
+            for (pageIndex, page) in pages.enumerated() {
+                guard let page else { continue }
+
                 // Limit concurrency
-                if inFlight >= maxConcurrency {
-                    if let result = try await group.next(), let r = result {
-                        collected.append(r)
-                    }
+                if inFlight >= maxConcurrency, let (finished, data) = try await group.next() {
+                    collected[finished] = data
                     inFlight -= 1
                 }
 
                 group.addTask(priority: .utility) {
                     try Task.checkCancellation()
-
-                    guard let pdfPage = sendableDoc.document.page(at: pageIndex) else {
-                        return nil
+                    let data: Data? = autoreleasepool {
+                        guard let cgImage = renderPage(page, dpi: dpi) else { return nil }
+                        return PlatformImage.encode(cgImage, as: .heic, quality: 0.8)
                     }
-
-                    let pageNumber = pageIndex + 1
-                    let fileName = String(localized: "Page \(pageNumber)")
-
-                    return autoreleasepool {
-                        guard let cgImage = renderPage(pdfPage, dpi: dpi),
-                              let imageData = PlatformImage.encode(cgImage, as: .heic, quality: 0.8) else {
-                            return nil
-                        }
-                        return (pageIndex, imageData, fileName)
-                    }
+                    // A long PDF's pages all wait here until the last one is done; they wait on disk, not in memory.
+                    return (pageIndex, data.map(ImportScratch.spilled))
                 }
                 inFlight += 1
             }
 
             // Collect remaining
-            for try await result in group {
-                if let r = result {
-                    collected.append(r)
-                }
+            for try await (finished, data) in group {
+                collected[finished] = data
             }
 
             return collected
         }
 
-        guard !results.isEmpty else {
-            throw PDFImportError.renderingFailed(page: 1)
+        var result = RenderedPDF()
+        for (pageIndex, data) in rendered.enumerated() {
+            let pageNumber = pageIndex + 1
+            if let data {
+                result.pages.append((data: data, fileName: String(localized: "Page \(pageNumber)")))
+            } else {
+                result.failedPages.append(pageNumber)
+            }
         }
 
-        // Sort by page index to maintain correct order
-        let sortedResults = results.sorted { $0.0 < $1.0 }
-        return sortedResults.map { (data: $0.1, fileName: $0.2) }
+        guard !result.pages.isEmpty else {
+            throw PDFImportError.renderingFailed(page: 1)
+        }
+        return result
     }
 
     /// Shared CIContext for rotating rendered pages (thread-safe, reusable)
@@ -137,14 +148,20 @@ nonisolated enum PDFImportService {
     /// Upper bound on a rendered page's pixel count (~A3 at 300 DPI). Large-format pages (posters, plans) are rendered at a lower DPI instead of allocating hundreds of megabytes each.
     private static let maxPixelsPerPage: CGFloat = 18_000_000
 
+    /// One side of a rendered page in pixels, or `nil` when the page box gives no usable one (empty, not a number, or longer than the whole pixel budget). Internal for the tests.
+    static func pixelDimension(_ length: CGFloat) -> Int? {
+        let whole = length.rounded(.down)
+        guard whole.isFinite, whole >= 1, whole <= maxPixelsPerPage else { return nil }
+        return Int(whole)
+    }
+
     /// Render a single PDF page to a CGImage
     /// - Parameters:
     ///   - page: PDF page to render
     ///   - dpi: Target resolution in dots per inch
     /// - Returns: Rendered CGImage, or nil if rendering failed
-    private static func renderPage(_ page: PDFPage, dpi: CGFloat) -> CGImage? {
-        guard let cgPDFPage = page.pageRef else { return nil }
-
+    private static func renderPage(_ page: RenderablePage, dpi: CGFloat) -> CGImage? {
+        let cgPDFPage = page.reference
         let pageRotation = page.rotation // 0, 90, 180, or 270
         // Get the raw (unrotated) cropBox directly from Core Graphics.
         // Provides  actual stored dimensions. Falls back to mediaBox if no cropBox is defined.
@@ -155,10 +172,9 @@ nonisolated enum PDFImportService {
             scale *= (maxPixelsPerPage / pixelCount).squareRoot()
         }
 
-        let width = Int(rawBox.width * scale)
-        let height = Int(rawBox.height * scale)
-
-        guard width > 0, height > 0 else { return nil }
+        // The cap above bounds the page's *area*, not each side: a page box a file declares as 1e35 × 1 points still has a width far past `Int.max` after scaling, and converting that traps. Checked as floating point first, so such a page is reported as one that couldn't be rendered and the rest of the PDF comes in.
+        guard let width = pixelDimension(rawBox.width * scale),
+              let height = pixelDimension(rawBox.height * scale) else { return nil }
 
         guard let context = CGContext(
             data: nil,

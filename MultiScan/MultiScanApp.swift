@@ -34,6 +34,8 @@ extension FocusedValues {
     @Entry var showDigest: Binding<Bool>?
     @Entry var showChapterEditor: Binding<Bool>?
     @Entry var showPageNumbering: Binding<Bool>?
+    /// iOS only: the Progress popover. (On the Mac progress has a window of its own, which the command opens directly.)
+    @Entry var showProgress: Binding<Bool>?
 
     /// What the focused review view can do for a page: Smart Separate (page or project), rejoin, read the text again (Edit and File menus).
     @Entry var pageActions: PageActions?
@@ -67,6 +69,8 @@ struct MultiScanApp: App {
         // Spotlight: reconcile after saves / remote changes.
         if !AppModelContainer.isRunningTests {
             SpotlightIndexer.installTriggers()
+            // Exported files left over from earlier runs.
+            Task(priority: .utility) { await ExportFile.removeStaleInBackground() }
         }
     }
 
@@ -95,6 +99,8 @@ struct MultiScanApp: App {
             .task {
                 // Post-load validation and self-healing. Skipped when already in recovery (and under test, where the store is a throwaway).
                 guard recoveryState == nil, !AppModelContainer.isRunningTests else { return }
+                // Once per process, not once per window: this task runs again for every window that opens.
+                guard AppModelContainer.claimPostLoadMaintenance() else { return }
                 if let newerVersion = await AppModelContainer.performPostLoadMaintenance() {
                     recoveryState = .incompatible(version: newerVersion)
                 } else {
@@ -122,6 +128,14 @@ struct MultiScanApp: App {
                 .frame(width: 650, height: 400)
         }
         .windowResizability(.contentSize)
+        .commandsRemoved()
+
+        // Review progress for whichever project is in front, in a small floating window: View ▸ Show Progress, or drag the Progress popover off the toolbar. See ProgressWindow.swift.
+        UtilityWindow("Progress", id: ProgressWindow.id) {
+            ProgressWindowView()
+        }
+        .windowResizability(.contentSize)
+        // ⚠️ The scene's own View-menu item comes out as a disabled "Show Window" (macOS 27.3): `ProgressWindowCommand` stands in for it.
         .commandsRemoved()
         #endif
     }

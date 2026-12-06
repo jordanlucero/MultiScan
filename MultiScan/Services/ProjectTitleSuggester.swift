@@ -128,17 +128,23 @@ nonisolated enum ProjectTitleSuggester {
             guard !lines.isEmpty else { return "" }
             return "\(name):\n" + lines.map { "- \($0)" }.joined(separator: "\n") + "\n"
         }
-        var text = "A person scanned a \(dossier.pageCount)-page printed document. Pick the document's real title from the evidence below.\n\n"
-        text += section("First page, first lines", dossier.firstPageLines)
-        text += section("Second page, first lines", dossier.secondPageLines)
-        text += section("Last page, first lines", dossier.lastPageLines)
-        text += section("Lines Vision marked as titles", dossier.visionTitles)
-        text += section("Lines repeated on many pages (running headers)", dossier.repeatedHeaders)
-        text += section("Chapter titles (NOT the document title)", dossier.chapterTitles)
-        if let hint = dossier.fileNameHint { text += "File name: \(hint)\n" }
-        text += "\nAnswer with the title as it would appear on the cover, in title case, without the author or a subtitle unless the title alone is ambiguous. If nothing here is clearly a title, answer with an empty title and confidence 0."
-        return String(text.prefix(1800))
+        let introduction = "A person scanned a \(dossier.pageCount)-page printed document. Pick the document's real title from the evidence below.\n\n"
+        let instruction = "\nAnswer with the title as it would appear on the cover, in title case, without the author or a subtitle unless the title alone is ambiguous. If nothing here is clearly a title, answer with an empty title and confidence 0."
+
+        var evidence = section("First page, first lines", dossier.firstPageLines)
+        evidence += section("Second page, first lines", dossier.secondPageLines)
+        evidence += section("Last page, first lines", dossier.lastPageLines)
+        evidence += section("Lines Vision marked as titles", dossier.visionTitles)
+        evidence += section("Lines repeated on many pages (running headers)", dossier.repeatedHeaders)
+        evidence += section("Chapter titles (NOT the document title)", dossier.chapterTitles)
+        if let hint = dossier.fileNameHint { evidence += "File name: \(hint)\n" }
+
+        // It is the evidence that gives way to the limit, never the instruction after it. Cutting the whole prompt at the limit dropped the closing instruction — and with it the rule to answer "no title" — exactly when there was a lot of text to be wrong about.
+        let budget = max(0, promptLimit - introduction.count - instruction.count)
+        return introduction + String(evidence.prefix(budget)) + instruction
     }
+
+    private static let promptLimit = 1800
 
     // MARK: Model
 
@@ -246,6 +252,6 @@ nonisolated enum ProjectTitleSuggester {
         current.lastModified = Date()
         try? context.save()
         MultiScanShortcuts.updateAppShortcutParameters()
-        logger.info("Auto-titled project as \(title, privacy: .public)")
+        logger.info("Auto-titled project as \(title, privacy: .private)")
     }
 }

@@ -70,6 +70,8 @@ final class CaptureImageStore {
     nonisolated static let didChangeNotification = Notification.Name("co.jservices.MultiScan.captureInfoDidChange")
 
     @ObservationIgnored private var infos: [UUID: CaptureDisplayInfo] = [:]
+    /// Entries a read-only view (the Digest) put here for as long as it is open — see `registerForReading`.
+    @ObservationIgnored private var readingOnly: Set<UUID> = []
     @ObservationIgnored weak var actionHandler: CaptureAttachmentActionHandling?
 
     private init() {}
@@ -85,7 +87,51 @@ final class CaptureImageStore {
         let aspect: CGFloat
         if let thumbnail { aspect = CGFloat(thumbnail.width) / CGFloat(max(thumbnail.height, 1)) } else { aspect = capture.aspectRatio }
         infos[id] = CaptureDisplayInfo(thumbnail: thumbnail, aspectRatio: aspect, isDraft: capture.isDraft, caption: capture.caption)
+        // The editor's now: a Digest that lent it must not take it away when it closes.
+        readingOnly.remove(id)
         NotificationCenter.default.post(name: Self.didChangeNotification, object: id)
+    }
+
+    /// Registers the captures the store doesn't know yet on behalf of a view that only *shows* them (the Digest, which shows every page's), decoding their thumbnails off the main actor, one after another.
+    /// - Returns: the ids it added, to hand back to `endReading` when the view goes away. Without that the store kept a decoded thumbnail of every illustration of every project ever opened in the Digest, for the life of the process.
+    func registerForReading(_ captures: [PageCapture]) async -> Set<UUID> {
+        var pending: [(id: UUID, data: Data?, aspectRatio: CGFloat, isDraft: Bool, caption: String?)] = []
+        for capture in captures {
+            guard let id = capture.uuid, infos[id] == nil else { continue }
+            pending.append((id, capture.thumbnailData ?? capture.imageData, capture.aspectRatio, capture.isDraft, capture.caption))
+        }
+        guard !pending.isEmpty else { return [] }
+
+        let thumbnails = await Self.decodeImages(pending.map { ($0.id, $0.data) })
+        var added: Set<UUID> = []
+        // The editor may have registered one of them during the wait; its entry stands.
+        for item in pending where infos[item.id] == nil {
+            let thumbnail = thumbnails[item.id]
+            let aspect = thumbnail.map { CGFloat($0.width) / CGFloat(max($0.height, 1)) } ?? item.aspectRatio
+            infos[item.id] = CaptureDisplayInfo(thumbnail: thumbnail, aspectRatio: aspect, isDraft: item.isDraft, caption: item.caption)
+            readingOnly.insert(item.id)
+            added.insert(item.id)
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: item.id)
+        }
+        return added
+    }
+
+    /// Drops the entries `registerForReading` added, except any the editor has since made its own.
+    func endReading(_ ids: Set<UUID>) {
+        for id in ids where readingOnly.remove(id) != nil {
+            infos.removeValue(forKey: id)
+        }
+    }
+
+    /// One at a time on purpose: image decodes block their thread, and a batch fanned out across the pool has stopped the app before (see "Blocking image work" in CLAUDE.md).
+    @concurrent
+    private static func decodeImages(_ items: [(UUID, Data?)]) async -> [UUID: CGImage] {
+        var result: [UUID: CGImage] = [:]
+        for (id, data) in items {
+            if Task.isCancelled { break }
+            if let data, let image = decodeImage(data) { result[id] = image }
+        }
+        return result
     }
 
     func register(_ captures: [PageCapture]) {
@@ -104,7 +150,7 @@ final class CaptureImageStore {
         NotificationCenter.default.post(name: Self.didChangeNotification, object: id)
     }
 
-    private static func decodeImage(_ data: Data) -> CGImage? {
+    private nonisolated static func decodeImage(_ data: Data) -> CGImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         // Thumbnail-with-transform honors EXIF so the view never shows a sideways crop.
         return PlatformImage.thumbnail(from: source, maxPixelSize: 800)
@@ -211,7 +257,6 @@ final class CaptureAttachmentView: NSView {
         badge.isHidden = true
         addSubview(badge)
 
-        toolTip = String(localized: "Click for illustration options", comment: "Tooltip on an inline artwork capture")
         setAccessibilityRole(.image)
         reload()
 
@@ -250,11 +295,28 @@ final class CaptureAttachmentView: NSView {
         badge.frame.origin = NSPoint(x: 8, y: bounds.height - badge.frame.height - 8)
     }
 
+    /// Whether this sits in text that can be edited. The menu (Mark as Draft, Recapture…, Remove) acts on the page open in the editor, through `CaptureImageStore.actionHandler` — so in a read-only text view (the Digest, which shows *every* page's illustrations) it must not appear at all: Remove there would reach into whichever page the editor behind it happens to have open.
+    private var isInEditableText: Bool {
+        var ancestor = superview
+        while let view = ancestor {
+            if let textView = view as? NSTextView { return textView.isEditable }
+            ancestor = view.superview
+        }
+        return false
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        toolTip = isInEditableText ? String(localized: "Click for illustration options", comment: "Tooltip on an inline artwork capture") : nil
+    }
+
     override func mouseDown(with event: NSEvent) {
+        guard isInEditableText else { return super.mouseDown(with: event) }
         showMenu(at: event)
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        guard isInEditableText else { return super.rightMouseDown(with: event) }
         showMenu(at: event)
     }
 
@@ -402,6 +464,23 @@ final class CaptureAttachmentView: UIView {
                 captureID.map { CaptureImageStore.shared.actionHandler?.removeCapture($0) }
             }
         ])
+    }
+
+    /// Whether this sits in text that can be edited — see the macOS view: the menu acts on the page open in the editor, so a read-only text view (the Digest) gets none.
+    private var isInEditableText: Bool {
+        var ancestor = superview
+        while let view = ancestor {
+            if let textView = view as? UITextView { return textView.isEditable }
+            ancestor = view.superview
+        }
+        return false
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        let isEditable = isInEditableText
+        menuButton.isHidden = !isEditable
+        accessibilityTraits = isEditable ? [.image, .button] : [.image]
     }
 
     override func layoutSubviews() {

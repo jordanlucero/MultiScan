@@ -20,6 +20,9 @@ final class NavigationState {
     private var visitHistory: [Int] = []  // Page numbers in order visited
     private var historyIndex: Int = -1    // Current position in visitHistory
 
+    /// Which page each entry of `visitHistory` stood for when it was last looked at (`nil`: no such page). The history is kept in page *numbers*, and numbers move whenever a page is deleted, inserted, separated, or rejoined; `remapVisitHistory` uses these to put every entry back on its own page — "Previous" in shuffled order used to land one page off after a deletion, or on a number that no longer existed.
+    @ObservationIgnored private var visitHistoryPageIDs: [PersistentIdentifier?] = []
+
     private var originalOrder: [Int] = []
 
     // MARK: - Filter State (synced from ThumbnailSidebar)
@@ -77,7 +80,7 @@ final class NavigationState {
 
     // MARK: - Chapter sections (sidebar / page grid presentation state)
 
-    /// Chapters folded away in the thumbnail sidebar and the page grid, by the ID of the page that opens the chapter (`ChapterSection.id`). Session state shared by both lists; not stored with the project. Stale IDs (a mark removed, a page deleted) are harmless.
+    /// Chapters folded away in the thumbnail sidebar and the page grid, by the ID of the page that opens the chapter (`ChapterSection.id`). Session state shared by both lists; not stored with the project. Stale IDs (a mark removed, a page deleted) are harmless **because the lists ask `ChapterSection.isFolded(in:)`**, which never folds a section that has no header to unfold it with.
     var collapsedChapters: Set<PersistentIdentifier> = []
 
     func isChapterCollapsed(_ id: PersistentIdentifier) -> Bool {
@@ -136,9 +139,40 @@ final class NavigationState {
                 ? originalOrder[sequentialIndex]
                 : nil
         }
-        trackedPageID = selectedPageNumber.flatMap { number in
-            selectedDocument?.unwrappedPages.first { $0.pageNumber == number }?.persistentModelID
+        let pageIDs = pageIDsByNumber()
+        trackedPageID = selectedPageNumber.flatMap { pageIDs[$0] }
+        visitHistoryPageIDs = visitHistory.map { pageIDs[$0] }
+    }
+
+    private func pageIDsByNumber() -> [Int: PersistentIdentifier] {
+        Dictionary(
+            (selectedDocument?.unwrappedPages ?? []).map { ($0.pageNumber, $0.persistentModelID) },
+            uniquingKeysWith: { first, _ in first }
+        )
+    }
+
+    /// Rewrites the visit history in the pages' *current* numbers, by the identities recorded for it, dropping entries whose page is gone. Called from `refreshPageOrder()`, i.e. after anything that can have moved a page number.
+    private func remapVisitHistory() {
+        guard !visitHistory.isEmpty, visitHistoryPageIDs.count == visitHistory.count, let document = selectedDocument else { return }
+        let numbers = Dictionary(
+            document.unwrappedPages.map { ($0.persistentModelID, $0.pageNumber) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var remapped: [Int] = []
+        var remappedIDs: [PersistentIdentifier?] = []
+        var index = historyIndex
+        for (position, pageID) in visitHistoryPageIDs.enumerated() {
+            guard let pageID, let number = numbers[pageID] else {
+                // An entry at or before the current position is gone: the position moves back with it.
+                if position <= historyIndex { index -= 1 }
+                continue
+            }
+            remapped.append(number)
+            remappedIDs.append(pageID)
         }
+        visitHistory = remapped
+        visitHistoryPageIDs = remappedIDs
+        historyIndex = remapped.isEmpty ? -1 : min(max(index, 0), remapped.count - 1)
     }
 
     /// Whether previous/next should only visit pages matching the filter (one setting for both orders)
@@ -275,7 +309,11 @@ final class NavigationState {
     /// Finds the next undone page in shuffled order, starting after the given page.
     /// With filtered navigation active, only pages matching the filter qualify.
     private func findNextUndoneInShuffledOrder(from pageNumber: Int?, in document: Document) -> Int? {
+        // Nothing else to go to — and with no pages at all (a project whose pages haven't arrived yet) the range below would be `1..<0`, which traps.
+        guard shuffledOrder.count > 1 else { return nil }
         let filtered: Set<Int>? = isFilteredNavigationActive ? Set(filteredPageNumbers) : nil
+        // Looked up once. This backs `hasNext`, which the toolbar and the menu bar read on every update — searching the page list for each candidate made the end of a long shuffled review quadratic.
+        let undone = Set(document.unwrappedPages.lazy.filter { !$0.isDone }.map(\.pageNumber))
         let startIndex: Int
         if let pn = pageNumber, let idx = shuffledOrder.firstIndex(of: pn) {
             startIndex = idx
@@ -290,8 +328,7 @@ final class NavigationState {
 
             if let filtered, !filtered.contains(checkPageNumber) { continue }
 
-            if let page = document.unwrappedPages.first(where: { $0.pageNumber == checkPageNumber }),
-               !page.isDone {
+            if undone.contains(checkPageNumber) {
                 return checkPageNumber
             }
         }
@@ -376,6 +413,11 @@ final class NavigationState {
         showsImportStatus = false
 
         if isRandomized {
+            // A number no page has (a deep link that went stale) is ignored, as it is in sequential order: in the history it would be a page that can't be shown.
+            guard originalOrder.contains(pageNumber) else {
+                updateCurrentPageNumber()
+                return
+            }
             // In shuffled mode, add to history (truncating forward history)
             if historyIndex < visitHistory.count - 1 {
                 // Truncate forward history
@@ -423,6 +465,28 @@ final class NavigationState {
 
     func toggleCurrentPageDone() {
         currentPage?.isDone.toggle()
+    }
+
+    /// Turns a page's picture by `degrees` clockwise (`Page.rotateDisplay`, which takes the capture rectangles along) and registers the opposite turn with `undoManager`, so ⌘Z/⇧⌘Z turn it back and forth. Undo finds the page by identity at fire time and does nothing if it was deleted since.
+    func rotatePage(_ page: Page, by degrees: Int) {
+        rotatePage(page, by: degrees, actionName: degrees % 360 == 90
+            ? String(localized: "Rotate Clockwise")
+            : String(localized: "Rotate Counterclockwise"))
+    }
+
+    /// `actionName` is the command the user chose, kept through undo and redo — undoing a clockwise turn is "Redo Rotate Clockwise", not "Redo Rotate Counterclockwise".
+    private func rotatePage(_ page: Page, by degrees: Int, actionName: String) {
+        page.rotateDisplay(by: degrees)
+
+        let pageID = page.persistentModelID
+        let inverse = (360 - degrees % 360) % 360
+        undoManager?.registerUndo(withTarget: self) { state in
+            MainActor.assumeIsolated {
+                guard let page = state.selectedDocument?.unwrappedPages.first(where: { $0.persistentModelID == pageID }) else { return }
+                state.rotatePage(page, by: inverse, actionName: actionName)
+            }
+        }
+        undoManager?.setActionName(actionName)
     }
 
     /// Whether the current page can be moved up
@@ -481,13 +545,30 @@ final class NavigationState {
         setPageOrder(arrangement.pages, chapterMarks: arrangement.marks, actionName: actionName)
     }
 
-    /// Looks up pages by ID and restores their order and chapter marks. Used by undo/redo, where only Sendable values are captured; skips silently if pages were added/deleted since.
-    private func restorePageOrder(_ orderedIDs: [PersistentIdentifier], chapterMarks: [PersistentIdentifier: ChapterMark], actionName: String) {
+    /// Looks up pages by ID and restores their order, and takes back what the change being undone did to the chapter marks. Used by undo/redo, where only Sendable values are captured; skips silently if pages were added/deleted since.
+    ///
+    /// **Only the marks the change itself moved go back**, and only where they still are as it left them. Marking a chapter or fixing a title registers no undo of its own, so restoring the whole mark set as it was before the move silently threw away every chapter edit made since.
+    private func restorePageOrder(
+        _ orderedIDs: [PersistentIdentifier],
+        marksBefore: [PersistentIdentifier: ChapterMark],
+        marksAfter: [PersistentIdentifier: ChapterMark],
+        actionName: String
+    ) {
         guard let document = selectedDocument else { return }
-        let pagesByID = Dictionary(uniqueKeysWithValues: document.unwrappedPages.map { ($0.persistentModelID, $0) })
+        let pagesByID = Dictionary(document.unwrappedPages.map { ($0.persistentModelID, $0) }, uniquingKeysWith: { first, _ in first })
         let ordered = orderedIDs.compactMap { pagesByID[$0] }
         guard ordered.count == orderedIDs.count else { return }
-        setPageOrder(ordered, chapterMarks: chapterMarks, actionName: actionName)
+
+        var marks = ChapterSections.marks(of: document.sortedPages)
+        for id in Set(marksBefore.keys).union(marksAfter.keys) where marksBefore[id] != marksAfter[id] && marks[id] == marksAfter[id] {
+            marks[id] = marksBefore[id]
+        }
+        setPageOrder(ordered, chapterMarks: marks, actionName: actionName)
+    }
+
+    /// Drops this state's actions from the undo manager it registered them with. The manager is the window's: it outlives the review view and holds its targets unowned, so they must not outlive this object — call it when the project closes.
+    func forgetUndo() {
+        undoManager?.removeAllActions(withTarget: self)
     }
 
     /// Renumbers the document's pages to match `orderedPages` and puts each chapter mark on the page given in `chapterMarks` (every other page ends up unmarked), keeping the export cache and navigation state in sync. The current page stays selected by identity — the viewer keeps showing the same page at its new position, which also leaves the text editor attached so its undo stack survives the reorder. Registers an inverse action with `undoManager` so ⌘Z/⇧⌘Z walk the change — order *and* marks — back and forth.
@@ -545,7 +626,7 @@ final class NavigationState {
         let oldOrderIDs = oldOrder.map(\.persistentModelID)
         undoManager?.registerUndo(withTarget: self) { state in
             MainActor.assumeIsolated {
-                state.restorePageOrder(oldOrderIDs, chapterMarks: oldMarks, actionName: actionName)
+                state.restorePageOrder(oldOrderIDs, marksBefore: oldMarks, marksAfter: chapterMarks, actionName: actionName)
             }
         }
         undoManager?.setActionName(actionName)
@@ -565,6 +646,8 @@ final class NavigationState {
 
         let deletedPageNumber = page.pageNumber
         let wasCurrentPage = selectedPageNumber == deletedPageNumber
+        // The page navigation points at, by identity. Navigation goes by number, and deleting an *earlier* page moves every later page up one: without this the viewer silently switched to the next page.
+        let selectedPageID = wasCurrentPage ? nil : trackedPageID
 
         // A printed-numbering range that starts on this page moves to the page taking its place (before anything is renumbered).
         PageNumbering.pageWillBeDeleted(page, from: document)
@@ -616,11 +699,14 @@ final class NavigationState {
         // Refresh navigation state
         refreshPageOrder()
 
-        guard wasCurrentPage else { return }
+        guard wasCurrentPage else {
+            // Selection follows the page, not the slot.
+            reselectPage(withID: selectedPageID)
+            return
+        }
 
-        // Navigate to an adjacent page
-        let newPageNumber = min(deletedPageNumber, document.totalPages)
-        if newPageNumber > 0 {
+        // Navigate to an adjacent page: the one that took the deleted page's number, or the last one. From the pages that are here — `totalPages` runs ahead of them while a project is still arriving from iCloud, and a number without a page selects nothing.
+        if let newPageNumber = originalOrder.first(where: { $0 >= deletedPageNumber }) ?? originalOrder.last {
             goToPage(pageNumber: newPageNumber)
         } else {
             selectedPageNumber = nil
@@ -674,6 +760,7 @@ final class NavigationState {
         guard let document = selectedDocument else { return }
         originalOrder = document.unwrappedPages.map { $0.pageNumber }.sorted()
         shuffledOrder = originalOrder.shuffled()
+        remapVisitHistory()
         pageOrderVersion += 1
     }
 }

@@ -4,7 +4,7 @@
 //
 //  A project on the Home screen: thumbnail, emoji, name (renamed in place), dates and review progress, and the project menu.
 //
-//  While the project is being imported (`activity` is set) the thumbnail area shows the import instead: a fill that rises with the share of pages read, under the spinner and the percentage. The project can be **opened** in that state — its finished pages are there to review — and renamed; exporting, optimizing, and deleting wait for the import.
+//  While the project is being imported (`activity` is set) the thumbnail area shows the import instead: a fill that rises with the share of pages read, under the spinner and the percentage. The project can be **opened** in that state — its finished pages are there to review — and renamed, and it can be deleted (which is how an import is stopped); exporting and optimizing wait for the import.
 //
 //  The card is split into small views on purpose: each owns the state that changes it (hover, the rename field, import progress, the iCloud spinner), so a progress tick or a keystroke re-evaluates one small body rather than the card.
 //
@@ -275,16 +275,41 @@ struct ImportProgressFill: View {
 }
 
 /// Owns the `lastModifiedPage` scan and the thumbnail decode, so neither runs when the card invalidates for hover, focus, or rename.
+///
+/// The decode happens off the main actor and is kept in `ThumbnailCache`, like the page lists' thumbnails: decoding in `body` put a HEIC decode per card on the main thread every time Home was drawn.
 struct DocumentCardPreviewImage: View {
     let document: Document
 
+    @State private var decoded: CGImage?
+
     var body: some View {
-        if let lastPage = document.lastModifiedPage,
-           let thumbData = lastPage.thumbnailData,
-           let thumbnail = PlatformImage.from(data: thumbData) {
-            thumbnail
-                .resizable()
-                .aspectRatio(contentMode: .fit)
+        let page = document.lastModifiedPage
+        let data = page?.thumbnailData
+        let key = page.map { ThumbnailCache.Key(page: $0.persistentModelID, byteCount: data?.count ?? 0) }
+
+        Group {
+            if let key, let image = ThumbnailCache.shared.image(for: key) ?? decoded {
+                Image(decorative: image, scale: 1)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+            } else {
+                // Something must be here while the first decode runs: a task attached to no view at all never starts.
+                Color.clear
+            }
+        }
+        .task(id: key) {
+            guard let key, let data else {
+                decoded = nil
+                return
+            }
+            if let cached = ThumbnailCache.shared.image(for: key) {
+                decoded = cached
+                return
+            }
+            let image = await ThumbnailCache.decode(data)
+            guard !Task.isCancelled else { return }
+            if let image { ThumbnailCache.shared.store(image, for: key) }
+            decoded = image
         }
     }
 }
@@ -515,15 +540,22 @@ struct DocumentCardMetadata: View {
     }
 
     var body: some View {
+        // One look at the pages for everything this view says about them (`lastModifiedDate`, the reviewed count, and `completionPercentage` each walked the whole project on their own) — and a look at two small columns, not at whole rows: see `Document.lightweightPages()`.
+        let pages = document.lightweightPages()
+        let reviewed = pages.count(where: \.isDone)
+        let total = document.totalPages
+        let percentage = total > 0 ? Int(Double(reviewed) / Double(total) * 100) : 0
+        let lastModified = [pages.lazy.map(\.lastModified).max(), document.lastModified, document.createdAt].compactMap { $0 }.max() ?? document.createdAt
+
         VStack(alignment: .leading, spacing: 4) {
             // Last edited date (absolute format with timezone support)
-            Text(document.lastModifiedDate, format: .dateTime.month(.wide).day().year().hour().minute())
+            Text(lastModified, format: .dateTime.month(.wide).day().year().hour().minute())
                 .font(.caption)
                 .foregroundStyle(Color.secondary)
 
             // Completion status, and — in line, after the percentage — a spinner while the project is coming down from iCloud.
             HStack(alignment: .firstTextBaseline, spacing: 5) {
-                Text("\(document.unwrappedPages.filter { $0.isDone }.count) of \(document.totalPages) pages reviewed (\(document.completionPercentage, format: .percent))")
+                Text("\(reviewed) of \(total) pages reviewed (\(percentage, format: .percent))")
                     .font(.caption)
                     .foregroundStyle(Color.secondary)
 

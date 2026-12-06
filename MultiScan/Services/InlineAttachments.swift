@@ -152,7 +152,12 @@ nonisolated enum InlineAttachments {
 
     /// Works for attachments we just created (`contents` + `fileType`) and for attachments restored from RTFD (`fileWrapper` with filename and contents).
     static func kind(of attachment: NSTextAttachment) -> InlineAttachmentKind {
-        let contents = attachment.contents ?? attachment.fileWrapper?.regularFileContents
+        // Read only when the type says it is one of ours, and only from a regular file: `regularFileContents` on a folder or package wrapper (which an RTFD can carry — from another app, another build, a paste) raises an Objective-C exception, which takes the app down every time the page is opened, saved or exported.
+        var contents: Data? {
+            if let contents = attachment.contents { return contents }
+            guard let wrapper = attachment.fileWrapper, wrapper.isRegularFile else { return nil }
+            return wrapper.regularFileContents
+        }
         let typeIdentifier = attachment.fileType
         let fileExtension = attachment.fileWrapper?.preferredFilename.map { ($0 as NSString).pathExtension.lowercased() }
             ?? attachment.fileWrapper?.filename.map { ($0 as NSString).pathExtension.lowercased() }

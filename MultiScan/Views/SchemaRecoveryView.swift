@@ -14,8 +14,35 @@ struct SchemaRecoveryView: View {
     let onReset: () -> Void
 
     @State private var showResetConfirmation = false
+    /// The store was deleted. The container is created once per process, so nothing more can happen in this one: the screen says so, instead of staying exactly as it was — which read as "nothing happened".
+    @State private var didReset = false
 
     var body: some View {
+        if didReset {
+            resetConfirmation
+        } else {
+            recovery
+        }
+    }
+
+    private var resetConfirmation: some View {
+        VStack(spacing: 24) {
+            RecoveryHeader(iconName: "checkmark.circle", iconColor: .green, title: "Data Reset")
+            #if os(macOS)
+            Text("Quit and reopen MultiScan to start fresh.")
+                .foregroundStyle(.secondary)
+            Button("Quit MultiScan") { NSApp.terminate(nil) }
+                .buttonStyle(.borderedProminent)
+            #else
+            Text("Close and reopen MultiScan to start fresh.")
+                .foregroundStyle(.secondary)
+            #endif
+        }
+        .multilineTextAlignment(.center)
+        .padding(24)
+    }
+
+    private var recovery: some View {
         VStack(spacing: 32) {
             // Icon and title
             RecoveryHeader(iconName: state.iconName, iconColor: state.iconColor, title: state.title)
@@ -36,6 +63,7 @@ struct SchemaRecoveryView: View {
         ) {
             Button("Delete All Data", role: .destructive) {
                 onReset()
+                didReset = true
             }
             Button("Cancel", role: .cancel) {}
         } message: {

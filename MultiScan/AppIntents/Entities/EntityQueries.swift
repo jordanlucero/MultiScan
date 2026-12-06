@@ -102,7 +102,8 @@ nonisolated extension PageQueryFilter {
 }
 
 nonisolated extension QuerySortOrder where Key == ProjectSortKey {
-    func compare(_ a: Document, _ b: Document) -> Bool? {
+    /// - Parameter modified: a project's last-modified date. `ProjectStore` passes a lookup it filled once: the date comes from the project's pages, and a sort asks for it at every comparison.
+    func compare(_ a: Document, _ b: Document, modified: (Document) -> Date = { $0.lastModifiedDate }) -> Bool? {
         switch key {
         case .name:
             let order = a.name.localizedStandardCompare(b.name)
@@ -112,7 +113,8 @@ nonisolated extension QuerySortOrder where Key == ProjectSortKey {
         case .createdAt:
             return resolve(a.createdAt < b.createdAt, a.createdAt == b.createdAt)
         case .lastModified:
-            return resolve(a.lastModifiedDate < b.lastModifiedDate, a.lastModifiedDate == b.lastModifiedDate)
+            let (first, second) = (modified(a), modified(b))
+            return resolve(first < second, first == second)
         }
     }
 }

@@ -64,7 +64,7 @@ nonisolated struct PrintedNumberingRange: Sendable, Equatable, Hashable, Identif
         self.id = id
         self.startPageID = startPageID
         self.style = style
-        self.startValue = max(1, startValue)
+        self.startValue = PageNumbering.clampedStartValue(startValue)
     }
 }
 
@@ -196,7 +196,7 @@ nonisolated struct ResolvedPrintedNumbering: Sendable, Equatable {
             self.id = id
             self.startPage = max(1, startPage)
             self.style = style
-            self.startValue = max(1, startValue)
+            self.startValue = PageNumbering.clampedStartValue(startValue)
         }
     }
 
@@ -386,6 +386,14 @@ nonisolated struct PageLabels: Sendable, Equatable {
 }
 
 nonisolated enum PageNumbering {
+
+    /// The largest value a range may start at. No book is numbered anywhere near it; it exists because labels are computed by counting up from the start value, and a start value near `Int.max` (nineteen digits typed into "Set Printed Page Number…") overflowed there — a trap every time the project's page list was drawn, stored in the plan and synced to every device.
+    static let maximumStartValue = 999_999
+
+    /// A range's start value, kept to 1…`maximumStartValue`. Applied wherever a range is made, so a plan that was already stored with a wild value is tamed when it is read.
+    static func clampedStartValue(_ value: Int) -> Int {
+        min(max(1, value), maximumStartValue)
+    }
 
     /// The label printed on project page `projectPage`, or `nil` when the project has no printed-numbering plan (or the page is unnumbered).
     ///

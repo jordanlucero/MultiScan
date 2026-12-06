@@ -293,11 +293,19 @@ nonisolated enum VisionDocumentRecognizer {
     private static func splicing(_ text: String, into transcript: String, after anchor: String?, atStart: Bool) -> String {
         guard !transcript.isEmpty else { return text }
         if atStart { return text + "\n" + transcript }
-        if let lastLine = anchor?.split(whereSeparator: \.isNewline).last.map(String.init), !lastLine.isEmpty,
-           let range = transcript.range(of: lastLine, options: .backwards) {
-            var result = transcript
-            result.insert(contentsOf: "\n" + text, at: range.upperBound)
-            return result
+        if let lastLine = anchor?.split(whereSeparator: \.isNewline).last.map(String.init), !lastLine.isEmpty {
+            // The last occurrence that *ends a line*. A short last line ("it.") also turns up inside later sentences, and text put in after one of those lands in the middle of a line.
+            var searchEnd = transcript.endIndex
+            while let range = transcript.range(of: lastLine, options: .backwards, range: transcript.startIndex..<searchEnd) {
+                if range.upperBound == transcript.endIndex || transcript[range.upperBound].isNewline {
+                    var result = transcript
+                    result.insert(contentsOf: "\n" + text, at: range.upperBound)
+                    return result
+                }
+                guard range.lowerBound > transcript.startIndex else { break }
+                // Continue before this match's last character (overlapping matches included).
+                searchEnd = transcript.index(before: range.upperBound)
+            }
         }
         return transcript + "\n" + text
     }

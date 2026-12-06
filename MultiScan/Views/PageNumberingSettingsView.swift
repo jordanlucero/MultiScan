@@ -26,9 +26,23 @@ struct PageNumberingSettingsView: View {
     /// Pages marked "Unnumbered Page" from a page's menu (project page numbers). The sheet doesn't edit them one by one, but it must carry them through Save — and can clear them.
     @State private var unnumberedPages: Set<Int>
 
+    /// The ranges as they were stored, and the ranges these controls made of them when the sheet opened. The controls can only say "front matter from page 1, then Arabic from page N, then more ranges": a plan made from the page menus can be something else (Roman numerals starting on page 3 after a cover and a blank; front matter that begins at "iii"; Roman numerals only). When Save is pressed with the controls as they opened, the stored ranges are kept as they are — the sheet used to write its own approximation back, renumbering pages the user hadn't touched.
+    private let loadedRanges: [ResolvedPrintedNumbering.Range]?
+    private let loadedDraftRanges: [ResolvedPrintedNumbering.Range]
+
     init(document: Document) {
         self.document = document
         let plan = PageNumbering.resolvedPlan(for: document)
+        loadedRanges = plan?.ranges
+        let loadedFront = plan?.frontMatterStyle ?? .roman
+        var loadedDraft = ResolvedPrintedNumbering.simple(
+            startPage: plan?.mainRange?.startPage ?? 1,
+            startValue: plan?.mainRange?.startValue ?? 1,
+            frontMatter: loadedFront == .arabic ? .roman : loadedFront
+        )
+        let loadedStart = plan?.mainRange?.startPage ?? 1
+        loadedDraft.ranges.append(contentsOf: (plan?.additionalRanges ?? []).filter { $0.startPage > loadedStart })
+        loadedDraftRanges = loadedDraft.ranges
         _isEnabled = State(initialValue: plan != nil)
         _startPage = State(initialValue: plan?.mainRange?.startPage ?? 1)
         _startValue = State(initialValue: plan?.mainRange?.startValue ?? 1)
@@ -46,6 +60,18 @@ struct PageNumberingSettingsView: View {
         var plan = ResolvedPrintedNumbering.simple(startPage: startPage, startValue: startValue, frontMatter: frontMatterStyle)
         plan.ranges.append(contentsOf: additionalRanges.filter { $0.startPage > startPage })
         return ResolvedPrintedNumbering(ranges: plan.ranges, unnumberedPages: unnumberedPages)
+    }
+
+    /// What Save stores: the draft — or, while the range controls are as they opened, the ranges that were there (see `loadedRanges`), with the unnumbered pages as the sheet has them now.
+    private var planToSave: ResolvedPrintedNumbering {
+        let draft = draftPlan
+        guard let loadedRanges, Self.describes(draft.ranges) == Self.describes(loadedDraftRanges) else { return draft }
+        return ResolvedPrintedNumbering(ranges: loadedRanges, unnumberedPages: unnumberedPages)
+    }
+
+    /// What a list of ranges says, without the identities the ranges are given each time they are made.
+    private static func describes(_ ranges: [ResolvedPrintedNumbering.Range]) -> [String] {
+        ranges.map { "\($0.startPage)|\($0.style)|\($0.startValue)" }
     }
 
     var body: some View {
@@ -146,7 +172,7 @@ struct PageNumberingSettingsView: View {
 
     private func save() {
         // Anchor each range to the page it currently starts on; from here the numbering follows those pages.
-        let plan = isEnabled ? draftPlan.anchored(to: document.sortedPages) : nil
+        let plan = isEnabled ? planToSave.anchored(to: document.sortedPages) : nil
         document.printedNumbering = (plan?.ranges.isEmpty ?? true) ? nil : plan
         document.lastModified = Date()
         try? document.modelContext?.save()

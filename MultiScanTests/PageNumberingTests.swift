@@ -312,4 +312,17 @@ struct PageNumberingTests {
         #expect(labels[4].short == "Page 1")
         #expect(document.printedPageLabels() == [1: "i", 2: "ii", 4: "1"])
     }
+
+    @Test func aStartValueNoBookHasIsKeptInRange() {
+        // Nineteen digits typed into "Set Printed Page Number…" used to overflow where the labels count up from it.
+        let range = PrintedNumberingRange(startPageID: nil, style: .arabic, startValue: .max)
+        #expect(range.startValue == PageNumbering.maximumStartValue)
+        #expect(ResolvedPrintedNumbering.Range(startPage: 1, style: .arabic, startValue: .max).startValue == PageNumbering.maximumStartValue)
+        #expect(PrintedNumberingRange(startPageID: nil, style: .arabic, startValue: -4).startValue == 1)
+
+        let plan = PrintedNumberingPlan(ranges: [range]).resolved(positions: [:])
+        let labels = plan.labels(pageCount: 3)
+        #expect(labels == [1: "999999", 2: "1000000", 3: "1000001"])
+        #expect(plan.label(forProjectPage: 3) == "1000001")
+    }
 }

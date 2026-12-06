@@ -2,7 +2,7 @@
 //  OriginalScanView.swift
 //  MultiScan
 //
-//  The whole scan a separated page was cut from, in a sheet: Edit ▸ Smart Separate ▸ View Original Scan… (and the same item in the page context menu and the iOS More menu).
+//  The whole scan a separated page was cut from, in a sheet: Edit ▸ Smart Separate ▸ View Original Scan… (and the same item in the page context menu and the iOS overflow menu).
 //
 //  A separated page shows one region of a `SharedScan`; this shows all of it, turned the way the page is displayed, with the page's region marked — everything else dimmed, both pages' regions outlined — so it is clear where Smart Separate cut and what, if anything, fell outside either page. "Show Page Regions" turns the marking off to see the bare scan. Nothing here changes the project.
 //
@@ -67,7 +67,7 @@ struct OriginalScanView: View {
                     ContentUnavailableView(
                         "Scan Unavailable",
                         systemImage: "photo",
-                        description: Text("The original scan isn't available on this device yet.")
+                        description: Text("The original scan yet finished downloading.")
                     )
                 } else {
                     ProgressView("Loading scan…")

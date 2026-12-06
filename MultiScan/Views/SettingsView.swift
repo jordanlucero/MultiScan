@@ -4,13 +4,16 @@
 //
 //  The settings surface on every platform. macOS presents `SettingsView` in a custom `Window` scene (see the workaround note below); iOS/iPadOS present `SettingsSheetView` from the Home screen's gear button. Both host the same panes.
 //
-//  Panes: Import & Storage (import options, intelligence toggles, iCloud), Viewer, and — DEBUG builds only — OCR Engine (Vision vs. an on-device Core AI model vs. an LM Studio server).
+//  Panes: Import & Storage (import options, intelligence toggles, iCloud), Viewer, and OCR Engine — Fast (Apple Vision) or Quality (Apple Intelligence) for everyone, and below that, in DEBUG builds only, the other engines (an on-device Core AI model, a model server).
 //
 
 import SwiftUI
 import SwiftData
 #if DEBUG
 import CloudKit
+#if os(iOS)
+import UIKit // `UIDevice`, for `DeviceCategory`
+#endif
 #endif
 
 // MARK: - Panes (shared)
@@ -49,7 +52,7 @@ struct ImportAndStorageSettingsView: View {
             } footer: {
                 Text(ProjectTitleSuggester.isModelAvailable
                      ? "Apple Intelligence can automatically title new projects based on detected titles or content."
-                     : "Apple Intelligence isn't available on this device.")
+                     : DeviceCategory.current.appleIntelligenceUnavailableNote)
             }
 
             // "Detect chapters" lived in the Intelligence section. Automatic chapter detection is on hold (see ChapterDetector.swift); chapters are marked by hand from a page's context menu.
@@ -57,8 +60,8 @@ struct ImportAndStorageSettingsView: View {
             Section {
                 Toggle("Sync projects with iCloud", isOn: $iCloudSyncEnabled)
                     .onChange(of: iCloudSyncEnabled) { oldValue, newValue in
-                        // Don't process if alert is already showing (means we're reverting the toggle)
-                        guard oldValue != newValue, !showRestartAlert else { return }
+                        // Not a request when the toggle is only being brought in line with what is stored: put back until the user confirms, or set after they did.
+                        guard oldValue != newValue, !showRestartAlert, newValue != SchemaVersioning.isICloudSyncEnabled else { return }
                         pendingSyncValue = newValue
                         showRestartAlert = true
                         // Revert the toggle until user confirms
@@ -110,6 +113,9 @@ struct ImportAndStorageSettingsView: View {
     private func applyPendingSyncValue() {
         guard let newValue = pendingSyncValue else { return }
         UserDefaults.standard.set(newValue, forKey: SchemaVersioning.iCloudSyncEnabledKey)
+        // The toggle shows what is stored. On the Mac the app quits here; on iOS it stays up, and the toggle went on saying the old value — with no way to take the change back before relaunching.
+        pendingSyncValue = nil
+        iCloudSyncEnabled = newValue
     }
 }
 
@@ -139,34 +145,160 @@ struct ViewerSettingsView: View {
     }
 }
 
-// MARK: - OCR Engine (DEBUG builds only)
+// MARK: - OCR Engine
+
+/// Chooses what produces page text on import: Fast (Apple Vision) or Quality (Apple Intelligence). Vision always runs for layout; this picks what *also* runs and wins. See `OCREngine.swift`.
+struct OCREngineSettingsView: View {
+    private let settings = OCREngineSettings.shared
+
+    var body: some View {
+        // Read here, in `body`: the system model is observable, so the pane follows Apple Intelligence being switched on or off, and its model arriving, while it is open.
+        let isAvailable = settings.isAppleIntelligenceAvailable
+
+        Form {
+            Section {
+                OCREngineChoicePicker(
+                    // What an import would use, not what is stored: with Apple Intelligence unavailable that is Fast, and the dimmed picker says so.
+                    selection: settings.effectiveKind,
+                    select: { settings.kind = $0 }
+                )
+                .disabled(!isAvailable)
+            } header: {
+                Text("Text Recognition")
+            } footer: {
+                Text(isAvailable
+                     ? DeviceCategory.current.qualityModeWarmthNote
+                     : DeviceCategory.current.appleIntelligenceUnavailableNote)
+            }
+
+            Section {
+                Toggle("Always ask which model to use", isOn: Bindable(settings).asksEachImport)
+                    // Nothing to ask about where Apple Vision is the only model available.
+                    .disabled(!settings.canAskEachImport)
+            }
+
+            #if DEBUG
+            OCREngineDebugSections()
+            #endif
+        }
+        .formStyle(.grouped)
+    }
+}
+
+/// What kind of device this is, for sentences that name it ("your iPad").
+///
+/// Decided by the hardware, never the size class: an iPad in Split View or Slide Over is compact like an iPhone, and still an iPad. Each sentence is written out whole per device so translators get complete sentences, not a noun to slot in.
+private enum DeviceCategory {
+    case mac, iPad, iPhone
+
+    static let current: DeviceCategory = {
+        #if os(macOS)
+        return .mac
+        #else
+        // An iPad/iPhone build running on a Mac is on a Mac.
+        if ProcessInfo.processInfo.isiOSAppOnMac { return .mac }
+        // The idiom describes the device, not the window, so it doesn't change when the size class does.
+        return UIDevice.current.userInterfaceIdiom == .pad ? .iPad : .iPhone
+        #endif
+    }()
+
+    var qualityModeWarmthNote: LocalizedStringKey {
+        switch self {
+        case .mac: "Quality mode uses an advanced model that may make your Mac warm during long imports."
+        case .iPad: "Quality mode uses an advanced model that may make your iPad warm during long imports."
+        case .iPhone: "Quality mode uses an advanced model that may make your iPhone warm during long imports."
+        }
+    }
+
+    var appleIntelligenceUnavailableNote: LocalizedStringKey {
+        switch self {
+        case .mac: "Apple Intelligence isn't available on your Mac."
+        case .iPad: "Apple Intelligence isn't available on your iPad."
+        case .iPhone: "Apple Intelligence isn't available on your iPhone."
+        }
+    }
+}
+
+/// The two engines every build has, as two large buttons side by side — the layout of Safari's tab-style setting. The one in use carries the accent color.
+struct OCREngineChoicePicker: View {
+    /// The engine in use. Neither button is marked when it is one of the Debug engines.
+    let selection: OCREngineKind
+    let select: (OCREngineKind) -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 16) {
+            choice(.vision, title: "Fast", symbol: "hare")
+            choice(.appleIntelligence, title: "Quality", symbol: "apple.intelligence")
+        }
+        .padding(.vertical, 6)
+    }
+
+    private func choice(_ kind: OCREngineKind, title: LocalizedStringKey, symbol: String) -> some View {
+        let isSelected = selection == kind
+        return Button {
+            select(kind)
+        } label: {
+            VStack(spacing: 8) {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(isSelected ? AnyShapeStyle(.tint.opacity(0.14)) : AnyShapeStyle(.fill.tertiary))
+                    .frame(height: 92)
+                    .overlay {
+                        Image(systemName: symbol)
+                            .font(.system(size: 34, weight: .regular))
+                            .foregroundStyle(isSelected ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                    }
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(.tint, lineWidth: isSelected ? 3 : 0)
+                    }
+
+                VStack(spacing: 1) {
+                    Text(title)
+                        .fontWeight(isSelected ? .semibold : .regular)
+                    Text(kind.label)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: .infinity)
+            .contentShape(.rect)
+        }
+        // Plain, so two buttons in one form row are two buttons (a row otherwise takes the tap for itself on iOS).
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+    }
+}
+
+// MARK: - OCR Engine: other engines (DEBUG builds only)
 
 #if DEBUG
-/// Chooses what produces page text on import. Vision always runs for layout; this picks what *also* runs and wins. Debug-only until a downloadable model ships — see `OCREngine.swift`.
-struct OCREngineSettingsView: View {
+/// The engines that aren't for everyone yet — a Core AI model on the device, a model server — and every engine's runtime options (declared in `EngineRuntimeOptions.swift`, which the model sheet shows too). Sections of the OCR Engine pane's form, below the Fast / Quality picker and the "Always ask" toggle. The Mac app is meant to ship local models eventually; until then this is Debug only, and a Release build never uses these engines whatever is stored.
+private struct OCREngineDebugSections: View {
     private let settings = OCREngineSettings.shared
 
     /// What the model server has, as last asked (opening the pane, changing the address, Test Connection, and after loading or unloading).
     @State private var catalog: ModelServerCatalog?
     @State private var connectionStatus: String?
     @State private var isTestingConnection = false
-    /// "Loading…" / "Unloading…" while Settings is changing what the server has in memory.
-    @State private var modelOperation: String?
     @State private var showModelFolderPicker = false
 
     var body: some View {
         @Bindable var settings = settings
 
-        Form {
+        Group {
+            // Apple Intelligence's runtime options: always here, whichever engine is chosen — with "Always ask" on it can be picked for any import.
+            EngineRuntimeOptions(engines: [.appleIntelligence], catalog: $catalog, showsPrompt: false)
+
             Section {
                 Picker("Engine", selection: $settings.kind) {
                     ForEach(OCREngineKind.availableOnThisPlatform, id: \.self) { kind in
                         Text(kind.label).tag(kind)
                     }
                 }
-                Toggle("Always ask which model to use", isOn: $settings.asksEachImport)
             } header: {
-                Text("OCR Engine (Debug)")
+                Text("Other Engines (Debug)")
             }
 
             if settings.kind == .coreAI {
@@ -177,6 +309,13 @@ struct OCREngineSettingsView: View {
                             .lineLimit(1)
                     }
                     Button("Choose Exported Model Folder…") { showModelFolderPicker = true }
+                        // On this one row: a modifier on the group would be handed to every section.
+                        .fileImporter(isPresented: $showModelFolderPicker, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
+                            if case .success(let urls) = result, let url = urls.first {
+                                // The folder is copied into Application Support so the app keeps access without a security-scoped bookmark.
+                                settings.coreAIModelURL = Self.installModelFolder(from: url) ?? url
+                            }
+                        }
                 } header: {
                     Text("On-device model")
                 } footer: {
@@ -193,44 +332,22 @@ struct OCREngineSettingsView: View {
             #if os(macOS)
             if settings.kind == .modelServer {
                 modelServerSection
-                modelOptionsSection
             }
             #endif
 
-            if settings.kind != .vision {
-                Section("Prompt") {
-                    TextEditor(text: $settings.transcriptionPrompt)
-                        .font(.caption.monospaced())
-                        .frame(minHeight: 120)
-                    HStack {
-                        Button("Reset to Default") { settings.resetPrompt() }
-                        Spacer()
-                        LabeledContent("Timeout per page") {
-                            TextField("", value: $settings.transformerTimeout, format: .number)
-                                .frame(width: 60)
-                                .multilineTextAlignment(.trailing)
-                            Text("s")
-                        }
-                    }
-                }
-            }
-        }
-        .formStyle(.grouped)
-        .fileImporter(isPresented: $showModelFolderPicker, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
-            if case .success(let urls) = result, let url = urls.first {
-                // The folder is copied into Application Support so the app keeps access without a security-scoped bookmark.
-                settings.coreAIModelURL = Self.installModelFolder(from: url) ?? url
-            }
+            // The chosen engine's runtime options (Apple Intelligence's are above), then the prompt and deadline all models share.
+            EngineRuntimeOptions(
+                engines: Set([settings.kind]).subtracting([.appleIntelligence]),
+                serverModelID: settings.serverModelID,
+                catalog: $catalog,
+                showsPrompt: false
+            )
+            TranscriptionPromptSection()
         }
     }
 
     #if os(macOS)
     // MARK: Model server
-
-    /// The model the settings point at, as the server describes it.
-    private var selectedModel: ServerModel? {
-        catalog?.model(for: settings.serverModelID)
-    }
 
     private var modelServerSection: some View {
         @Bindable var settings = settings
@@ -242,7 +359,14 @@ struct OCREngineSettingsView: View {
             }
             TextField("Address", text: Binding(
                 get: { settings.serverBaseURL.absoluteString },
-                set: { if let url = URL(string: $0.trimmingCharacters(in: .whitespaces)), url.scheme != nil { settings.serverBaseURL = url } }
+                // An http(s) address with a host, nothing else: "localhost:1234" parses as a URL whose *scheme* is "localhost", and a file: URL is not a server.
+                set: {
+                    if let url = URL(string: $0.trimmingCharacters(in: .whitespaces)),
+                       let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+                       let host = url.host(), !host.isEmpty {
+                        settings.serverBaseURL = url
+                    }
+                }
             ))
             .textFieldStyle(.roundedBorder)
             .autocorrectionDisabled()
@@ -292,106 +416,6 @@ struct OCREngineSettingsView: View {
         }
     }
 
-    private var modelOptionsSection: some View {
-        @Bindable var settings = settings
-        let managesModels = catalog?.managesModels == true
-        return Section {
-            if managesModels {
-                LabeledContent("Status") {
-                    HStack(spacing: 6) {
-                        if modelOperation != nil { ProgressView().controlSize(.small) }
-                        Text(modelOperation ?? modelStatus)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                LabeledContent("Context length") {
-                    TextField("", value: Binding(
-                        get: { settings.serverContextLength > 0 ? settings.serverContextLength : nil },
-                        set: { settings.serverContextLength = max(0, $0 ?? 0) }
-                    ), format: .number, prompt: Text("Default"))
-                    .frame(width: 90)
-                    .multilineTextAlignment(.trailing)
-                    Text("tokens")
-                }
-                HStack {
-                    if selectedModel?.isLoaded == true {
-                        Button("Reload with This Context Length") { loadSelectedModel() }
-                        Button("Unload") { unloadSelectedModel() }
-                    } else {
-                        Button("Load Model Now") { loadSelectedModel() }
-                    }
-                }
-                .disabled(selectedModel == nil || modelOperation != nil)
-            }
-
-            LabeledContent("Output limit") {
-                TextField("", value: Binding(
-                    get: { settings.serverMaxOutputTokens > 0 ? settings.serverMaxOutputTokens : nil },
-                    set: { settings.serverMaxOutputTokens = max(0, $0 ?? 0) }
-                ), format: .number, prompt: Text("None"))
-                .frame(width: 90)
-                .multilineTextAlignment(.trailing)
-                Text("tokens")
-            }
-            Picker("Page image size", selection: $settings.serverImageMaxPixelSize) {
-                ForEach(imageSizeChoices, id: \.self) { size in
-                    Text("\(size) px", comment: "Longest side of the page image sent to the model").tag(size)
-                }
-            }
-            Toggle("Let the model think before answering", isOn: $settings.serverAllowsReasoning)
-        } header: {
-            Text("Model options")
-        } footer: {
-            VStack(alignment: .leading, spacing: 6) {
-                if managesModels {
-                    Text("Leave this empty for the server's default.")
-                } else if catalog != nil {
-                    Text("This server sets the context length itself.")
-                }
-                ForEach(modelWarnings, id: \.self) { warning in
-                    Label(warning, systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.orange)
-                }
-            }
-        }
-    }
-
-    /// The offered image sizes, plus the stored one if it isn't among them.
-    private var imageSizeChoices: [Int] {
-        let choices = OCREngineSettings.imageSizeChoices
-        return choices.contains(settings.serverImageMaxPixelSize) ? choices : (choices + [settings.serverImageMaxPixelSize]).sorted()
-    }
-
-    /// What the server says about the selected model: loaded (and with which context) or not.
-    private var modelStatus: String {
-        guard let model = selectedModel else {
-            return settings.serverModelID.isEmpty
-                ? String(localized: "No model is loaded")
-                : String(localized: "The server doesn't list this model")
-        }
-        guard let instance = model.preferredInstance else { return String(localized: "Not loaded") }
-        guard let context = instance.contextLength else { return String(localized: "Loaded") }
-        return String(localized: "Loaded with a context of \(context) tokens")
-    }
-
-    private var modelWarnings: [String] {
-        guard let model = selectedModel else { return [] }
-        var warnings: [String] = []
-        if model.supportsVision == false {
-            warnings.append(String(localized: "This model can't read images."))
-        }
-        if let loaded = model.preferredInstance?.contextLength, settings.serverContextLength > loaded {
-            warnings.append(String(localized: "The model is loaded with a smaller context than the one set here. MultiScan uses it as it is; reload it to change that."))
-        }
-        if let maximum = model.maxContextLength, settings.serverContextLength > maximum {
-            warnings.append(String(localized: "This model's context can be at most \(maximum) tokens."))
-        }
-        if model.reasonsByDefault, model.canTurnReasoningOff == false, !settings.serverAllowsReasoning {
-            warnings.append(String(localized: "This model's thinking can't be turned off."))
-        }
-        return warnings
-    }
-
     private func testConnection() {
         isTestingConnection = true
         connectionStatus = nil
@@ -411,7 +435,7 @@ struct OCREngineSettingsView: View {
             guard announcing else { return }
             let usable = fetched.transcriptionModels
             if usable.isEmpty {
-                connectionStatus = String(localized: "Connected, but the server has no models that can read a page.")
+                connectionStatus = String(localized: "Connected, but the server isn't offering any vision-capable models.")
             } else if fetched.managesModels {
                 connectionStatus = String(localized: "Connected: \(usable.count) models available, \(usable.filter(\.isLoaded).count) loaded.")
             } else {
@@ -425,46 +449,6 @@ struct OCREngineSettingsView: View {
         }
     }
 
-    /// Loads the selected model with the context length set here — after unloading the copies already in memory, so "reload" never leaves two.
-    private func loadSelectedModel() {
-        guard let model = selectedModel else { return }
-        let base = settings.serverBaseURL
-        let apiKey = settings.serverAPIKey
-        let requested = settings.serverContextLength > 0 ? min(settings.serverContextLength, model.maxContextLength ?? settings.serverContextLength) : nil
-        modelOperation = String(localized: "Loading…")
-        connectionStatus = nil
-        Task {
-            do {
-                for instance in model.loadedInstances {
-                    try await ModelServerAPI.unload(instanceID: instance.id, baseURL: base, apiKey: apiKey)
-                }
-                _ = try await ModelServerAPI.load(model: model.id, contextLength: requested, baseURL: base, apiKey: apiKey)
-            } catch {
-                connectionStatus = error.localizedDescription
-            }
-            modelOperation = nil
-            await refreshCatalog(announcing: false)
-        }
-    }
-
-    private func unloadSelectedModel() {
-        guard let model = selectedModel else { return }
-        let base = settings.serverBaseURL
-        let apiKey = settings.serverAPIKey
-        modelOperation = String(localized: "Unloading…")
-        connectionStatus = nil
-        Task {
-            do {
-                for instance in model.loadedInstances {
-                    try await ModelServerAPI.unload(instanceID: instance.id, baseURL: base, apiKey: apiKey)
-                }
-            } catch {
-                connectionStatus = error.localizedDescription
-            }
-            modelOperation = nil
-            await refreshCatalog(announcing: false)
-        }
-    }
     #endif
 
     /// Copies an exported model folder into `Application Support/MultiScan/Models/<name>` and returns the new location.
@@ -493,7 +477,6 @@ struct OCREngineSettingsView: View {
 private struct CloudKitDebugSection: View {
     let iCloudSyncEnabled: Bool
 
-    @Environment(\.modelContext) private var modelContext
     @State private var iCloudAccountStatus: String = "Checking..."
     @State private var lastSyncAttempt: Date?
     @State private var syncStatusMessage: String = ""
@@ -574,7 +557,8 @@ private struct CloudKitDebugSection: View {
         syncStatusMessage = "Saving context to trigger sync..."
 
         do {
-            try modelContext.save()
+            // The app's own context: the Mac's Settings window has no model container of its own, so the one in its environment is not the library's.
+            try AppModelContainer.shared.mainContext.save()
             syncStatusMessage = "Context saved. CloudKit should sync automatically."
         } catch {
             syncStatusMessage = "Save failed: \(error.localizedDescription)"
@@ -608,6 +592,42 @@ private struct CloudKitDebugSection: View {
 }
 #endif
 
+#Preview("OCR Engine") {
+    OCREngineSettingsView()
+        #if os(macOS)
+        .frame(width: 520, height: 420)
+        #endif
+}
+
+#Preview("Engine picker — Quality") {
+    Form {
+        Section {
+            OCREngineChoicePicker(selection: .appleIntelligence, select: { _ in })
+        } footer: {
+            Text(DeviceCategory.current.qualityModeWarmthNote)
+        }
+    }
+    .formStyle(.grouped)
+    #if os(macOS)
+    .frame(width: 520, height: 280)
+    #endif
+}
+
+#Preview("Engine picker — Fast, unavailable") {
+    Form {
+        Section {
+            OCREngineChoicePicker(selection: .vision, select: { _ in })
+                .disabled(true)
+        } footer: {
+            Text(DeviceCategory.current.appleIntelligenceUnavailableNote)
+        }
+    }
+    .formStyle(.grouped)
+    #if os(macOS)
+    .frame(width: 520, height: 260)
+    #endif
+}
+
 #if os(macOS)
 // MARK: - macOS Settings window
 //
@@ -617,9 +637,7 @@ private struct CloudKitDebugSection: View {
 enum SettingsPane: String, CaseIterable, Identifiable {
     case importAndStorage
     case viewer
-    #if DEBUG
     case ocrEngine
-    #endif
 
     var id: String { rawValue }
 
@@ -627,9 +645,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         switch self {
         case .importAndStorage: String(localized: "Import and Storage")
         case .viewer: String(localized: "Viewer")
-        #if DEBUG
         case .ocrEngine: String(localized: "OCR Engine")
-        #endif
         }
     }
 
@@ -637,9 +653,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         switch self {
         case .importAndStorage: "square.and.arrow.down"
         case .viewer: "eye"
-        #if DEBUG
-        case .ocrEngine: "cpu"
-        #endif
+        case .ocrEngine: "text.viewfinder"
         }
     }
 }
@@ -667,10 +681,8 @@ struct SettingsView: View {
                 ImportAndStorageSettingsView()
             case .viewer:
                 ViewerSettingsView()
-            #if DEBUG
             case .ocrEngine:
                 OCREngineSettingsView()
-            #endif
             }
         }
         .navigationTitle(selectedPane.wrappedValue.displayName)
@@ -731,15 +743,13 @@ struct SettingsSheetView: View {
                     Label("Viewer", systemImage: "eye")
                 }
 
-                #if DEBUG
                 NavigationLink {
                     OCREngineSettingsView()
                         .navigationTitle("OCR Engine")
                         .navigationBarTitleDisplayMode(.inline)
                 } label: {
-                    Label("OCR Engine (Debug)", systemImage: "cpu")
+                    Label("OCR Engine", systemImage: "text.viewfinder")
                 }
-                #endif
             }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)

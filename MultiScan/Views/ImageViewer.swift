@@ -56,7 +56,14 @@ struct ImageViewer: View {
     @State private var zoomController = ImageZoomController()
     /// Processed image ready for display (rotation + adjustments baked in)
     @State private var displayImage: ProcessedPageImage?
+    /// The page on screen has no picture to show: its image isn't on this device (a page that synced ahead of its scan), or it couldn't be decoded. Without this the viewer said "Loading image…" for as long as the page was open.
+    @State private var imageIsUnavailable = false
+    /// Counts the times a missing image is looked for again — see `retryWhenDownloadEnds`.
+    @State private var retryCount = 0
+    private let syncMonitor = CloudSyncMonitor.shared
     @State private var isHovering: Bool = false
+    /// With Reduce Motion on, a rotated page's picture is replaced rather than turned.
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var focusedButton: ZoomButton?
 
     enum ZoomButton {
@@ -73,6 +80,8 @@ struct ImageViewer: View {
         var increaseBlackPoint: Bool
         /// The region of the scan the page shows. Changes when a page is separated or rejoined in place, which must re-decode even though the page is the same.
         var crop: CGRect?
+        /// Changes when a missing image should be looked for again.
+        var retry = 0
     }
 
     private var imageRequest: ImageRequest {
@@ -82,7 +91,8 @@ struct ImageViewer: View {
             rotation: page?.rotation ?? 0,
             increaseContrast: page?.increaseContrast ?? false,
             increaseBlackPoint: page?.increaseBlackPoint ?? false,
-            crop: page?.imageCrop
+            crop: page?.imageCrop,
+            retry: retryCount
         )
     }
 
@@ -98,6 +108,8 @@ struct ImageViewer: View {
                 GeometryReader { geometry in
                     ZoomableImageView(
                         image: displayImage,
+                        // Ahead of `displayImage` from the moment the page is rotated until the new orientation is decoded: the picture turns meanwhile.
+                        turningToward: reduceMotion ? nil : contentID(of: imageRequest),
                         controller: zoomController,
                         displaysHDR: viewerShowsHDR,
                         safeAreaInsets: geometry.safeAreaInsets,
@@ -109,9 +121,21 @@ struct ImageViewer: View {
                 // modifier keeps that dependency off this body, so a zoom gesture
                 // doesn't re-run the representable's update pass every frame.
                 .modifier(ZoomAccessibility(controller: zoomController))
+            } else if imageIsUnavailable {
+                ContentUnavailableView(
+                    "No Image",
+                    systemImage: "photo",
+                    description: Text(syncMonitor.isDownloading
+                        ? "This page’s image isn't yet finished downloading."
+                        : "This page’s image isn’t available.")
+                )
             } else {
                 ProgressView("Loading image…")
             }
+        }
+        // A page can arrive from iCloud before its image (or before the scan a separated page shows). When a download ends, look again.
+        .onChange(of: syncMonitor.isDownloading) { _, downloading in
+            if !downloading, imageIsUnavailable { retryCount += 1 }
         }
         .overlay(alignment: .topTrailing) {
             ImageZoomControls(
@@ -136,13 +160,23 @@ struct ImageViewer: View {
 
     // MARK: - Image Processing
 
+    /// What the viewer shows once `request` has been decoded.
+    private func contentID(of request: ImageRequest) -> ProcessedPageImage.ContentID {
+        .init(pageID: request.pageID, rotation: request.rotation, crop: request.crop)
+    }
+
     private func loadImage(for request: ImageRequest) async {
         guard let page = navigationState.currentPage,
               page.persistentModelID == request.pageID,
               let source = page.imageSource else {
             displayImage = nil
+            // No page at all is Import Status's business, not a missing image.
+            imageIsUnavailable = navigationState.currentPage != nil
             return
         }
+
+        // There is something to decode: back to "Loading image…" if the page before this one had nothing.
+        imageIsUnavailable = false
 
         // Decode + crop + rotate + adjust off the main actor
         let cgImage = await Self.decode(source, for: request)
@@ -150,12 +184,11 @@ struct ImageViewer: View {
         guard !Task.isCancelled else { return }
 
         if let cgImage {
-            displayImage = ProcessedPageImage(
-                cgImage: cgImage,
-                contentID: .init(pageID: request.pageID, rotation: request.rotation, crop: request.crop)
-            )
+            displayImage = ProcessedPageImage(cgImage: cgImage, contentID: contentID(of: request))
+            imageIsUnavailable = false
         } else {
             displayImage = nil
+            imageIsUnavailable = true
         }
     }
 

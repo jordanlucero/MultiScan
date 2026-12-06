@@ -76,7 +76,9 @@ final class SmartSeparateModel {
             var found: [SeparationCandidate] = []
             for (index, page) in pages.enumerated() {
                 if Task.isCancelled { return }
-                if let candidate = await PageSeparationService.candidate(for: page) {
+                // The project can be deleted from another window (or by Shortcuts) while this looks through it; a deleted model must not be read.
+                guard Self.isLive(document) else { return }
+                if Self.isLive(page), let candidate = await PageSeparationService.candidate(for: page) {
                     found.append(candidate)
                 }
                 phase = .scanning(done: index + 1, total: pages.count)
@@ -100,13 +102,18 @@ final class SmartSeparateModel {
         let work = candidates.sorted { $0.pageNumber > $1.pageNumber }
         phase = .separating(done: 0, total: work.count)
 
+        // One engine and one model client for the whole run: the circuit breaker that stops asking a server that has gone quiet counts failures across pages, so it has to be the same one for all of them.
+        let configuration = OCREngineSettings.shared.configuration
+        let transcriber = ModelTranscriber.make(for: configuration)
+
         task = Task {
             var separated: Set<PersistentIdentifier> = []
             var lastError: String?
             for (index, candidate) in work.enumerated() {
                 if Task.isCancelled { break }
+                guard Self.isLive(document) else { return }
                 do {
-                    try await PageSeparationService.separate(candidate, in: document, context: context)
+                    try await PageSeparationService.separate(candidate, in: document, context: context, configuration: configuration, transcriber: transcriber)
                     separated.insert(candidate.pageID)
                     onPageSeparated?(candidate.pageID)
                 } catch is CancellationError {
@@ -123,6 +130,10 @@ final class SmartSeparateModel {
                 AccessibilityNotification.Announcement(String(localized: "Separated \(separated.count) scans into two pages each.")).post()
             }
         }
+    }
+
+    private static func isLive(_ model: any PersistentModel) -> Bool {
+        model.modelContext != nil && !model.isDeleted
     }
 
     /// Dismisses the sheet. Stops looking; a separation already under way for one page finishes that page (it can't be left half-applied) and then stops.

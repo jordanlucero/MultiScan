@@ -53,6 +53,19 @@ extension View {
 nonisolated enum ExportFile {
     private static let folderPrefix = "MultiScan Export "
 
+    /// A folder for one exported file, under a name the sweep recognizes. Everything that writes a project's text to a temporary file goes through here (the share sheet, and the file the App Intents entities hand to Shortcuts), so nothing is left in the container for good.
+    static func makeFolder() throws -> URL {
+        let folder = FileManager.default.temporaryDirectory.appending(path: folderPrefix + UUID().uuidString, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder
+    }
+
+    /// The launch-time sweep: without it, the Mac kept a full copy of the last project shared — text and illustrations — until something else was shared, however long that took.
+    @concurrent
+    static func removeStaleInBackground() async {
+        removeStale()
+    }
+
     /// Writes `richText` under its own name into a fresh temporary folder: RTFD (a package) when it has images, RTF otherwise.
     static func write(_ richText: RichText) -> URL? {
         removeStale()

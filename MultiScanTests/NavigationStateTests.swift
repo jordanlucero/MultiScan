@@ -155,6 +155,40 @@ struct NavigationStateTests {
         #expect(pages[2].pageNumber == 2)
     }
 
+    @Test func rotationsAreUndoable() {
+        let (state, document) = makeState(["A", "B"])
+        let page = Fixtures.sortedPages(of: document)[0]
+        let undoManager = UndoManager()
+        undoManager.groupsByEvent = false
+        state.undoManager = undoManager
+
+        undoManager.beginUndoGrouping()
+        state.rotatePage(page, by: 90)
+        undoManager.endUndoGrouping()
+        undoManager.beginUndoGrouping()
+        state.rotatePage(page, by: 90)
+        undoManager.endUndoGrouping()
+        #expect(page.rotation == 180)
+        #expect(undoManager.undoActionName == String(localized: "Rotate Clockwise"))
+
+        undoManager.undo()
+        #expect(page.rotation == 90)
+        undoManager.undo()
+        #expect(page.rotation == 0)
+        #expect(undoManager.redoActionName == String(localized: "Rotate Clockwise"))
+
+        undoManager.redo()
+        #expect(page.rotation == 90)
+
+        undoManager.beginUndoGrouping()
+        state.rotatePage(page, by: 270)
+        undoManager.endUndoGrouping()
+        #expect(page.rotation == 0)
+        #expect(undoManager.undoActionName == String(localized: "Rotate Counterclockwise"))
+        undoManager.undo()
+        #expect(page.rotation == 90)
+    }
+
     @Test func deletingTheCurrentPageMovesToItsSuccessor() {
         let (state, document) = makeState(["A", "B", "C"])
         let pages = Fixtures.sortedPages(of: document)
@@ -256,5 +290,85 @@ struct NavigationStateTests {
 
         #expect(state.currentPageNumber == 1)
         #expect(state.hasNext)
+    }
+
+    // MARK: Deleting a page that isn't the one on screen
+
+    @Test func deletingAnEarlierPageKeepsTheSamePageOnScreen() {
+        let (state, document) = makeState(["A", "B", "C", "D", "E"])
+        let pages = Fixtures.sortedPages(of: document)
+        state.goToPage(pageNumber: 4)
+        #expect(state.currentPage?.plainText == "D")
+
+        // Page 2 goes: "D" is page 3 now, and it is still the page showing.
+        state.deletePage(pages[1], modelContext: container.mainContext)
+        #expect(state.currentPage?.plainText == "D")
+        #expect(state.currentPageNumber == 3)
+
+        // A later page going changes nothing about where we are.
+        state.deletePage(pages[4], modelContext: container.mainContext)
+        #expect(state.currentPage?.plainText == "D")
+        #expect(state.currentPageNumber == 3)
+
+        // And sequential navigation carries on from the page, not from the old slot.
+        state.previousPage()
+        #expect(state.currentPage?.plainText == "C")
+    }
+
+    @Test func shuffledHistoryFollowsItsPagesThroughADeletion() {
+        let (state, document) = makeState(["A", "B", "C", "D", "E"])
+        let pages = Fixtures.sortedPages(of: document)
+        state.goToPage(pageNumber: 4)
+        state.toggleRandomization()          // history: D
+        state.goToPage(pageNumber: 5)        // history: D, E
+        #expect(state.currentPage?.plainText == "E")
+
+        state.deletePage(pages[0], modelContext: container.mainContext)
+        #expect(state.currentPage?.plainText == "E")
+
+        // "Previous" goes back to the page that was visited, at the number it has now.
+        state.previousPage()
+        #expect(state.currentPage?.plainText == "D")
+        #expect(state.currentPageNumber == 3)
+    }
+
+    @Test func aVisitedPageThatWasDeletedLeavesTheShuffledHistory() {
+        let (state, document) = makeState(["A", "B", "C", "D"])
+        let pages = Fixtures.sortedPages(of: document)
+        state.goToPage(pageNumber: 1)
+        state.toggleRandomization()          // history: A
+        state.goToPage(pageNumber: 2)        // history: A, B
+        state.goToPage(pageNumber: 4)        // history: A, B, D
+
+        state.deletePage(pages[1], modelContext: container.mainContext)   // B
+        #expect(state.currentPage?.plainText == "D")
+        state.previousPage()
+        #expect(state.currentPage?.plainText == "A")
+
+        // Whatever else is further back (shuffled order starts on a page of its own choosing), it is never the deleted page and never a number without a page.
+        var earlier: [String] = []
+        while state.hasPrevious {
+            state.previousPage()
+            earlier.append(state.currentPage?.plainText ?? "no page")
+        }
+        #expect(!earlier.contains("B"))
+        #expect(!earlier.contains("no page"))
+    }
+
+    @Test func shuffledOrderInAProjectWithoutPagesDoesNotTrap() {
+        let (state, _) = makeState([])
+        state.toggleRandomization()
+        #expect(!state.hasNext)
+        #expect(!state.hasPrevious)
+        state.nextPage()
+        #expect(state.currentPage == nil)
+    }
+
+    @Test func goingToAPageThatDoesNotExistIsIgnoredInShuffledOrder() {
+        let (state, _) = makeState(["A", "B", "C"])
+        state.goToPage(pageNumber: 2)
+        state.toggleRandomization()
+        state.goToPage(pageNumber: 40)
+        #expect(state.currentPage?.plainText == "B")
     }
 }

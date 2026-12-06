@@ -16,6 +16,12 @@ enum AppModelContainer {
     /// Result of the pre-load schema version check (UserDefaults-based, survives DB corruption).
     static var preLoadCheckResult: PreLoadCheckResult = .compatible
 
+    /// Whether `shared` is the user's library and this build may use it. `false` when the store couldn't be loaded (`shared` is then an empty in-memory stand-in) and when it was written by a newer build. The recovery screen keeps the *interface* away from the store in those cases; this is for everything that reaches the store from outside the view tree — App Intents, the Spotlight reconcile — which would otherwise create projects that vanish at quit, or take an empty stand-in to mean every project was deleted and wipe the index.
+    private(set) static var isStoreUsable = true
+
+    /// Where the on-disk store is (or would be). Recorded before the container is created, because `shared` is an in-memory stand-in when creation fails — and that is exactly when "Reset All Data" has to find the real store.
+    private(set) static var storeURL: URL?
+
     /// Unit tests run inside the app (`TEST_HOST`), so the launch sequence must not touch the user's real store, Spotlight index, or share inbox. Checked by every side effect that reaches outside the process.
     nonisolated static let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
         || ProcessInfo.processInfo.environment["XCTestSessionIdentifier"] != nil
@@ -33,6 +39,7 @@ enum AppModelContainer {
         if case .newerThanApp(let version) = preLoadResult {
             print("⚠️ Schema Warning: Data was written by schema version \(version), " +
                   "but this app only supports version \(SchemaVersioning.currentVersion)")
+            isStoreUsable = false
         }
 
         // iCloud sync is opt-in (Settings > Import and Storage) and fixed for the process lifetime.
@@ -47,6 +54,12 @@ enum AppModelContainer {
                 ? .private("iCloud.co.jservices.MultiScan")
                 : .none
         )
+        storeURL = modelConfiguration.url
+
+        // A store this build is too old for is not opened at all: the "Update Required" screen is all that shows, and nothing — not a migration to this build's older model, not CloudKit mirroring, not an intent — gets to touch the newer data. (`storeURL` is recorded above, so Reset All Data still finds it.)
+        if case .newerThanApp = preLoadResult {
+            return previewContainer()
+        }
 
         #if DEBUG
         if iCloudSyncEnabled {
@@ -59,14 +72,12 @@ enum AppModelContainer {
                 for: Document.self, Page.self, PageCapture.self, SharedScan.self, SchemaMetadata.self,
                 configurations: modelConfiguration
             )
-            // Don't record a successful load when the store is ahead of this build — that would clear the pre-load gate and let the next launch past the update gate.
-            if case .newerThanApp = preLoadResult {} else {
-                SchemaValidationService.recordSuccessfulLoad()
-            }
+            SchemaValidationService.recordSuccessfulLoad()
             return container
         } catch {
             // Don't crash: remember the error (recovery UI) and fall back to an in-memory container.
             creationError = String(localized: "Failed to load data: \(error.localizedDescription)")
+            isStoreUsable = false
             print("ModelContainer creation failed: \(error)")
             return previewContainer()
         }
@@ -83,6 +94,9 @@ enum AppModelContainer {
 
         for issue in issues {
             if case .newerSchemaVersion(let stored, _) = issue {
+                // Data from a newer build has synced in. From here on the store is off limits to intents and the indexer, and the pre-load gate remembers it — so the next launch stops before the store is opened, not after another round of loading, mounting the interface and draining the share inbox.
+                isStoreUsable = false
+                SchemaValidationService.recordNewerVersion(stored)
                 return stored
             }
         }
@@ -101,11 +115,34 @@ enum AppModelContainer {
     }
 
     /// Deletes the on-disk store and clears the version gate. The user must relaunch afterwards.
+    ///
+    /// Goes by `storeURL`, never by `shared.configurations`: after a failed load `shared` is the in-memory fallback, whose URL is `/dev/null`.
     static func resetStore() {
-        if let url = shared.configurations.first?.url {
-            _ = SchemaValidationService.resetDatabase(containerURL: url)
+        _ = shared // makes sure the store's location has been worked out
+        if let storeURL {
+            SchemaValidationService.resetDatabase(containerURL: storeURL)
         }
-        UserDefaults.standard.removeObject(forKey: SchemaVersioning.userDefaultsKey)
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: SchemaVersioning.userDefaultsKey)
+
+        // What was kept *about* the deleted projects goes with them: imports to resume, the notes on projects and pages waiting to be repaired — and the Spotlight index, which holds every page's text and was otherwise only cleared if a later reconcile happened to run. (The reconcile that follows `reindexAll` does nothing while the store is unusable; the index is simply emptied.)
+        ImportJournal.removeAll(from: defaults)
+        defaults.removeObject(forKey: SchemaValidationService.documentQuarantineKey)
+        defaults.removeObject(forKey: SchemaValidationService.orphanQuarantineKey)
+        if !isRunningTests {
+            Task { await SpotlightIndexer.shared.reindexAll() }
+        }
+    }
+
+    // MARK: - Once per process
+
+    private static var hasStartedPostLoadMaintenance = false
+
+    /// `true` the first time it is asked, `false` ever after. The post-load pass (validation, self-healing, picking interrupted imports up again) is launched from the root view's `.task`, which runs for **every window** — a second window, or the window reopened from the Dock while an import carries on — and none of it may run twice: healing page numbers under a running import, or "resuming" an import that never stopped.
+    static func claimPostLoadMaintenance() -> Bool {
+        guard !hasStartedPostLoadMaintenance else { return false }
+        hasStartedPostLoadMaintenance = true
+        return true
     }
 
     #if DEBUG

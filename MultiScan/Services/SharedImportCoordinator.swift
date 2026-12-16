@@ -71,20 +71,20 @@ final class SharedImportCoordinator {
         }
     }
 
-    /// What the "which model?" question is about, for the alert or sheet that asks it: the names of the projects being made — those that have one (a single shared file names its project).
+    /// What the "which model?" question is about, for the sheet that asks it: the names of the projects being made — those that have one (a single shared file names its project).
     nonisolated static func questionSubject(forProjectsNamed names: [String?]) -> String {
         let named = names
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
             .map { String(localized: "“\($0)”", comment: "A project's name in quotation marks, inside a sentence") }
         guard !named.isEmpty else {
-            return String(localized: "MultiScan will use this model to read the items you shared.", comment: "Choose a Model alert, share-sheet import: none of the projects has a name yet")
+            return String(localized: "MultiScan will use this model to read the items you shared.", comment: "Choose a Model sheet, share-sheet import: none of the projects has a name yet")
         }
         let list = named.formatted(.list(type: .and))
         guard named.count < names.count else {
-            return String(localized: "MultiScan will use this model to read \(list).", comment: "Choose a Model alert, share-sheet import; the placeholder is one or more project names in quotation marks")
+            return String(localized: "MultiScan will use this model to read \(list).", comment: "Choose a Model sheet, share-sheet import; the placeholder is one or more project names in quotation marks")
         }
-        return String(localized: "MultiScan will use this model to read \(list) and the other items you shared.", comment: "Choose a Model alert, share-sheet import; the placeholder is one or more project names in quotation marks, and there are also projects without a name")
+        return String(localized: "MultiScan will use this model to read \(list) and the other items you shared.", comment: "Choose a Model sheet, share-sheet import; the placeholder is one or more project names in quotation marks, and there are also projects without a name")
     }
 
     private func importBatch(_ pending: SharedImportInbox.Batch, engine: EngineChoice) async {

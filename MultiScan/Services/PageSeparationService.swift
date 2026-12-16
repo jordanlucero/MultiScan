@@ -382,20 +382,32 @@ enum PageSeparationService {
 // MARK: - Reading a page again
 
 /// Replaces a page's text with a new reading of its image — after the user turned a sideways scan, to try the configured model on one page, or to go back to Apple Vision's text.
+///
+/// Both ways of doing that hand back what they replaced (`PageReading`), and `restore(_:to:)` puts a reading back: that pair is what makes the replacement undoable (`NavigationState.registerTextReplacement`). Recognize Text Again asks nothing before it acts for that reason.
 enum PageRecognitionService {
 
     /// Reads `page` again with the configured engine (Vision always runs too, refreshing the stored layout) and replaces its text. The page is read the way it is displayed: its region of the scan, turned by its rotation.
-    static func recognizeAgain(_ page: Page, configuration: OCREngineConfiguration = OCREngineSettings.shared.configuration) async throws {
+    /// - Parameter willReplaceText: called right before the new text is written, in the same main-actor turn — for the editor to save what was typed while the page was being read, so that it is part of what is returned (and comes back with an undo).
+    /// - Returns: the page's text and reading state as they were until now.
+    @discardableResult
+    static func recognizeAgain(
+        _ page: Page,
+        configuration: OCREngineConfiguration = OCREngineSettings.shared.configuration,
+        willReplaceText: (() -> Void)? = nil
+    ) async throws -> PageReading {
         guard let source = page.imageSource else { throw PageSeparationError.imageUnavailable }
         let recognized = try await read(source: source, rotation: page.rotation, fileName: page.originalFileName ?? page.title, configuration: configuration)
         guard page.modelContext != nil, !page.isDeleted else { throw PageSeparationError.pageUnavailable }
-        commit(recognized, to: page)
+        willReplaceText?()
+        return commit(recognized, to: page)
     }
 
     /// Puts Apple Vision's transcript back as the page's text. Uses the transcript stored at import when there is one (instant); otherwise reads the image with Vision.
-    static func restoreVisionText(_ page: Page) async throws {
+    /// - Returns: the page's text and reading state as they were until now.
+    @discardableResult
+    static func restoreVisionText(_ page: Page) async throws -> PageReading {
         if let transcript = page.visionTranscript {
-            commit(RecognizedPage(
+            return commit(RecognizedPage(
                 text: transcript,
                 richTextData: nil,
                 visionLayoutData: page.visionLayoutData,
@@ -405,8 +417,72 @@ enum PageRecognitionService {
         } else {
             var visionOnly = OCREngineConfiguration.default
             visionOnly.kind = .vision
-            try await recognizeAgain(page, configuration: visionOnly)
+            return try await recognizeAgain(page, configuration: visionOnly)
         }
+    }
+
+    /// Puts `reading` back on `page` — the text, what read it, the Vision layout and transcript, the review mark, and whether the text counts as edited by hand — and returns what it replaced, so the same call undoes itself.
+    ///
+    /// The page's illustrations are not part of a reading: they are the page's own, and may have been captured or removed since. The text that comes back refers to exactly the ones the page has now — a reference to one that is gone is taken out, one the text doesn't mention is appended (as a new reading does).
+    @discardableResult
+    static func restore(_ reading: PageReading, to page: Page) -> PageReading {
+        let replaced = PageReading(page)
+
+        if let reconciled = reconcilingCaptureReferences(in: RichTextArchiver.attributedString(from: reading.richTextData), with: page.unwrappedCaptures) {
+            page.attributedText = reconciled
+        } else {
+            // The bytes as they were — also for a blob this build can't decode, which a round trip through the editor's format would empty.
+            page.richTextData = reading.richTextData
+            page.plainText = reading.plainText
+        }
+        page.visionLayoutData = reading.visionLayoutData
+        page.visionTranscript = reading.visionTranscript
+        page.ocrEngine = reading.ocrEngine
+        // After the text: writing text moves an `empty` page to `recognized`, and the reading says which it was.
+        page.recognitionState = reading.recognitionState
+        page.isDone = reading.isDone
+
+        // The row changed now, whatever the text's own date was; what is kept is whether it had been edited by hand since it was read.
+        let now = Date()
+        page.lastModified = now
+        page.plainTextUpdatedAt = now
+        if reading.isTextEditedSinceRead {
+            page.createdAt = min(reading.createdAt, now.addingTimeInterval(-3))
+        } else {
+            page.markTextAsRead()
+        }
+
+        if let document = page.document {
+            TextExportCacheService.replaceEntry(for: page, in: document)
+            document.lastModified = now
+        }
+        try? page.modelContext?.save()
+        return replaced
+    }
+
+    /// `text` with its illustration references brought in line with `captures`, the illustrations the page has: a reference to one that isn't among them is removed along with the line it stood on, and one the text doesn't refer to is appended on a line of its own. `nil` when the text already agrees — the usual case.
+    static func reconcilingCaptureReferences(in text: NSAttributedString, with captures: [PageCapture]) -> NSAttributedString? {
+        let existing = Set(captures.compactMap(\.uuid))
+        let referenced = InlineAttachments.captureIDs(in: text)
+        let gone = referenced.filter { !existing.contains($0) }
+        let unmentioned = captures.filter { capture in capture.uuid.map { !referenced.contains($0) } ?? false }
+        guard !gone.isEmpty || !unmentioned.isEmpty else { return nil }
+
+        let result = NSMutableAttributedString(attributedString: text)
+        for id in gone {
+            guard var removal = InlineAttachments.range(ofCapture: id, in: result) else { continue }
+            // One adjoining newline goes too, so the line the illustration stood on doesn't stay behind empty.
+            let plain = result.string as NSString
+            if removal.upperBound < plain.length, plain.character(at: removal.upperBound) == 0x0A {
+                removal.length += 1
+            } else if removal.location > 0, plain.character(at: removal.location - 1) == 0x0A {
+                removal.location -= 1
+                removal.length += 1
+            }
+            result.deleteCharacters(in: removal)
+        }
+        appendReferences(to: unmentioned, in: result)
+        return NSAttributedString(attributedString: result)
     }
 
     /// Whether the page's text came from something other than Apple Vision (so "Restore Apple Vision Text" has something to restore).
@@ -423,7 +499,9 @@ enum PageRecognitionService {
         return try await OCRService.recognize(image, rotation: rotation, fileName: fileName, configuration: configuration, transcriber: ModelTranscriber.make(for: configuration))
     }
 
-    private static func commit(_ recognized: RecognizedPage, to page: Page) {
+    /// - Returns: what the page held before.
+    private static func commit(_ recognized: RecognizedPage, to page: Page) -> PageReading {
+        let replaced = PageReading(page)
         let text = apply(recognized, to: page, keeping: page.unwrappedCaptures)
         // Read by hand, a page is no longer waiting — and a reading that finds nothing is the "No text" state, as it is at import.
         page.recognitionState = text.length == 0 ? .empty : .recognized
@@ -434,15 +512,27 @@ enum PageRecognitionService {
             document.lastModified = Date()
         }
         try? page.modelContext?.save()
+        return replaced
     }
 
     /// Writes a reading into `page`: text (with the inline references of `captures` appended, so the page's illustrations aren't orphaned by the rewrite), Vision layout and transcript, and engine provenance. Does not touch the export cache or the page's `recognitionState`.
     /// - Returns: the text that was written.
     @discardableResult
     static func apply(_ recognized: RecognizedPage, to page: Page, keeping captures: [PageCapture]) -> NSAttributedString {
-        let font = PageTextStyle.storageFont
         let text = NSMutableAttributedString(attributedString: recognized.richTextData.map { RichTextArchiver.attributedString(from: $0) }
-            ?? NSAttributedString(string: recognized.text, attributes: [.font: font]))
+            ?? NSAttributedString(string: recognized.text, attributes: [.font: PageTextStyle.storageFont]))
+        appendReferences(to: captures, in: text)
+        let written = NSAttributedString(attributedString: text)
+        page.attributedText = written
+        page.visionLayoutData = recognized.visionLayoutData
+        page.visionTranscript = recognized.visionTranscript
+        page.ocrEngine = recognized.ocrEngine
+        return written
+    }
+
+    /// Appends the inline reference of each of `captures` to `text`, oldest first, each on a line of its own.
+    private static func appendReferences(to captures: [PageCapture], in text: NSMutableAttributedString) {
+        let font = PageTextStyle.storageFont
         for capture in captures.sorted(by: { $0.createdAt < $1.createdAt }) {
             guard let id = capture.uuid else { continue }
             if text.length > 0, !text.string.hasSuffix("\n") {
@@ -450,11 +540,37 @@ enum PageRecognitionService {
             }
             text.append(InlineAttachments.attributedString(for: InlineAttachments.makeCaptureAttachment(captureID: id), font: font))
         }
-        let written = NSAttributedString(attributedString: text)
-        page.attributedText = written
-        page.visionLayoutData = recognized.visionLayoutData
-        page.visionTranscript = recognized.visionTranscript
-        page.ocrEngine = recognized.ocrEngine
-        return written
+    }
+}
+
+/// A page's text and what says how it was read, as a value: what Recognize Text Again and Restore Apple Vision Text replace, kept so that the replacement can be undone (`PageRecognitionService.restore`).
+nonisolated struct PageReading: Sendable {
+    /// The text as stored (`Page.richTextData`) and its plain mirror.
+    var richTextData: Data?
+    var plainText: String
+    var visionLayoutData: Data?
+    var visionTranscript: String?
+    var ocrEngine: String?
+    var recognitionState: PageRecognitionState
+    var isDone: Bool
+    /// The two dates `Page.isTextEditedSinceRead` compares.
+    var createdAt: Date
+    var lastModified: Date
+
+    init(_ page: Page) {
+        richTextData = page.richTextData
+        plainText = page.plainText
+        visionLayoutData = page.visionLayoutData
+        visionTranscript = page.visionTranscript
+        ocrEngine = page.ocrEngine
+        recognitionState = page.recognitionState
+        isDone = page.isDone
+        createdAt = page.createdAt
+        lastModified = page.lastModified
+    }
+
+    /// Whether the text had been written by hand since it was read, as `Page.isTextEditedSinceRead` said then.
+    var isTextEditedSinceRead: Bool {
+        lastModified.timeIntervalSince(createdAt) > 2
     }
 }

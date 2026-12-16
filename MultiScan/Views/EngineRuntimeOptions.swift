@@ -4,7 +4,7 @@
 //
 //  The runtime options of the OCR engines, as form sections — **declared once, here**, and shown in two places:
 //  - Settings ▸ OCR Engine, in the Debug sections below the Fast / Quality picker (`SettingsView.swift`);
-//  - the model sheet an import puts up when it asks which model to use and there is more to choose from than the two standard engines (`EngineChoiceSheet.swift`), for the engine picked there.
+//  - the model sheet an import puts up when it asks which model to use (`EngineChoiceSheet.swift`), for the engine picked there.
 //  Redesign a section here and both change.
 //
 //  **A Debug feature, all of it** (`#if DEBUG`), Apple Intelligence's options included: a Release build reads with the standard options whatever is stored (`OCREngineSettings.usesDebugRuntimeOptions`). Every control writes straight to `OCREngineSettings.shared`, so what is set in the sheet is what Settings shows afterwards, and the other way round.

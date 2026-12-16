@@ -52,6 +52,21 @@ final class PageTextController {
     /// macOS: the editor's own undo manager (see the file comment). Unused on iOS, where the text view provides one.
     @ObservationIgnored let editorUndoManager = UndoManager()
 
+    /// What this editor's history begins with, when its page's text was put there wholesale just now — read again, or restored to Apple Vision's — instead of typed: undoing past the first edit made here undoes that. `ReviewView` sets it on the controller it builds after such a replacement; `attach` puts it at the bottom of the history it has just cleared.
+    ///
+    /// The replacement itself is an action of the window's undo manager (`NavigationState.registerTextReplacement`), since it can happen to any page. But undo goes to *this* editor while it has focus (the Mac's `editorUndoManager`, the text view's own on iOS), and a ⌘Z right after Recognize Text Again that found nothing to undo would be the confirmation's removal made worse.
+    @ObservationIgnored var historyOrigin: HistoryOrigin?
+
+    struct HistoryOrigin {
+        /// The command that wrote the text, for "Undo …" / "Redo …".
+        let actionName: String
+        /// Swaps the page's stored text for the one before (and, the next time, back). `false` when it couldn't — the page is gone.
+        let toggle: () -> Bool
+    }
+
+    /// Whether `historyOrigin` has been undone: the page holds its earlier text, and the way forward is a redo in this editor's history — not something to register again.
+    @ObservationIgnored private var historyOriginIsUndone = false
+
     /// Host callback: the user asked to recapture (re-crop) an existing illustration. `ReviewView` opens the capture overlay seeded with the capture's rectangle.
     @ObservationIgnored var onRecaptureRequested: ((PageCapture) -> Void)?
 
@@ -93,6 +108,15 @@ final class PageTextController {
     init(page: Page) {
         self.page = page
         self.displayBaseSize = PageTextStyle.displayFont.pointSize
+        let display = Self.displayText(of: page)
+        self.snapshot = display
+        self.wordCount = TextStatistics.wordCount(of: display.string)
+        self.charCount = TextStatistics.characterCount(of: display.string)
+        registerCaptures(referencedIn: display)
+    }
+
+    /// The page's stored text as the editor shows it: on the display font at the current text size, tables expanded on the Mac.
+    private static func displayText(of page: Page) -> NSAttributedString {
         var stored = page.attributedText
         // The blob gave nothing back although the page has text (an encoding this build can't read, a damaged file): show the plain-text mirror, the copy that is left. An empty editor here looks like an empty page, and the first keystroke would save over that last copy as well.
         if stored.length == 0, !page.plainText.isEmpty {
@@ -103,15 +127,45 @@ final class PageTextController {
         // Tables become native NSTextTable paragraphs in the Mac editor (collapsed back to attachments on save).
         display = TextTableRendering.expandingTableAttachments(in: display, font: PageTextStyle.displayFont)
         #endif
-        self.snapshot = display
-        self.wordCount = TextStatistics.wordCount(of: display.string)
-        self.charCount = TextStatistics.characterCount(of: display.string)
-        // Attachment views look their pixels up here; register before any view can ask.
+        return display
+    }
+
+    /// Hands the page's illustrations to the store the attachment views draw from — before any view can ask — and notes which of them `display` refers to (see `editorCaptureIDs`).
+    private func registerCaptures(referencedIn display: NSAttributedString) {
         let captures = page.unwrappedCaptures
         CaptureImageStore.shared.register(captures)
         if !captures.isEmpty {
-            editorCaptureIDs = Set(InlineAttachments.captureIDs(in: display)).intersection(captures.compactMap(\.uuid))
+            editorCaptureIDs.formUnion(Set(InlineAttachments.captureIDs(in: display)).intersection(captures.compactMap(\.uuid)))
         }
+    }
+
+    /// Shows the page's stored text again after it was swapped behind this editor by an undo or redo *of this editor's history* (`historyOrigin`). Whatever the editor held was saved before the swap. Unlike a controller built anew, the history stays — the redo that brings the other text back is in it.
+    private func reloadFromPage() {
+        saveTask?.cancel()
+        saveTask = nil
+        hasUnsavedChanges = false
+        displayBaseSize = PageTextStyle.displayFont.pointSize
+        let display = Self.displayText(of: page)
+        registerCaptures(referencedIn: display)
+        apply(display, selection: NSRange(location: 0, length: 0))
+        wordCount = TextStatistics.wordCount(of: display.string)
+        charCount = TextStatistics.characterCount(of: display.string)
+    }
+
+    /// Puts `historyOrigin` into the editor's history: as something to undo when called from `attach`, as the redo (and then the undo again) when called while it is being undone (redone).
+    private func registerHistoryOrigin() {
+        guard let origin = historyOrigin, let undoManager = activeUndoManager else { return }
+        undoManager.registerUndo(withTarget: self) { target in
+            MainActor.assumeIsolated {
+                // What the editor holds is the text about to be swapped out; saved, it is what the way back restores.
+                target.saveNow()
+                guard target.historyOrigin?.toggle() == true else { return }
+                target.historyOriginIsUndone.toggle()
+                target.reloadFromPage()
+                target.registerHistoryOrigin()
+            }
+        }
+        undoManager.setActionName(origin.actionName)
     }
 
     // MARK: - Authoritative text
@@ -147,6 +201,8 @@ final class PageTextController {
         #else
         textView.undoManager?.removeAllActions()
         #endif
+        // …except for what put this text here, when that was a reading of the page a moment ago. (Once undone it isn't offered again: a view that comes back later finds the earlier text, and nothing in the history to say otherwise.)
+        if !historyOriginIsUndone { registerHistoryOrigin() }
         textView.selectedRange = NSRange(location: 0, length: 0)
         #if os(macOS)
         textView.scrollToBeginningOfDocument(nil)
@@ -177,6 +233,8 @@ final class PageTextController {
         textView.contentStorage.setAttributedString(renormalized)
         // Undo snapshots taken before the change hold runs at the old size; restoring one would bring that size back under the new base.
         textView.undoManager?.removeAllActions()
+        // What put the text here is not such a snapshot, and stays.
+        if !historyOriginIsUndone { registerHistoryOrigin() }
         let location = min(selection.location, renormalized.length)
         let length = min(selection.length, renormalized.length - location)
         textView.selectedRange = NSRange(location: location, length: length)

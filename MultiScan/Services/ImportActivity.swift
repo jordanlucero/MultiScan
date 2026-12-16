@@ -13,6 +13,9 @@
 import Foundation
 import Observation
 import SwiftData
+#if os(macOS)
+import AppKit
+#endif
 
 /// What an import is doing in one project. Published by `ProjectImportPipeline.activity(for:)` from the moment a job starts on the project until its last page has been read.
 @Observable
@@ -126,10 +129,47 @@ final class EngineChoice {
         }
     }
 
+    /// A second answer, after the first turned out not to work (a model server that isn't responding — `ProjectImportPipeline.respondingEngine`). Every import that shares this choice uses it from here on, so a selection that makes several projects is asked once, not once per project.
+    func replace(with configuration: OCREngineConfiguration) {
+        resolved = configuration
+    }
+
     /// The configuration, waiting for the answer if need be.
     func value() async -> OCREngineConfiguration {
         if let resolved { return resolved }
         return await task?.value ?? OCREngineSettings.shared.configuration
+    }
+}
+
+// MARK: - Asking for the question
+
+/// The key that asks for "which model?": **Option, held while an import is started** (Mac). The question is then asked whatever would otherwise have settled it — a remembered answer, or "Always ask which model to use" being off.
+///
+/// "Started" is either end of the action: when its command is chosen (the picker opens) or when the files are handed over (Open is clicked, the drop is let go). A view that presents a picker keeps one of these as `@State`, calls `commandChosen()` as the picker opens, and `take()` when the selection arrives; a drop, or a command that acts at once, reads `isHeldNow`.
+///
+/// Mac only: iOS has no way to ask what keys are down outside a key event (`onModifierKeysChanged` is unavailable there), so an iPad's hardware keyboard doesn't do this. On iPhone and iPad a remembered answer is forgotten by quitting the app, or by changing the engine or "Always ask" in Settings.
+struct ModelQuestionKey {
+    /// Held when the command was chosen.
+    private var wasHeldAtCommand = false
+
+    /// Whether Option is down at this moment.
+    static var isHeldNow: Bool {
+        #if os(macOS)
+        NSEvent.modifierFlags.contains(.option)
+        #else
+        false
+        #endif
+    }
+
+    /// The import's command was just chosen and its picker is opening. Every opening is noted afresh, so a picker that was cancelled doesn't decide the next import.
+    mutating func commandChosen() {
+        wasHeldAtCommand = Self.isHeldNow
+    }
+
+    /// The selection has arrived: whether the user asked to be asked, at either end. Starts over for the next import.
+    mutating func take() -> Bool {
+        defer { wasHeldAtCommand = false }
+        return wasHeldAtCommand || Self.isHeldNow
     }
 }
 

@@ -21,7 +21,7 @@
 //
 //  ## What ships
 //  Settings ▸ OCR Engine is in every build with the two engines everyone has: **Fast** (Apple Vision) and **Quality** (Apple Intelligence). Quality is what a device uses until someone chooses otherwise — *when Apple Intelligence can run there*; anywhere else, and whenever it is switched off or still downloading, imports use Vision and the picker is dimmed (`OCREngineSettings.configuration` resolves this each time it is read, so the stored preference is never rewritten).
-//  Below the picker, also in every build: **Always ask which model to use** (`asksEachImport`). With only the two standard engines to choose from the question is a system alert; when a Core AI model or a model server is in play it is a sheet (`EngineChoiceSheet`) listing every model, with the chosen engine's runtime options.
+//  Below the picker, also in every build: **Always ask which model to use** (`asksEachImport`). The question is a sheet (`EngineChoiceSheet`) listing every model there is to choose from — in a Debug build with the chosen engine's runtime options under the list — and at its top a checkbox, **Remember until MultiScan quits**: the answer then stands for every question until the app is quit (`rememberedEngineChoice`, kept in memory only). Holding Option while starting an import asks anyway — with a choice remembered, and with "Always ask" off.
 //  `coreAI` and `modelServer` stay **DEBUG builds only** (the sections below that): Release builds never use them, whatever is stored. The runtime options are a Debug feature too — Apple Intelligence's included (`AppleIntelligenceOptions` and `AppleIntelligencePageOptions`, in `AppleIntelligenceOptions.swift`; a Release build always reads with the standard ones). The macOS sandbox's outgoing-network entitlement that the model server needs is likewise granted to Debug builds only (`ENABLE_OUTGOING_NETWORK_CONNECTIONS[config=Debug]`); when that engine ships, drop the condition.
 //
 
@@ -207,7 +207,11 @@ final class OCREngineSettings {
 
     /// The engine the user wants. **Not necessarily the one an import uses** — `configuration.kind` is: Quality needs Apple Intelligence to be available at that moment, and a Release build has only the two standard engines. Nothing stored means Quality (`defaultKind`).
     var kind: OCREngineKind {
-        didSet { defaults.set(kind.rawValue, forKey: Self.kindKey) }
+        didSet {
+            defaults.set(kind.rawValue, forKey: Self.kindKey)
+            // Saying in Settings which engine to use is a later word than a choice remembered from the question.
+            forgetEngineChoice()
+        }
     }
 
     /// What a device uses until someone chooses: Quality, which `effectiveKind` turns into Fast wherever Apple Intelligence can't run.
@@ -231,8 +235,17 @@ final class OCREngineSettings {
 
     /// Ask which model should read the pages each time something is imported, instead of using `kind`. Only has an effect where there is more than one engine to choose from (`engineOptions()`).
     var asksEachImport: Bool {
-        didSet { defaults.set(asksEachImport, forKey: Self.asksEachImportKey) }
+        didSet {
+            defaults.set(asksEachImport, forKey: Self.asksEachImportKey)
+            // Turning the question on or off in Settings starts over: nothing remembered from an earlier question decides the next import.
+            forgetEngineChoice()
+        }
     }
+
+    /// The model chosen in the "which model?" sheet with **Remember until MultiScan quits** checked. Until the app is quit it is used wherever a model is needed — imports, pages added to a project, shared items, Recognize Text Again — without asking, whether or not `asksEachImport` is on (the question can also be asked for by holding Option).
+    ///
+    /// **In memory only, on purpose**: quitting MultiScan is how it is forgotten, which is the one way that works on an iPhone (no Option key to hold). Also forgotten when the sheet is answered with the box unchecked, and when the engine or `asksEachImport` is changed in Settings.
+    private(set) var rememberedEngineChoice: OCREngineConfiguration? = nil
 
     /// Stored as a bookmark-free path string; the folder lives in the app's own container (Application Support/Models) so no security scope is needed.
     var coreAIModelURL: URL? {
@@ -401,6 +414,31 @@ final class OCREngineSettings {
         isAppleIntelligenceAvailable || OCREngineKind.availableOnThisPlatform.count > OCREngineKind.standard.count
     }
 
+    // MARK: Remembering the answer
+
+    /// Keeps `configuration` — the model just chosen in the sheet, with its box checked — as the answer until MultiScan quits. A later answer replaces it.
+    func rememberEngineChoice(_ configuration: OCREngineConfiguration) {
+        rememberedEngineChoice = configuration
+    }
+
+    /// Drops the remembered answer.
+    func forgetEngineChoice() {
+        guard rememberedEngineChoice != nil else { return }
+        rememberedEngineChoice = nil
+    }
+
+    /// The remembered answer as a configuration to read with — **as the settings stand now**, like any answer (`configuration(choosing:)`) — when its model is among `options`, what there is to choose from at this moment. `nil` when nothing is remembered or the model isn't there any more (Apple Intelligence was switched off, the server no longer has it): the question is asked.
+    func rememberedConfiguration(among options: [OCREngineOption]) -> OCREngineConfiguration? {
+        guard let remembered = rememberedEngineChoice,
+              let option = options.first(where: { $0.configuration.isSameModel(as: remembered) }) else { return nil }
+        return configuration(choosing: option)
+    }
+
+    /// Whether choosing something that needs a model (an import, Recognize Text Again) would put the question up right now, as far as can be said without asking a server what it has: asking is on, there could be more than Apple Vision, and no answer is being remembered. For menu titles — a command that leads to a question ends in an ellipsis. (Holding Option asks whatever this says.)
+    var asksForModelNow: Bool {
+        asksEachImport && canAskEachImport && rememberedEngineChoice == nil
+    }
+
     /// The engines an import could use right now, Apple Vision first: Apple Intelligence when it is available, the Core AI model when one is installed, and **every** model the configured server reports that can read a page (asked with a short timeout — a server that isn't running simply contributes nothing; embedding models and models the server says can't read images are left out).
     func engineOptions() async -> [OCREngineOption] {
         await engineChoices().options
@@ -474,14 +512,23 @@ nonisolated struct OCREngineOption: Identifiable, Sendable, Equatable {
         self.title = title
         self.configuration = configuration
     }
-
-    /// Whether this is one of the engines beyond the two every build has (a Core AI model, a model on a server). With one of those among the options the question is asked in a sheet, not an alert.
-    var isBeyondStandardEngines: Bool {
-        !OCREngineKind.standard.contains(configuration.kind)
-    }
 }
 
 extension OCREngineConfiguration {
+    /// Whether the two name the same model: the same engine and, for a model server, the same model at the same address. Runtime options don't count.
+    func isSameModel(as other: OCREngineConfiguration) -> Bool {
+        guard kind == other.kind else { return false }
+        switch kind {
+        case .modelServer:
+            return serverModelID == other.serverModelID
+                && ModelServerCredentialStore.origin(of: serverBaseURL) == ModelServerCredentialStore.origin(of: other.serverBaseURL)
+        case .coreAI:
+            return coreAIModelURL == other.coreAIModelURL
+        case .vision, .appleIntelligence:
+            return true
+        }
+    }
+
     /// What to call the engine while it is working ("Using Apple Vision", "Using qwen3-vl").
     var engineDisplayName: String {
         switch kind {

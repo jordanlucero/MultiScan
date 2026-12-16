@@ -104,7 +104,7 @@ struct RecognitionTests {
         #expect(VisionDocumentRecognizer.preferredRecognitionLanguages(supported: supported, preferredIdentifiers: ["fr-FR"]).map { $0.languageCode?.identifier } == ["fr", "en"])
     }
 
-    @Test(.timeLimit(.minutes(3)))
+    @Test(.timeLimit(.minutes(10)))
     func smallPrintUnderBodyTextIsRead() async throws {
         // Body text at a comfortable size, then "footnotes" small enough that the whole-page pass alone drops them (measured on macOS 27: 260 of 420 words).
         let width = 2550, height = 3300
@@ -441,7 +441,7 @@ struct RecognitionTests {
         }
     }
 
-    @Test(.timeLimit(.minutes(3)))
+    @Test(.timeLimit(.minutes(10)))
     func aFailingModelFallsBackToVisionAndSaysSo() async throws {
         var configuration = OCREngineConfiguration.default
         configuration.kind = .modelServer

@@ -310,6 +310,8 @@ struct ThumbnailFilterBar: View {
     /// See `PageStatusFilterMenu.showsStateLabel`: `nil` follows the accessibility setting; previews say.
     var showsFilterStateLabel: Bool?
 
+    @FocusState private var isSearchFieldFocused: Bool
+
     var body: some View {
         // The menu's label carries the field's leading and vertical insets (they are part of its hit target), so the stack adds no spacing or padding there.
         HStack(spacing: 0) {
@@ -323,6 +325,17 @@ struct ThumbnailFilterBar: View {
 
             TextField("Search project", text: $searchText)
                 .textFieldStyle(.plain)
+                .focused($isSearchFieldFocused)
+                // Escape ends the search: the term goes and the field lets go of focus, so the whole list is back.
+            #if os(macOS)
+                .onExitCommand { endSearch() }
+            #else
+                // A hardware keyboard on iPad/iPhone.
+                .onKeyPress(.escape) {
+                    endSearch()
+                    return .handled
+                }
+            #endif
                 .accessibilityLabel("Search project")
                 .accessibilityHint("Search by page number, filename, or content")
 
@@ -344,6 +357,11 @@ struct ThumbnailFilterBar: View {
         .fixedSize(horizontal: false, vertical: true)
         .glassEffect()
         .padding(8)
+    }
+
+    private func endSearch() {
+        searchText = ""
+        isSearchFieldFocused = false
     }
 }
 

@@ -22,6 +22,8 @@ struct HomeView: View {
     @State private var showingFilePicker = false
     @State private var showingPhotosPicker = false
     @State private var selectedPhotos: [PhotosPickerItem] = []
+    /// Whether Option was held as this import was started: the user is then asked which model reads it, whatever is remembered or set.
+    @State private var modelQuestionKey = ModelQuestionKey()
 
     // UI state
     /// The import notice on screen. Held here rather than read off the pipeline's queue: an alert bound straight to "the first waiting notice" showed the first and silently dropped the next (seen in the simulator with two unreadable PDFs) — the next one must not be presented until the previous alert has left the screen.
@@ -111,11 +113,18 @@ struct HomeView: View {
             // Arrivals only (and whatever was already waiting when Home appeared). After a dismissal the next notice is presented by `dismissPresentedNotice`, once the old alert is gone.
             if new >= old { presentNextNotice() }
         }
+        .onChange(of: showingFilePicker) { _, showing in
+            if showing { modelQuestionKey.commandChosen() }
+        }
+        .onChange(of: showingPhotosPicker) { _, showing in
+            if showing { modelQuestionKey.commandChosen() }
+        }
         .onChange(of: selectedPhotos) { _, items in
             // Clearing the selection below comes back through here with an empty array.
             guard !items.isEmpty else { return }
             selectedPhotos = []
-            Task { await pipeline.importProject(fromPhotos: items) }
+            let asksForModel = modelQuestionKey.take()
+            Task { await pipeline.importProject(fromPhotos: items, asksForModel: asksForModel) }
         }
         // `pipeline.progress` is read only for the announcement, so it lives in a modifier
         .modifier(OCRProgressAnnouncer())
@@ -249,7 +258,8 @@ struct HomeView: View {
     private func handleFileImport(_ result: Result<[URL], Error>) {
         switch result {
         case .success(let urls):
-            Task { await pipeline.importProjects(from: urls) }
+            let asksForModel = modelQuestionKey.take()
+            Task { await pipeline.importProjects(from: urls, asksForModel: asksForModel) }
         case .failure(let error):
             print("File import error: \(error)")
             pipeline.report(error)
@@ -276,9 +286,11 @@ struct HomeView: View {
 
     /// Every dropped item, not just the first: several PDFs become several projects.
     private func handleDrop(providers: [NSItemProvider]) {
+        // Option held as the files were dropped: read now, before the files are loaded.
+        let asksForModel = ModelQuestionKey.isHeldNow
         Task {
             let dropped = await DroppedFiles.load(from: providers)
-            await pipeline.importProjects(from: dropped.urls)
+            await pipeline.importProjects(from: dropped.urls, asksForModel: asksForModel)
             dropped.cleanUp()
         }
     }
@@ -307,6 +319,11 @@ struct DocumentsGrid: View {
     let onDelete: (Document) -> Void
     let onOptimize: (Document) -> Void
 
+    #if os(iOS)
+    /// ⚠️ RENAME TAP-AWAY (iOS only) — which card is being renamed, shared with every card through the environment. See `HomeRenameTracker` in DocumentCard.swift.
+    @State private var renameTracker = HomeRenameTracker()
+    #endif
+
     var body: some View {
         ScrollView {
             LazyVGrid(columns: columns, alignment: .leading, spacing: 16) {
@@ -329,6 +346,18 @@ struct DocumentsGrid: View {
             // The placeholders are view state, not a query result, so they need their own animation.
             .animation(.default, value: placeholders)
         }
+        // Scrolling the projects puts the keyboard away, which ends a rename (DocumentCardName follows its field's focus).
+        .scrollDismissesKeyboard(.immediately)
+        #if os(iOS)
+        // ⚠️ RENAME TAP-AWAY (iOS only): while a project is being renamed, a tap anywhere in the scroll view that no card claims — between and below the cards, in the margins, past the last row, and the empty part of the navigation bar (its large title passes taps through; checked in the simulator) — ends the rename. Taps on a card are handled by the card's own tap gesture (a child's gesture wins over this one), which ends the rename too instead of opening. The bar's buttons and the search field keep working; focusing the search field moves focus, which ends the rename by itself.
+        // Attached to the scroll view, not drawn as a layer on top: a covering layer would swallow the drags that scroll the grid and the taps that place the cursor in the name field. A tap gesture leaves scrolling alone. The scroll view already spans the whole window, under the bars and the home indicator (checked in the simulator: its frame is the full screen), so no extra view is needed to reach past the safe area.
+        // Always attached, and the tracker is read only inside the action — not in `body`, not as `isEnabled:` — so starting or ending a rename doesn't re-evaluate the grid.
+        // ⚠️ Known, and NOT caused by this: choosing "Rename…" within a second or so of a card's context menu opening can leave the menu frozen on screen above the keyboard (a tap elsewhere clears it). Seen in the iOS 27.2 simulator on a second rename after an earlier one had ended — with this feature removed too (the code as committed before it), so don't go looking for it here.
+        // When nothing is being renamed the action does nothing (`endRename` only writes when there is a rename to end).
+        // Must stay *before* `renameSuggestionsOverlay()`: the suggestion capsules are drawn by that overlay, and a tap on one has to choose the name, not end the rename.
+        .onTapGesture { renameTracker.endRename() }
+        .environment(renameTracker)
+        #endif
         // The names suggested while a card is being renamed, drawn above the grid — see RenameSuggestions.swift.
         .renameSuggestionsOverlay()
     }

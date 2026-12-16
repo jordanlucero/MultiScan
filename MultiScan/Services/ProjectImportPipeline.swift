@@ -97,7 +97,7 @@ final class ProjectImportPipeline {
         }
     }
 
-    /// The question "which model should read these pages?", waiting for an answer. The views that can be in front (`engineChoicePrompt`) show it — as an alert, or as a sheet when there is more to choose from than the two standard engines — and report back through `answerEngineRequest`.
+    /// The question "which model should read these pages?", waiting for an answer. The views that can be in front (`engineChoicePrompt`) show it — as `EngineChoiceSheet` — and report back through `answerEngineRequest(with:remembering:)` or `dismissEngineRequest()`.
     struct EngineRequest: Identifiable, Equatable {
         let id = UUID()
         /// Apple Vision first.
@@ -106,11 +106,10 @@ final class ProjectImportPipeline {
         var catalog: ModelServerCatalog?
         /// What the question is about, where the place it is asked doesn't say: a share-sheet import names its projects (`SharedImportCoordinator.questionSubject`). `nil` everywhere else — the question follows the user's own "import" or "add pages" on the view it appears over.
         var subject: String?
-
-        /// Apple Vision or Apple Intelligence is a question an alert can ask. A Core AI model or a server's models make it a sheet: every model listed, with the chosen engine's runtime options.
-        var presentsSheet: Bool {
-            options.contains(where: \.isBeyondStandardEngines)
-        }
+        /// Set when the question is asked because the model an import was going to use isn't responding at all (`respondingEngine`): that model, offered once more — the last entry of the sheet's list, "(try again)". Not one of `options`, which are the *other* models.
+        var unresponsive: OCREngineOption?
+        /// Whether the question can be turned down (`chooseEngine`: Recognize Text Again): closing the sheet then means "don't" — where an import, which is already under way, goes on without an answer (`askForEngine`).
+        var allowsCancel = false
 
         static func == (lhs: EngineRequest, rhs: EngineRequest) -> Bool { lhs.id == rhs.id }
     }
@@ -132,8 +131,9 @@ final class ProjectImportPipeline {
 
     /// Set while MultiScan is waiting to be told which model to use.
     private(set) var engineRequest: EngineRequest?
-    private var engineContinuation: CheckedContinuation<OCREngineConfiguration, Never>?
-    private var engineRequestTail: Task<OCREngineConfiguration, Never>?
+    /// Resumed with the answer, or with `nil` when the question went away without one.
+    private var engineContinuation: CheckedContinuation<OCREngineConfiguration?, Never>?
+    private var engineRequestTail: Task<Void, Never>?
 
     /// The end of the job queue. Jobs run one after another — see the file comment.
     private var jobTail: Task<Void, Never>?
@@ -197,11 +197,15 @@ final class ProjectImportPipeline {
 
     // MARK: Choosing the engine
 
-    /// The engine for one user action (one drop, one "Add Pages"): what Settings says, or — with "Always ask" on — the user's answer, asked once however many projects the action makes.
+    /// The engine for one user action (one drop, one "Add Pages"): what Settings says, or the user's answer to "which model?" — asked once however many projects the action makes.
+    ///
+    /// The question is asked when Settings says so ("Always ask which model to use"), unless an answer is being remembered (the sheet's "Remember until MultiScan quits") and its model is still there — and **whenever the user asks for it** (`asksForModel`: they held Option while starting the import, `ModelQuestionKey`), remembered answer or not, "Always ask" or not.
     ///
     /// **The question is asked by this call**, so call it when the user queues the import and only once it is known that there is something to import. Several imports queued one after another each get their question right away, one at a time in the order they were queued (`askForEngine`), instead of each asking when the import before it ends.
-    /// - Parameter subject: what the question is about, for the one caller whose question doesn't appear where the import was started (the share sheet).
-    func makeEngineChoice(subject: String? = nil) -> EngineChoice {
+    /// - Parameters:
+    ///   - subject: what the question is about, for the one caller whose question doesn't appear where the import was started (the share sheet).
+    ///   - asksForModel: ask even where nothing would be asked.
+    func makeEngineChoice(subject: String? = nil, asksForModel: Bool = false) -> EngineChoice {
         let settings = OCREngineSettings.shared
         // Under unit tests: Apple Vision, whatever this machine's settings and models are. A test that wants a model passes its own `EngineChoice`.
         if AppModelContainer.isRunningTests {
@@ -209,39 +213,124 @@ final class ProjectImportPipeline {
             configuration.kind = .vision
             return EngineChoice(configuration: configuration)
         }
-        guard settings.shouldAskEachImport else {
+        guard asksForModel || settings.shouldAskEachImport || settings.rememberedEngineChoice != nil else {
             return EngineChoice(configuration: settings.configuration)
         }
         return EngineChoice { [weak self] in
-            await self?.askForEngine(subject: subject) ?? settings.configuration
+            await self?.askForEngine(subject: subject, asksForModel: asksForModel) ?? settings.configuration
         }
     }
 
-    /// Finds out what there is to choose from and, when that is more than Apple Vision, asks. One question at a time.
-    private func askForEngine(subject: String?) async -> OCREngineConfiguration {
-        let previous = engineRequestTail
-        let task = Task { () -> OCREngineConfiguration in
-            _ = await previous?.value
-            let settings = OCREngineSettings.shared
-            let (options, catalog) = await settings.engineChoices()
-            guard options.count > 1 else { return options.first?.configuration ?? settings.configuration }
-            return await withCheckedContinuation { continuation in
-                self.engineContinuation = continuation
-                self.engineRequest = EngineRequest(options: options, catalog: catalog, subject: subject)
+    /// The model for something the user asked for just now on a page that is already there (Recognize Text Again): what Settings says, the remembered answer, or their answer to the question — asked under the same rules as an import's (`makeEngineChoice`), after any question already up.
+    ///
+    /// `nil` when the question was turned down. An import that isn't answered goes on, because it is already under way; here nothing has happened yet, and closing the sheet is how to keep it that way.
+    func chooseEngine(asksForModel: Bool = false) async -> OCREngineConfiguration? {
+        let settings = OCREngineSettings.shared
+        // Under unit tests: Apple Vision, as in `makeEngineChoice`.
+        if AppModelContainer.isRunningTests {
+            var configuration = settings.configuration
+            configuration.kind = .vision
+            return configuration
+        }
+        guard asksForModel || settings.shouldAskEachImport || settings.rememberedEngineChoice != nil else { return settings.configuration }
+        return await inTurn {
+            switch await self.standingAnswer(asksForModel: asksForModel) {
+            case .known(let configuration): return configuration
+            case .ask(let options, let catalog):
+                return await self.answer(to: EngineRequest(options: options, catalog: catalog, allowsCancel: true))
             }
         }
-        engineRequestTail = task
+    }
+
+    /// Finds out what there is to choose from and asks — unless the answer is already known (`standingAnswer`). One question at a time, so an import queued while the question is up for another is covered by that one's answer when it is remembered.
+    private func askForEngine(subject: String?, asksForModel: Bool) async -> OCREngineConfiguration {
+        await inTurn {
+            switch await self.standingAnswer(asksForModel: asksForModel) {
+            case .known(let configuration): return configuration
+            case .ask(let options, let catalog):
+                let settings = OCREngineSettings.shared
+                // No answer (the sheet was closed): what the import would have used had nothing been asked — the remembered model, or the engine in Settings; and Apple Vision, the first option, where it had to ask.
+                let unanswered = settings.rememberedConfiguration(among: options)
+                    ?? (settings.shouldAskEachImport ? options[0].configuration : settings.configuration)
+                return await self.answer(to: EngineRequest(options: options, catalog: catalog, subject: subject)) ?? unanswered
+            }
+        }
+    }
+
+    /// Whether the model is known without asking, or what to ask about.
+    private enum StandingAnswer {
+        case known(OCREngineConfiguration)
+        /// More than Apple Vision to choose from, and nothing that settles it. Apple Vision first.
+        case ask(options: [OCREngineOption], catalog: ModelServerCatalog?)
+    }
+
+    /// What there is to choose from right now, and whether it has to be asked about: not when a remembered answer's model is still among the options (unless the user asked to be asked), and not when Apple Vision is all there is.
+    private func standingAnswer(asksForModel: Bool) async -> StandingAnswer {
+        let settings = OCREngineSettings.shared
+        let (options, catalog) = await settings.engineChoices()
+        if !asksForModel, let remembered = settings.rememberedConfiguration(among: options) { return .known(remembered) }
+        guard options.count > 1 else { return .known(options.first?.configuration ?? settings.configuration) }
+        return .ask(options: options, catalog: catalog)
+    }
+
+    /// Asks for another model because `unresponsive` — a model server — didn't answer at all. Answered with `unresponsive` itself when the person chose to try it again. Queued behind any question already up, like `askForEngine`.
+    private func askForReplacement(of unresponsive: OCREngineConfiguration) async -> OCREngineConfiguration {
+        await inTurn {
+            let settings = OCREngineSettings.shared
+            let (options, catalog) = await settings.engineChoices()
+            let request = Self.replacementRequest(for: unresponsive, among: options, catalog: catalog)
+            return await self.answer(to: request) ?? request.options.first?.configuration ?? settings.configuration
+        }
+    }
+
+    /// Runs `question` when the questions asked before it have been answered: one is up at a time, in the order they were asked.
+    private func inTurn<Answer: Sendable>(_ question: @escaping @MainActor () async -> Answer) async -> Answer {
+        let previous = engineRequestTail
+        let task = Task { () -> Answer in
+            await previous?.value
+            return await question()
+        }
+        engineRequestTail = Task { _ = await task.value }
         return await task.value
     }
 
-    /// The user's answer. `nil` (the alert went away without a choice, or the sheet was closed) means Apple Vision, the first option.
-    func answerEngineRequest(_ option: OCREngineOption?) {
-        guard let request = engineRequest else { return }
-        answerEngineRequest(with: option?.configuration ?? request.options.first?.configuration ?? OCREngineSettings.shared.configuration)
+    /// Puts `request` up for whichever view is in front and waits for the answer — `nil` when the question went away without one.
+    private func answer(to request: EngineRequest) async -> OCREngineConfiguration? {
+        await withCheckedContinuation { continuation in
+            engineContinuation = continuation
+            engineRequest = request
+        }
     }
 
-    /// The answer as a configuration — what the sheet gives, since the runtime options may have been edited while it was up (`OCREngineSettings.configuration(choosing:)`).
-    func answerEngineRequest(with configuration: OCREngineConfiguration) {
+    /// The question for a model that isn't responding: every other model on offer, and that one as Try Again.
+    static func replacementRequest(for unresponsive: OCREngineConfiguration, among options: [OCREngineOption], catalog: ModelServerCatalog?) -> EngineRequest {
+        // The server may have come back between the check and the listing; its model is still offered once, as Try Again.
+        let others = options.filter { !$0.configuration.isSameModel(as: unresponsive) }
+        return EngineRequest(
+            options: others,
+            catalog: catalog,
+            unresponsive: OCREngineOption(title: unresponsive.engineDisplayName, configuration: unresponsive)
+        )
+    }
+
+    /// The user's answer — a configuration, since the runtime options may have been edited while the sheet was up (`OCREngineSettings.configuration(choosing:)`).
+    /// - Parameter remembering: the sheet's "Remember until MultiScan quits" box as it stood when the model was chosen. Checked, the answer stands for every later question until the app quits; unchecked, anything remembered before is forgotten.
+    func answerEngineRequest(with configuration: OCREngineConfiguration, remembering: Bool) {
+        guard engineRequest != nil else { return }
+        if remembering {
+            OCREngineSettings.shared.rememberEngineChoice(configuration)
+        } else {
+            OCREngineSettings.shared.forgetEngineChoice()
+        }
+        resolveEngineRequest(with: configuration)
+    }
+
+    /// The question went away without an answer (the sheet was closed). Nothing is remembered or forgotten.
+    func dismissEngineRequest() {
+        resolveEngineRequest(with: nil)
+    }
+
+    private func resolveEngineRequest(with configuration: OCREngineConfiguration?) {
         guard engineRequest != nil else { return }
         let continuation = engineContinuation
         engineContinuation = nil
@@ -253,7 +342,8 @@ final class ProjectImportPipeline {
     // MARK: Home's import queue
 
     /// Turns picked or dropped files and folders into projects — see `ImportPlan` for how they are divided. Returns once every project from this call has been created (or has failed and been reported).
-    func importProjects(from urls: [URL]) async {
+    /// - Parameter asksForModel: the user asked to be asked which model reads these (Option held — `ModelQuestionKey`).
+    func importProjects(from urls: [URL], asksForModel: Bool = false) async {
         guard !urls.isEmpty else { return }
 
         // Held until the last project of this batch is done: a PDF near the end of the queue is read long after the picker closed.
@@ -271,7 +361,7 @@ final class ProjectImportPipeline {
         guard !plan.combined.isEmpty || !plan.pdfs.isEmpty else { return }
 
         // One answer to "which model?" covers every project this selection makes — asked now, however long the projects wait their turn.
-        let engine = makeEngineChoice()
+        let engine = makeEngineChoice(asksForModel: asksForModel)
         var jobs: [ImportJob] = []
         if !plan.combined.isEmpty {
             jobs.append(ImportJob(pending: PendingProject(), source: .files(plan.combined), engine: engine))
@@ -283,9 +373,9 @@ final class ProjectImportPipeline {
     }
 
     /// One project from Photos picker selections.
-    func importProject(fromPhotos items: [PhotosPickerItem]) async {
+    func importProject(fromPhotos items: [PhotosPickerItem], asksForModel: Bool = false) async {
         guard !items.isEmpty else { return }
-        await enqueue([ImportJob(pending: PendingProject(), source: .photos(items), engine: makeEngineChoice())])
+        await enqueue([ImportJob(pending: PendingProject(), source: .photos(items), engine: makeEngineChoice(asksForModel: asksForModel))])
     }
 
     /// What a queued project is made from, once its input has been read.
@@ -1205,10 +1295,11 @@ final class ProjectImportPipeline {
     private func readText(of pages: inout [Page], session: ReadingSession) async throws {
         guard !pages.isEmpty else { return }
         if session.configuration == nil {
-            let configuration = await session.engine.value()
+            let chosen = await session.engine.value()
             // The project may have been deleted while the question was up (that cancels the job, but not the wait): a deleted model must not be read.
             try Task.checkCancellation()
             guard session.document.modelContext != nil, !session.document.isDeleted else { throw CancellationError() }
+            let configuration = try await respondingEngine(startingWith: chosen, session: session)
             session.configuration = configuration
             // One circuit breaker for the whole import (see `GuardedTranscriber`).
             session.transcriber = ModelTranscriber.make(for: configuration)
@@ -1224,6 +1315,26 @@ final class ProjectImportPipeline {
             let page = pages.removeFirst()
             try await readText(of: page, configuration: configuration, session: session)
         }
+    }
+
+    /// The engine the import reads with: `configuration`, unless it is a model server that doesn't answer at all — not running, or not at that address — in which case the person is asked for another model before a single page is sent to it (the model sheet), with the unresponsive model offered again — last in the list, "(try again)" — for someone who just went to start the server. Trying again checks again, and asks again if there is still nothing there.
+    ///
+    /// Asked whether or not "Always ask which model to use" is on: the model *was* chosen, and doesn't work. Only an absent server asks — one that is there but slow or failing is handled page by page as before (the deadline, the circuit breaker, Vision's text). The answer replaces the choice for every project of the same action (`EngineChoice.replace`).
+    private func respondingEngine(startingWith configuration: OCREngineConfiguration, session: ReadingSession) async throws -> OCREngineConfiguration {
+        var configuration = configuration
+        // Under unit tests nobody is there to answer.
+        guard !AppModelContainer.isRunningTests else { return configuration }
+        while configuration.kind == .modelServer,
+              await !ModelServerAPI.isResponding(baseURL: configuration.serverBaseURL, apiKey: configuration.serverAPIKey) {
+            try Task.checkCancellation()
+            ModelTranscriber.logger.info("Model server at \(ModelServerCredentialStore.displayAddress(of: configuration.serverBaseURL), privacy: .public) isn't responding; asking for another model")
+            configuration = await askForReplacement(of: configuration)
+            // The project may have been deleted while the question was up.
+            try Task.checkCancellation()
+            guard session.document.modelContext != nil, !session.document.isDeleted else { throw CancellationError() }
+            session.engine.replace(with: configuration)
+        }
+        return configuration
     }
 
     private func readText(of page: Page, configuration: OCREngineConfiguration, session: ReadingSession) async throws {

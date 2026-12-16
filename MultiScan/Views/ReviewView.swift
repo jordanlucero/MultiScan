@@ -14,7 +14,8 @@
 //  - **Artwork capture** (`captureSession`): opened from the viewer's context menu (seeded at the pointer), the Edit menu, the toolbar's Capture Artwork tool (on iOS: the overflow menu), or an existing capture's "Recapture…". Presented as a sheet (regular) or full-screen cover (compact). On completion the reference attachment goes into the live editor (`PageTextController.insertCapture`) when the captured page is the current one, or into the page's stored text otherwise.
 //  - **Digest** (`showDigest`), **Page Numbering** (`showPageNumbering`), and the current page's **chapter editor** (`showChapterEditor`) — all reachable from the menu bar through `FocusedValues`. Digest's entry points are View ▸ Read in Digest in the menu bar (macOS and iPadOS) and the toolbar's Digest tool: a button in the iPad's bar with low visibility priority (the first thing to fold into the overflow menu when space runs out), an item of the iPhone's overflow menu, and on the Mac an optional button that starts out in the customization palette.
 //  - **A project that is still being imported** can be open here. `activity` is the import's live state (`ProjectImportPipeline.activity(for:)`); a new project opens on the **Import Status** view (`NavigationState.showsImportStatus`), which takes the viewer's place until a page is chosen. The import inserts pages and may separate scans while the project is on screen, so this view never assumes the page list is settled: it re-reads the page order whenever the activity's `structureVersion` moves (`NavigationState.pagesDidChange()`, which stays on the page that was showing), and a page that is waiting to be read has **no** text controller — one is made the moment the page has text.
-//  - **Smart Separate after import** (`smartSeparate`) and the page operations that rewrite text behind the editor — rejoining separated pages, reading a page again, restoring Apple Vision's text (`pendingOperation` → confirmation → `perform`). All of them are offered through one `PageActions` value (`pageActions`) handed to the sidebar, the page grid, the iOS overflow menu, and — via `FocusedValues.pageActions` — the menu bar.
+//  - **Smart Separate after import** (`smartSeparate`) and the page operations that rewrite text behind the editor — rejoining separated pages, reading a page again, restoring Apple Vision's text (`perform`; rejoining and restoring go through `pendingOperation` and a confirmation first). All of them are offered through one `PageActions` value (`pageActions`) handed to the sidebar, the page grid, the iOS overflow menu, and — via `FocusedValues.pageActions` — the menu bar.
+//  - **Recognize Text Again asks nothing about the text it replaces — it can be undone** (so can Restore Apple Vision Text): `perform` registers the replacement with the window's undo manager (`NavigationState.registerTextReplacement`) and gives the editor it rebuilds the same action as the start of its history (`PageTextController.historyOrigin`), so ⌘Z finds it wherever the focus is. What it *does* ask, with Settings ▸ OCR Engine ▸ Always ask which model to use on (or Option held), is which model (`ProjectImportPipeline.chooseEngine`) — and closing that sheet calls it off.
 //
 
 import SwiftUI
@@ -65,6 +66,8 @@ struct ReviewView: View {
     @State private var showAddFromPhotos = false
     @State private var showAddFromFiles = false
     @State private var selectedPhotos: [PhotosPickerItem] = []
+    /// Whether Option was held as pages were added: the user is then asked which model reads them, whatever is remembered or set.
+    @State private var modelQuestionKey = ModelQuestionKey()
     /// Where the photos being picked go (nil = append), taken from `insertAfterPageNumber` when the picker opens.
     @State private var photosInsertAfter: Int?
     /// Additions of pages that have been asked for and aren't finished. They run one after another (`enqueueAddition`); while there are any, the page list shows its "Adding pages…" spinner.
@@ -83,8 +86,10 @@ struct ReviewView: View {
     @State private var smartSeparate = SmartSeparateModel()
     /// The page on screen when a separation started; navigation is pinned to it while later pages are renumbered.
     @State private var pageBeforeSeparation: PersistentIdentifier?
-    /// A page operation waiting for the user's confirmation (each one rewrites page text).
-    @State private var pendingOperation: PendingPageOperation?
+    /// A page operation waiting for the user's confirmation (rejoining, restoring Apple Vision's text).
+    @State private var pendingOperation: PageOperation?
+    /// A page operation has been started and hasn't ended — from the moment it is chosen, which for Recognize Text Again can be a while before anything is read (the model question).
+    @State private var isPerformingOperation = false
     /// The separated page whose original (whole) scan is being shown.
     @State private var originalScanPage: Page?
     /// Shown while a page operation runs.
@@ -193,15 +198,15 @@ struct ReviewView: View {
                 OriginalScanView(page: page)
             }
             .confirmationDialog(
-                pendingOperation?.title ?? "",
+                pendingOperation?.confirmation?.title ?? "",
                 isPresented: Binding(get: { pendingOperation != nil }, set: { if !$0 { pendingOperation = nil } }),
                 titleVisibility: .visible,
                 presenting: pendingOperation
             ) { operation in
-                Button(operation.confirmLabel) { perform(operation) }
+                Button(operation.confirmation?.confirmLabel ?? "") { perform(operation) }
                 Button("Cancel", role: .cancel) {}
             } message: { operation in
-                Text(operation.message)
+                Text(operation.confirmation?.message ?? "")
             }
             .alert("Couldn't Finish", isPresented: Binding(get: { operationError != nil }, set: { if !$0 { operationError = nil } })) {
                 Button("OK") {}
@@ -215,7 +220,13 @@ struct ReviewView: View {
             .photoPagesPicker(isPresented: $showAddFromPhotos, selection: $selectedPhotos)
             .onChange(of: showAddFromPhotos) { _, showing in
                 // Where these photos go is fixed when the picker opens, so a cancelled "Insert Pages Before/After" can't decide where the next addition goes (the picker reports no cancellation of its own).
-                if showing { photosInsertAfter = takeInsertPosition() }
+                if showing {
+                    photosInsertAfter = takeInsertPosition()
+                    modelQuestionKey.commandChosen()
+                }
+            }
+            .onChange(of: showAddFromFiles) { _, showing in
+                if showing { modelQuestionKey.commandChosen() }
             }
             .onChange(of: selectedPhotos) { _, items in
                 // The picker has closed; the page list's spinner takes over from here.
@@ -283,6 +294,8 @@ struct ReviewView: View {
                 textController?.detach()
                 // The window's undo manager outlives this view and only holds its targets unowned: "Undo Move Page Up" chosen from Home would otherwise reach a navigation state that is gone.
                 navigationState.forgetUndo()
+                navigationState.pageTextWillBeSwapped = nil
+                navigationState.pageTextWasSwapped = nil
             }
             .onChange(of: navigationState.currentPage) { _, page in
                 loadTextController(for: page)
@@ -504,7 +517,7 @@ struct ReviewView: View {
             hideBottomPanels: hideBottomPanels,
             activity: activity,
             onApplyCleanup: applyCleanupOption,
-            // No confirmation: a page that was never read has no text to lose.
+            // A page that was never read: the same reading, with no text to replace (and so nothing to undo).
             onRecognize: { page in perform(.recognizeAgain(page)) }
         )
     }
@@ -891,6 +904,7 @@ struct ReviewView: View {
 
     private func start() {
         // Appearing again with the session already set up (the layout was swapped for the other size class, which tears down one branch and shows the other): keep the page, the visit history and Import Status where they are, and only put back what `onDisappear` took away.
+        followTextReplacements()
         guard navigationState.selectedDocument !== document else {
             navigationState.undoManager = undoManager
             reloadTextController()
@@ -917,30 +931,50 @@ struct ReviewView: View {
     private func loadTextController(for page: Page?) {
         guard textController?.page !== page || textController == nil else { return }
         textController?.detach()
-        textController = page.flatMap(makeTextController)
+        textController = page.flatMap { makeTextController(for: $0) }
         scheduleCleanupAnalysis()
     }
 
     /// Rebuilds the controller on the page's stored text after it was rewritten behind the editor's back (batch Smart Cleanup, a capture appended to stored text).
-    /// - Parameter discardingEdits: `true` when the stored text was *replaced* (read again, separated, rejoined): whatever the editor still holds is the old text and must not be saved back over the new one.
-    private func reloadTextController(discardingEdits: Bool = false) {
+    /// - Parameters:
+    ///   - discardingEdits: `true` when the stored text was *replaced* (read again, separated, rejoined): whatever the editor still holds is the old text and must not be saved back over the new one.
+    ///   - replacement: the undoable replacement that put the text there, when it was one (Recognize Text Again, Restore Apple Vision Text, or the redo of either). The new editor's history starts with it.
+    private func reloadTextController(discardingEdits: Bool = false, after replacement: PageTextReplacement? = nil) {
         if discardingEdits {
             textController?.detachDiscardingEdits()
         } else {
             textController?.detach()
         }
-        textController = navigationState.currentPage.flatMap(makeTextController)
+        textController = navigationState.currentPage.flatMap { makeTextController(for: $0, after: replacement) }
         scheduleCleanupAnalysis()
     }
 
     /// The editing controller for `page` — or none while the page is waiting to be read: its text is about to be written by the import, and a controller holding the old (empty) text could save it back over the new.
-    private func makeTextController(for page: Page) -> PageTextController? {
+    private func makeTextController(for page: Page, after replacement: PageTextReplacement? = nil) -> PageTextController? {
         guard page.recognitionState != .pending else { return nil }
         let controller = PageTextController(page: page)
         controller.onRecaptureRequested = { capture in
             beginCapture(on: capture.page ?? page, at: nil, recapturing: capture)
         }
+        // The text was just put there by a reading of the page: undo in the editor, too, takes that back (it would otherwise find an empty history — the editor has its own on the Mac, and so does the text view on iOS).
+        if let replacement, replacement.isInEffect, replacement.pageID == page.persistentModelID {
+            let navigationState = navigationState
+            controller.historyOrigin = PageTextController.HistoryOrigin(actionName: replacement.actionName) {
+                navigationState.toggleFromEditor(replacement)
+            }
+        }
         return controller
+    }
+
+    /// Undo and redo of a replaced page text (`NavigationState.registerTextReplacement`) chosen with the window in focus swap the stored text behind the editor: it saves first, so what it holds is kept for the way back, and starts over on the page's text afterwards.
+    private func followTextReplacements() {
+        navigationState.pageTextWillBeSwapped = { page in
+            if textController?.page === page { textController?.saveNow() }
+        }
+        navigationState.pageTextWasSwapped = { page, replacement in
+            guard textController?.page === page else { return }
+            reloadTextController(discardingEdits: true, after: replacement)
+        }
     }
 
     private func saveNow() {
@@ -955,7 +989,7 @@ struct ReviewView: View {
 
     // MARK: - Page actions (menus, sidebar, grid, menu bar)
 
-    /// Everything the page menus can ask this view to do. Operations that rewrite page text go through `pendingOperation` so the user confirms first.
+    /// Everything the page menus can ask this view to do. Rejoining and restoring Apple Vision's text go through `pendingOperation` so the user confirms first; reading a page again starts at once — it can be undone.
     private var pageActions: PageActions {
         PageActions(
             insertFromPhotos: { insertAfter in
@@ -971,7 +1005,7 @@ struct ReviewView: View {
             separateProject: { beginSeparation(.project) },
             rejoin: { page in pendingOperation = .rejoin(page) },
             viewOriginalScan: { page in originalScanPage = page },
-            recognizeAgain: { page in pendingOperation = .recognizeAgain(page) },
+            recognizeAgain: { page in perform(.recognizeAgain(page)) },
             restoreVisionText: { page in pendingOperation = .restoreVisionText(page) },
             openPageNumbering: { showPageNumbering = true }
         )
@@ -998,10 +1032,13 @@ struct ReviewView: View {
         smartSeparate.begin(scope, in: document)
     }
 
-    /// Runs a confirmed page operation, showing progress and keeping the editor in step with the rewritten text.
-    private func perform(_ operation: PendingPageOperation) {
+    /// Runs a page operation, showing progress and keeping the editor in step with the rewritten text.
+    private func perform(_ operation: PageOperation) {
         // One at a time: a second reading of the same page started while the first is still out would write over it.
-        guard busyMessage == nil else { return }
+        guard !isPerformingOperation else { return }
+        isPerformingOperation = true
+        // Option held as the command was chosen asks which model reads the page, whatever is remembered or set.
+        let asksForModel = ModelQuestionKey.isHeldNow
         textController?.saveNow()
         let page = operation.page
         // The pages whose stored text this replaces: the page itself, and for a rejoin every page of its scan.
@@ -1009,22 +1046,41 @@ struct ReviewView: View {
         if operation.isRejoin, let scan = page.sharedScan {
             rewritten.formUnion(scan.unwrappedPages.map(\.persistentModelID))
         }
-        busyMessage = operation.progressMessage
         Task {
-            defer { busyMessage = nil }
+            defer {
+                busyMessage = nil
+                isPerformingOperation = false
+            }
             do {
+                // What the page held, where the operation replaces its text with a reading — which is then something to undo.
+                var replaced: PageReading?
                 switch operation {
                 case .rejoin:
+                    busyMessage = operation.progressMessage
                     try await PageSeparationService.rejoin(page, navigationState: navigationState, context: modelContext)
                 case .recognizeAgain:
-                    try await PageRecognitionService.recognizeAgain(page)
+                    // Which model — asked for when Settings says to ask, or the user did. Closing the sheet calls the whole thing off; nothing has been read yet.
+                    guard let configuration = await pipeline.chooseEngine(asksForModel: asksForModel) else { return }
+                    // The page may have been deleted while the question was up.
+                    guard page.modelContext != nil, !page.isDeleted else { return }
+                    busyMessage = operation.progressMessage
+                    replaced = try await PageRecognitionService.recognizeAgain(page, configuration: configuration) {
+                        // What was typed while the page was being read belongs to the text an undo brings back.
+                        if textController?.page === page { textController?.saveNow() }
+                    }
                 case .restoreVisionText:
-                    try await PageRecognitionService.restoreVisionText(page)
+                    busyMessage = operation.progressMessage
+                    replaced = try await PageRecognitionService.restoreVisionText(page)
+                }
+                // A page that had never been read had no text to bring back.
+                var replacement: PageTextReplacement?
+                if let replaced, replaced.recognitionState != .pending, let actionName = operation.undoActionName {
+                    replacement = navigationState.registerTextReplacement(of: page, replacing: replaced, actionName: actionName)
                 }
                 // Rejoining can change which page is current; either way the page on screen may be the one rewritten. The editor's own text is thrown away only when it is the old text of a rewritten page — a page that wasn't touched keeps what was typed meanwhile.
                 let editorPageID = textController?.page.persistentModelID
                 if let editorPageID, rewritten.contains(editorPageID) {
-                    reloadTextController(discardingEdits: true)
+                    reloadTextController(discardingEdits: true, after: replacement)
                 } else if textController?.page !== navigationState.currentPage {
                     reloadTextController()
                 }
@@ -1130,7 +1186,7 @@ struct ReviewView: View {
         // Claimed now, while the picker's grant is fresh — this addition may wait behind another.
         let accessed = urls.filter { $0.startAccessingSecurityScopedResource() }
         // "Which model?" is asked once per addition, and now — not when the addition's turn comes: several additions queued in a row each ask as they are queued.
-        let engine = pipeline.makeEngineChoice()
+        let engine = pipeline.makeEngineChoice(asksForModel: modelQuestionKey.take())
         enqueueAddition {
             defer { for url in accessed { url.stopAccessingSecurityScopedResource() } }
             await addPages(insertAfter: insertAfter, anchor: anchor, engine: engine) {
@@ -1145,7 +1201,7 @@ struct ReviewView: View {
     private func addPages(photos items: [PhotosPickerItem], insertAfter: Int?) {
         guard !items.isEmpty else { return }
         let anchor = insertionAnchor(forPageNumber: insertAfter)
-        let engine = pipeline.makeEngineChoice()
+        let engine = pipeline.makeEngineChoice(asksForModel: modelQuestionKey.take())
         enqueueAddition {
             await addPages(insertAfter: insertAfter, anchor: anchor, engine: engine) {
                 await pipeline.loadPhotos(items)
@@ -1247,8 +1303,8 @@ private let toolTitlesShowEllipsis = true
 
 // MARK: - Page operations
 
-/// A page operation that replaces or merges page text, held until the user confirms it.
-private enum PendingPageOperation {
+/// A page operation that replaces or merges page text.
+private enum PageOperation {
     case rejoin(Page)
     case recognizeAgain(Page)
     case restoreVisionText(Page)
@@ -1264,40 +1320,40 @@ private enum PendingPageOperation {
         return false
     }
 
-    var title: String {
-        switch self {
-        case .rejoin: String(localized: "Rejoin Separated Pages?")
-        case .recognizeAgain(let page): String(localized: "Recognize Page \(page.pageNumber) Again?")
-        case .restoreVisionText(let page): String(localized: "Restore Apple Vision Text on Page \(page.pageNumber)?")
-        }
-    }
-
-    var message: String {
+    /// What the user is asked before the operation runs. Reading a page again asks nothing: the text it replaces comes back with an undo.
+    var confirmation: (title: String, message: String, confirmLabel: String)? {
         switch self {
         case .rejoin(let page):
             let numbers = ([page] + page.facingPages).map(\.pageNumber).sorted().map(String.init).joined(separator: String(localized: " and ", comment: "Joins two page numbers"))
-            return String(localized: "Pages \(numbers) become one page again, showing the whole scan. Their text is kept and joined in order.")
-        case .recognizeAgain(let page):
-            return page.hasBeenEditedOrReviewed
-                ? String(localized: "MultiScan reads the page image again, the way it is displayed now. This page has been edited or reviewed — its current text will be replaced. Illustrations stay on the page.")
-                : String(localized: "MultiScan reads the page image again, the way it is displayed now, and replaces the page's text. Illustrations stay on the page.")
-        case .restoreVisionText:
-            return String(localized: "The page's current text will be replaced with Apple Vision's reading of it. Illustrations stay on the page.")
+            return (
+                String(localized: "Rejoin Separated Pages?"),
+                String(localized: "Pages \(numbers) become one page again, showing the whole scan. Their text is kept and joined in order."),
+                String(localized: "Rejoin")
+            )
+        case .recognizeAgain:
+            return nil
+        case .restoreVisionText(let page):
+            return (
+                String(localized: "Restore Apple Vision Text on Page \(page.pageNumber)?"),
+                String(localized: "The page's current text will be replaced with Apple Vision's reading of it. Illustrations stay on the page."),
+                String(localized: "Restore")
+            )
         }
     }
 
-    var confirmLabel: String {
+    /// The command's name for Undo and Redo, where the operation can be undone (`NavigationState.registerTextReplacement`).
+    var undoActionName: String? {
         switch self {
-        case .rejoin: String(localized: "Rejoin")
-        case .recognizeAgain: String(localized: "Recognize Again")
-        case .restoreVisionText: String(localized: "Restore")
+        case .rejoin: nil
+        case .recognizeAgain: String(localized: "Recognize Text Again", comment: "Undo action name, as in “Undo Recognize Text Again”")
+        case .restoreVisionText: String(localized: "Restore Apple Vision Text", comment: "Undo action name, as in “Undo Restore Apple Vision Text”")
         }
     }
 
     var progressMessage: String {
         switch self {
         case .rejoin: String(localized: "Rejoining pages…")
-        case .recognizeAgain: String(localized: "Reading the page…")
+        case .recognizeAgain: String(localized: "Processing page…")
         case .restoreVisionText: String(localized: "Restoring text…")
         }
     }

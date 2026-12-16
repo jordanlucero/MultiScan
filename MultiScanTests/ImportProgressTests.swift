@@ -401,6 +401,53 @@ struct ImportActivityTests {
         #expect(second.resolved == server)
     }
 
+    @Test func aModelThatIsntRespondingIsOfferedAgainAfterTheOthers() throws {
+        var server = OCREngineConfiguration.default
+        server.kind = .modelServer
+        server.serverModelID = "gemma"
+        var otherModel = server
+        otherModel.serverModelID = "qwen"
+        let vision = OCREngineOption(title: "Apple Vision", configuration: .default)
+        // The server came back between the check and the listing: its model is still offered once, as Try Again, not twice.
+        let listedAgain = OCREngineOption(title: "gemma", configuration: server)
+        let other = OCREngineOption(title: "qwen", configuration: otherModel)
+
+        let request = ProjectImportPipeline.replacementRequest(for: server, among: [vision, listedAgain, other], catalog: nil)
+        #expect(request.options.map(\.title) == ["Apple Vision", "qwen"])
+        #expect(request.unresponsive?.configuration == server)
+        #expect(request.unresponsiveMessage(for: try #require(request.unresponsive)) == "gemma isn't responding. Choose a model for this import:")
+        // With nothing else on the server, Apple Vision is the one other model on offer.
+        #expect(ProjectImportPipeline.replacementRequest(for: server, among: [vision], catalog: nil).options.map(\.title) == ["Apple Vision"])
+
+        // The same model at another address is another model.
+        var elsewhere = server
+        elsewhere.serverBaseURL = URL(string: "http://192.168.1.20:1234")!
+        #expect(!elsewhere.isSameModel(as: server))
+        var otherOptions = server
+        otherOptions.transformerTimeout = 999
+        #expect(otherOptions.isSameModel(as: server))
+    }
+
+    @Test func aSecondAnswerReplacesTheChoiceForEveryProjectSharingIt() async {
+        var server = OCREngineConfiguration.default
+        server.kind = .modelServer
+        let choice = EngineChoice(configuration: server)
+        choice.replace(with: .default)
+        #expect(choice.resolved == .default)
+        #expect(await choice.value() == .default)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func onlyAnAbsentServerCountsAsNotResponding() async {
+        // Nothing listens on port 1: refused at once.
+        #expect(await !ModelServerAPI.isResponding(baseURL: URL(string: "http://127.0.0.1:1")!, timeout: 5))
+        #expect(ModelServerAPI.isNotResponding(URLError(.cannotConnectToHost)))
+        #expect(ModelServerAPI.isNotResponding(URLError(.cannotFindHost)))
+        // A slow server, or a request that was stopped, is not the question's business.
+        #expect(!ModelServerAPI.isNotResponding(URLError(.timedOut)))
+        #expect(!ModelServerAPI.isNotResponding(URLError(.cancelled)))
+    }
+
     @Test func theJournalRemembersHowAnImportWasBeingRead() {
         let defaults = Fixtures.defaults("ImportJournal")
         let first = UUID()

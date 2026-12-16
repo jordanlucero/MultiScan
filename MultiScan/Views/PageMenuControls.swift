@@ -170,7 +170,9 @@ struct SmartSeparateMenuItems: View {
     }
 }
 
-/// Reading a page's text again: Recognize Text Again… and, when a model wrote the current text, Restore Apple Vision Text….
+/// Reading a page's text again: Recognize Text Again and, when a model wrote the current text, Restore Apple Vision Text….
+///
+/// Recognize Text Again acts at once (the replaced text comes back with Undo), so its title has no ellipsis — except while choosing it leads to the "which model?" question (Settings ▸ OCR Engine ▸ Always ask which model to use, and no answer being remembered).
 struct PageRecognitionMenuItems: View {
     let page: Page?
     let actions: PageActions
@@ -180,7 +182,7 @@ struct PageRecognitionMenuItems: View {
 
         if let recognizeAgain = actions.recognizeAgain {
             Button { if let page { recognizeAgain(page) } } label: {
-                Label("Recognize Text Again…", systemImage: "text.viewfinder")
+                Label(OCREngineSettings.shared.asksForModelNow ? "Recognize Text Again…" : "Recognize Text Again", systemImage: "text.viewfinder")
             }
             .disabled(page == nil || isImporting)
         }
@@ -194,7 +196,7 @@ struct PageRecognitionMenuItems: View {
     }
 }
 
-/// The **Scan** submenu of a page's menus (context menu, iOS overflow menu): where the page came from — its file name, and what recognized its text when that wasn't Apple Vision — then Smart Separate's items and reading the text again. Everything here that replaces or merges page text is confirmed by the host before it acts.
+/// The **Scan** submenu of a page's menus (context menu, iOS overflow menu): where the page came from — its file name, and what recognized its text when that wasn't Apple Vision — then Smart Separate's items and reading the text again. What replaces or merges page text here is confirmed by the host before it acts — except Recognize Text Again, which can be undone instead.
 struct PageScanMenu: View {
     let page: Page
     let actions: PageActions

@@ -86,6 +86,72 @@ struct AppleIntelligenceTests {
         #expect(settings.canAskEachImport)
     }
 
+    @Test func aRememberedAnswerLastsUntilTheAppQuits() {
+        let defaults = Fixtures.defaults("ai-remember-\(UUID().uuidString)")
+        let settings = OCREngineSettings(defaults: defaults, appleIntelligenceAvailability: { true })
+        let options = [option(.vision), option(.appleIntelligence)]
+        #expect(settings.rememberedConfiguration(among: options) == nil)
+
+        // Remembered whether or not "Always ask" is on: the question can also be asked for (Option).
+        settings.rememberEngineChoice(options[1].configuration)
+        #expect(settings.rememberedConfiguration(among: options)?.kind == .appleIntelligence)
+
+        // The model isn't there any more (Apple Intelligence was switched off): the question is asked.
+        #expect(settings.rememberedConfiguration(among: [options[0]]) == nil)
+
+        // A later answer replaces it.
+        settings.rememberEngineChoice(options[0].configuration)
+        #expect(settings.rememberedConfiguration(among: options)?.kind == .vision)
+
+        // Nothing of it is stored: the next launch starts with nothing remembered.
+        #expect(OCREngineSettings(defaults: defaults, appleIntelligenceAvailability: { true }).rememberedEngineChoice == nil)
+
+        // Answered with the box unchecked: forgotten.
+        settings.forgetEngineChoice()
+        #expect(settings.rememberedEngineChoice == nil)
+    }
+
+    @Test func sayingOtherwiseInSettingsForgetsTheRememberedAnswer() {
+        let settings = OCREngineSettings(defaults: Fixtures.defaults("ai-remember-settings-\(UUID().uuidString)"), appleIntelligenceAvailability: { true })
+        let vision = option(.vision).configuration
+
+        // Choosing an engine there is a later word than the remembered one…
+        settings.rememberEngineChoice(vision)
+        settings.kind = .appleIntelligence
+        #expect(settings.rememberedEngineChoice == nil)
+
+        // …and so is turning the question on or off.
+        settings.rememberEngineChoice(vision)
+        settings.asksEachImport = true
+        #expect(settings.rememberedEngineChoice == nil)
+        settings.rememberEngineChoice(vision)
+        settings.asksEachImport = false
+        #expect(settings.rememberedEngineChoice == nil)
+    }
+
+    @Test func aRememberedServerModelIsThatModelOnThatServer() {
+        let settings = OCREngineSettings(defaults: Fixtures.defaults("ai-remember-server-\(UUID().uuidString)"), appleIntelligenceAvailability: { false })
+        settings.rememberEngineChoice(option(.modelServer, model: "a").configuration)
+
+        let offered = [option(.vision), option(.modelServer, model: "b"), option(.modelServer, model: "a")]
+        #expect(settings.rememberedConfiguration(among: offered)?.serverModelID == "a")
+        // Another server's model of the same name is another model.
+        var elsewhere = option(.modelServer, model: "a").configuration
+        elsewhere.serverBaseURL = URL(string: "http://192.168.1.20:1234")!
+        #expect(settings.rememberedConfiguration(among: [option(.vision), OCREngineOption(title: "a", configuration: elsewhere)]) == nil)
+    }
+
+    @Test func aCommandSaysWhetherItWillAsk() {
+        let settings = OCREngineSettings(defaults: Fixtures.defaults("ai-asks-now-\(UUID().uuidString)"), appleIntelligenceAvailability: { true })
+        #expect(!settings.asksForModelNow)
+        settings.asksEachImport = true
+        #expect(settings.asksForModelNow)
+        settings.rememberEngineChoice(option(.appleIntelligence).configuration)
+        #expect(!settings.asksForModelNow)
+        settings.forgetEngineChoice()
+        #expect(settings.asksForModelNow)
+    }
+
     private func option(_ kind: OCREngineKind, model: String = "") -> OCREngineOption {
         var configuration = OCREngineConfiguration.default
         configuration.kind = kind
@@ -93,15 +159,9 @@ struct AppleIntelligenceTests {
         return OCREngineOption(title: model.isEmpty ? kind.rawValue : model, configuration: configuration)
     }
 
-    @Test func theTwoStandardEnginesAreAnAlertAndAnythingMoreIsASheet() {
-        let standard = ProjectImportPipeline.EngineRequest(options: [option(.vision), option(.appleIntelligence)])
-        #expect(!standard.presentsSheet)
-        // A Core AI model on the device, or a server's models: the sheet, with every model and its options.
-        #expect(ProjectImportPipeline.EngineRequest(options: [option(.vision), option(.coreAI)]).presentsSheet)
+    @Test func theSheetOpensOnWhatSettingsWouldUse() {
         let server = ProjectImportPipeline.EngineRequest(options: [option(.vision), option(.appleIntelligence), option(.modelServer, model: "a"), option(.modelServer, model: "b")])
-        #expect(server.presentsSheet)
 
-        // The sheet opens on what Settings would use.
         #expect(server.preferredOption(kind: .modelServer, serverModelID: "b")?.configuration.serverModelID == "b")
         #expect(server.preferredOption(kind: .modelServer, serverModelID: "gone")?.configuration.serverModelID == "a")
         #expect(server.preferredOption(kind: .appleIntelligence, serverModelID: "b")?.configuration.kind == .appleIntelligence)

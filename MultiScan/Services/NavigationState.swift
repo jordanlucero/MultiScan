@@ -569,6 +569,76 @@ final class NavigationState {
     /// Drops this state's actions from the undo manager it registered them with. The manager is the window's: it outlives the review view and holds its targets unowned, so they must not outlive this object — call it when the project closes.
     func forgetUndo() {
         undoManager?.removeAllActions(withTarget: self)
+        for replacement in textReplacements {
+            undoManager?.removeAllActions(withTarget: replacement)
+        }
+        textReplacements.removeAll()
+    }
+
+    // MARK: - Replaced page text (undo)
+
+    // Recognize Text Again and Restore Apple Vision Text replace a page's text wholesale, without asking first; this is what lets the user take that back. The replacement is an action of the *window's* undo manager, like a rotation or a reorder — it can be any page's, not only the one in the editor — and undo and redo swap the page between the two readings (`PageRecognitionService.restore`, which returns what it replaced).
+    //
+    // On the Mac ⌘Z goes to the text editor's own undo manager while the editor has focus, and on iOS to the text view's while the keyboard is up; either would find nothing there. So the editor that shows the new text is also given the replacement as the first entry of its history (`PageTextController.historyOrigin`, set by `ReviewView`), which ends up here through `toggleFromEditor`.
+
+    /// The replacements registered with the undo manager. Kept here because the manager holds its targets unowned.
+    @ObservationIgnored private var textReplacements: [PageTextReplacement] = []
+
+    /// Called before a page's text is swapped by an undo or redo: the editor showing that page saves what it holds, so it is part of what the swap keeps for the way back.
+    @ObservationIgnored var pageTextWillBeSwapped: ((Page) -> Void)?
+    /// Called after: the editor showing that page has to start over from the stored text.
+    @ObservationIgnored var pageTextWasSwapped: ((Page, PageTextReplacement) -> Void)?
+
+    /// Makes the replacement of `page`'s text that just happened undoable: `previous` is what it replaced (what `PageRecognitionService.recognizeAgain` / `restoreVisionText` returned). `actionName` is the command, as the Edit menu will show it after "Undo".
+    @discardableResult
+    func registerTextReplacement(of page: Page, replacing previous: PageReading, actionName: String) -> PageTextReplacement {
+        let replacement = PageTextReplacement(pageID: page.persistentModelID, previous: previous, actionName: actionName, state: self)
+        registerUndo(of: replacement)
+        return replacement
+    }
+
+    /// Puts the replacement on the undo manager: on its undo stack normally, on its redo stack while it is undoing (and back).
+    private func registerUndo(of replacement: PageTextReplacement) {
+        guard let undoManager else { return }
+        // The manager holds its target unowned: whatever is registered with it is kept alive here (an editor can bring back a replacement that `forgetUndo` had let go of).
+        if !textReplacements.contains(where: { $0 === replacement }) { textReplacements.append(replacement) }
+        undoManager.registerUndo(withTarget: replacement) { replacement in
+            MainActor.assumeIsolated {
+                replacement.state?.swapFromUndoManager(replacement)
+            }
+        }
+        undoManager.setActionName(replacement.actionName)
+    }
+
+    /// Undo or redo, chosen with the window in focus.
+    private func swapFromUndoManager(_ replacement: PageTextReplacement) {
+        // A page deleted since: nothing to do, as for a rotation.
+        guard let page = page(of: replacement) else { return }
+        pageTextWillBeSwapped?(page)
+        swap(replacement, on: page)
+        registerUndo(of: replacement)
+        pageTextWasSwapped?(page, replacement)
+    }
+
+    /// Undo or redo, chosen in the text editor that shows the page (see `PageTextController.historyOrigin`). The editor saves before calling and reloads afterwards itself, keeping its history.
+    ///
+    /// The window's undo manager is kept honest rather than in step: its own entry for the replacement is taken out — it would otherwise offer to undo what has just been undone — and put back, as something to undo, when the replacement is in effect again.
+    /// - Returns: `false` when the page is gone and nothing was done.
+    func toggleFromEditor(_ replacement: PageTextReplacement) -> Bool {
+        guard let page = page(of: replacement) else { return false }
+        swap(replacement, on: page)
+        undoManager?.removeAllActions(withTarget: replacement)
+        if replacement.isInEffect { registerUndo(of: replacement) }
+        return true
+    }
+
+    private func swap(_ replacement: PageTextReplacement, on page: Page) {
+        replacement.other = PageRecognitionService.restore(replacement.other, to: page)
+        replacement.isInEffect.toggle()
+    }
+
+    private func page(of replacement: PageTextReplacement) -> Page? {
+        selectedDocument?.unwrappedPages.first { $0.persistentModelID == replacement.pageID && !$0.isDeleted }
     }
 
     /// Renumbers the document's pages to match `orderedPages` and puts each chapter mark on the page given in `chapterMarks` (every other page ends up unmarked), keeping the export cache and navigation state in sync. The current page stays selected by identity — the viewer keeps showing the same page at its new position, which also leaves the text editor attached so its undo stack survives the reorder. Registers an inverse action with `undoManager` so ⌘Z/⇧⌘Z walk the change — order *and* marks — back and forth.
@@ -764,5 +834,26 @@ final class NavigationState {
         shuffledOrder = originalOrder.shuffled()
         remapVisitHistory()
         pageOrderVersion += 1
+    }
+}
+
+// MARK: - Replaced page text
+
+/// One replacement of a page's text by a reading of its image (Recognize Text Again, Restore Apple Vision Text), as something undo and redo can go back and forth over. Made by `NavigationState.registerTextReplacement`, which is also what owns it.
+final class PageTextReplacement {
+    let pageID: PersistentIdentifier
+    /// The command's name, for "Undo …" / "Redo …".
+    let actionName: String
+    /// The reading that is **not** on the page right now: what the replacement took away while it is in effect, what it wrote while it is undone.
+    fileprivate var other: PageReading
+    /// Whether the page holds what the replacement wrote. `false` while it is undone.
+    fileprivate(set) var isInEffect = true
+    fileprivate weak var state: NavigationState?
+
+    fileprivate init(pageID: PersistentIdentifier, previous: PageReading, actionName: String, state: NavigationState) {
+        self.pageID = pageID
+        self.actionName = actionName
+        self.other = previous
+        self.state = state
     }
 }

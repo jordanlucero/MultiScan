@@ -135,6 +135,34 @@ nonisolated enum ModelServerAPI {
         return root.appending(path: "api/v1").appending(path: path)
     }
 
+    /// Whether anything answers at `baseURL` at all — asked once before an import sends its first page (`ProjectImportPipeline.respondingEngine`).
+    ///
+    /// `false` only when nothing is there to answer: the connection is refused (the server isn't running — LM Studio quit, or its server switched off) or the host can't be found. **Any** answer, an error status included, is a server that is there, and so is a request that times out: a slow server is the per-page deadline's business, not a reason to ask for another model.
+    static func isResponding(baseURL: URL, apiKey: String? = nil, timeout: TimeInterval = 10) async -> Bool {
+        var request = URLRequest(url: ModelServerTranscriber.endpoint("models", base: baseURL))
+        request.timeoutInterval = timeout
+        authorize(&request, apiKey: apiKey)
+        do {
+            // The response's head is the answer; the body isn't needed.
+            _ = try await ModelServerTranscriber.session.bytes(for: request)
+            return true
+        } catch let error as URLError {
+            return !isNotResponding(error)
+        } catch {
+            return true
+        }
+    }
+
+    /// The connection failures that mean no server is there — not a timeout, not a cancelled request.
+    static func isNotResponding(_ error: URLError) -> Bool {
+        switch error.code {
+        case .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed, .notConnectedToInternet:
+            true
+        default:
+            false
+        }
+    }
+
     /// The server's models. LM Studio's API is asked first; a server that doesn't have it is asked for the plain OpenAI list.
     static func catalog(baseURL: URL, apiKey: String? = nil, timeout: TimeInterval = 10) async throws -> ModelServerCatalog {
         var request = URLRequest(url: nativeEndpoint("models", base: baseURL))

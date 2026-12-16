@@ -2,7 +2,7 @@
 
 MultiScan provides a dedicated frontend to VisionKit that makes it easy to digitize your multi-page physical documents into text. MultiScan is built to let you review VisionKit output on a page-by-page basis, search content within pages, and feed documents into the system Accessibility Reader (⌘⎋). 
 
-Built with Swift 6, SwiftUI (with targeted usage of AppKit and UIKit), SwiftData, and VisionKit.
+Built upon Swift 6, SwiftUI (with targeted usage of AppKit and UIKit), SwiftData, VisionKit, Apple Foundation Models, and App Intents.
 
 <img width="3352" height="2217" alt="MultiScan running with a project open on an iMac" src="https://github.com/user-attachments/assets/d0e1cb25-168a-4d55-8947-620cad5f78b8" />
 <br></br>

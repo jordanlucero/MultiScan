@@ -266,13 +266,13 @@ struct MultiScanCommands: Commands {
             Button("Previous Page") {
                 navigationState?.previousPage()
             }
-            .keyboardShortcut("[", modifiers: [])
+            .keyboardShortcut("[", modifiers: [.command])
             .disabled(navigationState?.hasPrevious != true)
 
             Button("Next Page") {
                 navigationState?.nextPage()
             }
-            .keyboardShortcut("]", modifiers: [])
+            .keyboardShortcut("]", modifiers: [.command])
             .disabled(navigationState?.hasNext != true)
 
             Divider()

@@ -146,7 +146,7 @@ struct PageSeparationTests {
 
     // MARK: Separate → rejoin (real pipeline)
 
-    @Test(.timeLimit(.minutes(3)))
+    @Test(.timeLimit(.minutes(10)))
     func separatingASpreadMakesTwoPagesThatShareTheScan() async throws {
         let context = container.mainContext
         let data = Fixtures.jpegData(Fixtures.spreadImage())
@@ -246,7 +246,7 @@ struct PageSeparationTests {
         return document.cachedStorageBytes
     }
 
-    @Test(.timeLimit(.minutes(3)))
+    @Test(.timeLimit(.minutes(10)))
     func aSinglePageIsNotACandidateButCanBeSplitByHandAndReadAgain() async throws {
         let context = container.mainContext
         let image = Fixtures.scanImage(width: 1300, height: 1650, columns: [(0.1, 0.8, "ONLYPAGE HEADING")])

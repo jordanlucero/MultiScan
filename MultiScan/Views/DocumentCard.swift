@@ -43,6 +43,11 @@ struct DocumentCard: View {
     // Export panel state
     @State private var showingExportPanel = false
 
+    #if os(iOS)
+    /// Home's record of the rename in progress (see `HomeRenameTracker`). Optional because the card is also shown where nobody provides one (previews); without it a tap simply opens, as before.
+    @Environment(HomeRenameTracker.self) private var renameTracker: HomeRenameTracker?
+    #endif
+
     // Delete confirmation state
     @State private var showingDeleteConfirmation = false
 
@@ -97,9 +102,16 @@ struct DocumentCard: View {
             isHovered = hovering
         }
         #if os(iOS)
-        // Touch: single tap opens the project
+        // Touch: single tap opens the project — unless a project is being renamed (this one or any other), in which case the tap only ends that rename, the way a tap outside a text field puts the keyboard away. Otherwise a tap meant to dismiss the keyboard opened whatever card happened to be under the finger, and the name being typed was lost.
+        //
+        // ⚠️ RENAME TAP-AWAY (iOS only — see `HomeRenameTracker`). The tracker is read here, inside the action, and deliberately not in `body`: starting or ending a rename then doesn't re-evaluate every card on Home.
+        // Taps inside the name field itself don't arrive here: the field's own text interaction takes them (checked in the simulator), so placing the cursor doesn't end the rename. If a future SwiftUI changes that, this is the line that would start ending renames on every tap in the field.
         .onTapGesture {
-            openProject()
+            if let renameTracker, renameTracker.renamingProject != nil {
+                renameTracker.endRename()
+            } else {
+                openProject()
+            }
         }
         #else
         // Mac: double-click opens (single click selects/focuses)
@@ -369,6 +381,11 @@ struct DocumentCardName: View {
 
     @Environment(\.modelContext) private var modelContext
 
+    #if os(iOS)
+    /// See `HomeRenameTracker`. `nil` where nobody provides one (previews) — the field then behaves as it always did.
+    @Environment(HomeRenameTracker.self) private var renameTracker: HomeRenameTracker?
+    #endif
+
     /// Local to this view so each keystroke invalidates only the name field.
     @State private var editedName: String = ""
 
@@ -382,8 +399,27 @@ struct DocumentCardName: View {
                 .font(.headline)
                 .focused($isFieldFocused)
                 .onSubmit { commitRename() }
+                // Focus leaving the field ends the rename and keeps what was typed, as in Finder and Files: clicking another card or the search field, Tab, the iPad keyboard's dismiss key, scrolling the grid on iOS. Escape (which ends editing first) is the one way out that discards the name — hence the `isEditing` check.
+                .onChange(of: isFieldFocused) { _, isFocused in
+                    if !isFocused, isEditing { commitRename() }
+                }
             #if os(macOS)
                 .onExitCommand { isEditing = false }
+            #endif
+            #if os(iOS)
+                // ⚠️ RENAME TAP-AWAY (iOS only). This card tells Home it is the one being renamed, so a tap on another card or on the grid's empty space ends this rename instead of opening a project — and Home ends it by clearing `renamingProject`, which this sees here. The value is read only while the field exists, i.e. only by the card being renamed.
+                // Ending goes through `commitRename()` — the same as Return or focus leaving the field: what was typed is kept. `commitRename` sets `isEditing` to false first thing it can, so the focus handler above (which runs when the field goes away) finds `isEditing` false and doesn't commit a second time.
+                .onChange(of: renameTracker?.renamingProject) { _, renaming in
+                    if isEditing, renaming != document.persistentModelID { commitRename() }
+                }
+                .onAppear { renameTracker?.renamingProject = document.persistentModelID }
+                // Released by whatever ended the rename (Return, Escape, focus, a tap elsewhere, the project being opened). Only if it is still ours: when another card's rename started this one's end, the tracker already names that card and must keep doing so.
+                // (In a lazy grid `onDisappear` also fires when a card scrolls out of view — but scrolling dismisses the keyboard first, which has already ended the rename.)
+                .onDisappear {
+                    if renameTracker?.renamingProject == document.persistentModelID {
+                        renameTracker?.renamingProject = nil
+                    }
+                }
             #endif
                 .onAppear {
                     editedName = document.name
@@ -442,7 +478,8 @@ struct DocumentCardName: View {
 
     private func commitRename() {
         let trimmed = editedName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
+        // An unchanged name is not a rename: ending the field by tapping away (or Return) without typing anything must not bump `lastModified` — which moves the project up Home's order and sends a change through iCloud — or take the automatic-title flag away.
+        if !trimmed.isEmpty, trimmed != document.name {
             document.name = trimmed
             // The name is the user's now; an automatic title still on its way must not replace it (`ProjectTitleSuggester` checks the name, this keeps the flag honest).
             document.isAutoTitled = false
@@ -453,6 +490,34 @@ struct DocumentCardName: View {
         isEditing = false
     }
 }
+
+// MARK: - Rename tap-away (iOS)
+
+#if os(iOS)
+/// ⚠️ RENAME TAP-AWAY — iOS and iPadOS only; the Mac doesn't have it (a click there moves focus, which ends the rename by itself, and a single click never opened a project anyway).
+///
+/// SwiftUI has no "a tap outside this field ends editing" behavior, and on iOS a tap doesn't move focus — so while a project's name was being edited on Home, a tap meant to put the keyboard away opened whichever project was under the finger (losing the name being typed), and a tap on empty space did nothing. This is the app's own answer, in three parts:
+/// 1. `DocumentCardName` records here which project is being renamed while its field exists, and ends its rename (keeping what was typed) when `renamingProject` stops naming it.
+/// 2. `DocumentCard`'s tap ends a rename in progress *instead of* opening its project.
+/// 3. `DocumentsGrid` ends the rename on a tap anywhere else in the grid — the empty space around and below the cards, under the bars, past the last row.
+///
+/// What is deliberately *not* covered: the buttons in the navigation bar and the toolbar (they keep working — and focusing the search field moves focus, which ends the rename on its own), and the suggestion capsules (choosing one is how a rename *ends* with that name). VoiceOver's activate action on a card still opens it.
+///
+/// Only the card being renamed observes `renamingProject` in a view body; the cards' and the grid's tap actions read it when they run. Keep it that way: every card on Home re-evaluating whenever a rename starts or ends would be wasted work.
+///
+/// If this ever misbehaves, it comes out cleanly: delete this type, the two `#if os(iOS)` blocks marked RENAME TAP-AWAY in `DocumentCard.swift` (going back to a plain `.onTapGesture { openProject() }`), and the marked lines in `DocumentsGrid`.
+@Observable
+final class HomeRenameTracker {
+    /// The project whose name is being edited on Home, if one is.
+    var renamingProject: PersistentIdentifier?
+
+    /// Ends the rename in progress. The card being renamed sees `renamingProject` change and commits what was typed.
+    /// Writes only when there is a rename to end: the grid calls this on *every* tap on its empty space, and an `@Observable` property notifies its observers on every assignment, even of the same value.
+    func endRename() {
+        if renamingProject != nil { renamingProject = nil }
+    }
+}
+#endif
 
 // MARK: - Emoji/Icon Button
 

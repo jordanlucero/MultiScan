@@ -4,7 +4,7 @@
 //
 //  The settings surface on every platform. macOS presents `SettingsView` in a custom `Window` scene (see the workaround note below); iOS/iPadOS present `SettingsSheetView` from the Home screen's gear button. Both host the same panes.
 //
-//  Panes: Import & Storage (import options, intelligence toggles, iCloud), Viewer, and OCR Engine — Fast (Apple Vision) or Quality (Apple Intelligence) for everyone, and below that, in DEBUG builds only, the other engines (an on-device Core AI model, a model server).
+//  Panes: Import & Storage (import options, intelligence toggles, iCloud), Editor, and OCR Engine — Fast (Apple Vision) or Quality (Apple Intelligence) for everyone, and below that, in DEBUG builds only, the other engines (an on-device Core AI model, a model server).
 //
 //  DEBUG builds also show, beside each Apple Intelligence feature, that feature's Debug section — the model in use, its prompt, and how the request is run: reading a page in the OCR Engine pane (`EngineRuntimeOptions.swift`), the automatic title and the name suggestions under the "Automatically title projects" toggle (`IntelligenceDebugSections.swift`).
 //
@@ -127,13 +127,13 @@ struct ImportAndStorageSettingsView: View {
     }
 }
 
-struct ViewerSettingsView: View {
+struct EditorSettingsView: View {
     @AppStorage(DefaultsKey.viewerBackground) private var viewerBackground = ViewerBackground.system.rawValue
     private let navigationSettings = NavigationSettings.shared
 
     var body: some View {
         Form {
-            Section("Viewer") {
+            Section("Editor") {
                 Picker("Background", selection: $viewerBackground) {
                     ForEach(ViewerBackground.allCases, id: \.rawValue) { option in
                         Text(option.label).tag(option.rawValue)
@@ -644,7 +644,7 @@ private struct CloudKitDebugSection: View {
 
 enum SettingsPane: String, CaseIterable, Identifiable {
     case importAndStorage
-    case viewer
+    case editor
     case ocrEngine
 
     var id: String { rawValue }
@@ -652,7 +652,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
     var displayName: String {
         switch self {
         case .importAndStorage: String(localized: "Import and Storage")
-        case .viewer: String(localized: "Viewer")
+        case .editor: String(localized: "Editor")
         case .ocrEngine: String(localized: "OCR Engine")
         }
     }
@@ -660,7 +660,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .importAndStorage: "square.and.arrow.down"
-        case .viewer: "eye"
+        case .editor: "eye"
         case .ocrEngine: "text.viewfinder"
         }
     }
@@ -687,8 +687,8 @@ struct SettingsView: View {
             switch selectedPane.wrappedValue {
             case .importAndStorage:
                 ImportAndStorageSettingsView()
-            case .viewer:
-                ViewerSettingsView()
+            case .editor:
+                EditorSettingsView()
             case .ocrEngine:
                 OCREngineSettingsView()
             }
@@ -744,11 +744,11 @@ struct SettingsSheetView: View {
                 }
 
                 NavigationLink {
-                    ViewerSettingsView()
-                        .navigationTitle("Viewer")
+                    EditorSettingsView()
+                        .navigationTitle("Editor")
                         .navigationBarTitleDisplayMode(.inline)
                 } label: {
-                    Label("Viewer", systemImage: "eye")
+                    Label("Editor", systemImage: "eye")
                 }
 
                 NavigationLink {

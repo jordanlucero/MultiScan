@@ -135,6 +135,51 @@ struct EditorViewLifetimeTests {
         controller.editorViewWillGoAway(first.textView)
         #expect(controller.textView === second.textView)
     }
+
+    @Test func theEditorsHistoryStartsWithTheReadingThatPutItsTextThere() async throws {
+        let document = Fixtures.makeProject(texts: ["typed by hand"], in: container.mainContext)
+        let page = Fixtures.sortedPages(of: document)[0]
+        let state = NavigationState(settings: NavigationSettings(defaults: Fixtures.defaults("editor-origin-\(UUID().uuidString)")))
+        state.setupNavigation(for: document)
+
+        // The page's text is replaced by a reading (Apple Vision's, put back), and the editor is built on the result — what `ReviewView` does.
+        page.visionTranscript = "vision reading"
+        let replaced = try await PageRecognitionService.restoreVisionText(page)
+        let replacement = state.registerTextReplacement(of: page, replacing: replaced, actionName: "Recognize Text Again")
+        let controller = PageTextController(page: page)
+        controller.historyOrigin = PageTextController.HistoryOrigin(actionName: replacement.actionName) {
+            state.toggleFromEditor(replacement)
+        }
+        let editor = PageTextView.makeScrollable(editable: true)
+        controller.attach(editor.textView)
+
+        // ⌘Z in the editor right after reading the page again finds something to undo.
+        let history = controller.editorUndoManager
+        #expect(history.canUndo)
+        #expect(history.undoActionName == "Recognize Text Again")
+
+        // Typed into the new text, not saved yet — then undone all the way back.
+        type("TYPED ", into: editor.textView, of: controller)
+        history.undo()
+        #expect(page.plainText == "typed by hand")
+        #expect(editor.textView.string == "typed by hand")
+        #expect(!history.canUndo)
+
+        // The way forward is in the same history, and brings back what was there — the typing included.
+        #expect(history.redoActionName == "Recognize Text Again")
+        history.redo()
+        #expect(page.plainText == "TYPED vision reading")
+        #expect(editor.textView.string == "TYPED vision reading")
+        #expect(history.canUndo)
+
+        // Undone, and the panel goes away and comes back: the earlier text, with nothing to say it was ever otherwise.
+        history.undo()
+        controller.editorViewWillGoAway(editor.textView)
+        let later = PageTextView.makeScrollable(editable: true)
+        controller.attach(later.textView)
+        #expect(later.textView.string == "typed by hand")
+        #expect(!history.canUndo)
+    }
 }
 #endif
 

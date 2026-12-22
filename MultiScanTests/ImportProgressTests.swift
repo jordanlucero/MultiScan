@@ -292,6 +292,86 @@ struct IncrementalImportTests {
         #expect(pages.allSatisfy { $0.recognitionState == .recognized })
         #expect(TextExportCacheService.loadFreshCache(from: document)?.pages.count == 3)
     }
+
+    @Test("Imported with “Don’t Recognize Text”, pages have no text — and what Apple Vision read is on them all the same")
+    func pagesImportedWithoutTextKeepWhatVisionRead() async throws {
+        var withoutText = OCREngineConfiguration.default
+        withoutText.skipsText = true
+
+        let uuid = try await pipeline.createProject(
+            named: "No text \(UUID().uuidString.prefix(8))",
+            images: [(data: Self.textScan("UNREAD FIRST"), fileName: "a.jpg"), (data: Self.textScan("UNREAD SECOND"), fileName: "b.jpg")],
+            engine: EngineChoice(configuration: withoutText)
+        )
+        let document = try #require(ProjectMaintenance.document(uuid: uuid, context: context))
+        defer {
+            context.delete(document)
+            try? context.save()
+        }
+
+        let pages = Fixtures.sortedPages(of: document)
+        #expect(pages.count == 2)
+        // Every page is in the project, read, and empty: "No Text", not "Not Recognized Yet".
+        #expect(pages.allSatisfy { $0.recognitionState == .empty })
+        #expect(pages.allSatisfy { $0.plainText.isEmpty })
+        #expect(pages.allSatisfy { $0.ocrEngine == OCREngineKind.noTextProvenance })
+        // Apple Vision ran as in any import.
+        #expect(pages.allSatisfy { $0.visionLayoutData != nil })
+        #expect(pages[0].visionTranscript?.contains("UNREAD FIRST") == true)
+        #expect(pages[1].visionTranscript?.contains("UNREAD SECOND") == true)
+
+        // So its text is one command away.
+        #expect(PageRecognitionService.textCameFromModel(pages[0]))
+        try await PageRecognitionService.restoreVisionText(pages[0])
+        #expect(pages[0].plainText.contains("UNREAD FIRST"))
+        #expect(pages[0].recognitionState == .recognized)
+        #expect(pages[1].plainText.isEmpty)
+    }
+
+    @Test("Asked with Option held, the answer decides Smart Separate for the import — whatever Settings says", arguments: [true, false])
+    func theAnswerDecidesSmartSeparateForTheImport(separates: Bool) async throws {
+        let settings = OCREngineSettings.shared
+        let wasEnabled = settings.smartSeparateEnabled
+        settings.smartSeparateEnabled = !separates
+        defer { settings.smartSeparateEnabled = wasEnabled }
+
+        let name = "Asked about separating \(UUID().uuidString.prefix(8))"
+        var layoutsWhenAnswered: Int?
+
+        // Stands in for the sheet: answered once both scans are in the project, and a moment later — time in which an import that didn't wait would have read a layout.
+        let engine = EngineChoice(decidesSmartSeparate: true, asking: {
+            for _ in 0..<500 {
+                if let document = try? project(named: name), document.unwrappedPages.count == 2 { break }
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            try? await Task.sleep(for: .milliseconds(400))
+            layoutsWhenAnswered = (try? project(named: name))?.unwrappedPages.filter { $0.visionLayoutData != nil }.count
+            var answer = OCREngineConfiguration.default
+            answer.smartSeparateEnabled = separates
+            return answer
+        })
+
+        let uuid = try await pipeline.createProject(
+            named: name,
+            images: [
+                (data: Fixtures.jpegData(Fixtures.spreadImage()), fileName: "spread.jpg"),
+                (data: Self.textScan("AFTERWARD"), fileName: "single.jpg"),
+            ],
+            engine: engine
+        )
+        let document = try #require(ProjectMaintenance.document(uuid: uuid, context: context))
+        defer {
+            context.delete(document)
+            try? context.save()
+        }
+
+        // Separating is part of reading a layout: none was read before the answer.
+        #expect(layoutsWhenAnswered == 0)
+        let pages = Fixtures.sortedPages(of: document)
+        #expect(pages.map(\.splitPosition) == (separates ? [1, 2, 0] : [0, 0]))
+        #expect(document.unwrappedSharedScans.count == (separates ? 1 : 0))
+        #expect(pages.allSatisfy { $0.recognitionState == .recognized })
+    }
 }
 
 @Suite("Import activity")
@@ -435,6 +515,59 @@ struct ImportActivityTests {
         choice.replace(with: .default)
         #expect(choice.resolved == .default)
         #expect(await choice.value() == .default)
+    }
+
+    @Test func aSecondAnswerKeepsWhatWasSaidAboutSmartSeparate() async {
+        var answer = OCREngineConfiguration.default
+        answer.kind = .modelServer
+        answer.smartSeparateEnabled = true
+        let choice = EngineChoice(decidesSmartSeparate: true, asking: { answer })
+        #expect(await choice.value().smartSeparateEnabled)
+
+        // The server didn't respond and another model was chosen: the same import, still separating.
+        choice.replace(with: .default)
+        #expect(choice.resolved?.kind == .vision)
+        #expect(choice.resolved?.smartSeparateEnabled == true)
+        // An engine that was simply decided doesn't decide Smart Separate.
+        #expect(!EngineChoice(configuration: .default).decidesSmartSeparate)
+    }
+
+    @Test func anImportWithoutTextIsNotAModelAndStaysWithoutTextWhenResumed() throws {
+        var withoutText = OCREngineConfiguration.default
+        withoutText.skipsText = true
+        // Not Apple Vision as far as a remembered answer is concerned, and nothing a transformer is asked for.
+        #expect(!withoutText.isSameModel(as: .default))
+        #expect(!withoutText.usesTransformer)
+
+        let defaults = Fixtures.defaults("ImportJournal-withoutText")
+        let project = UUID()
+        ImportJournal.set(ImportJournal.Entry(configuration: .default, smartSeparate: false, optimize: false, isNewProject: true, placeholderName: nil), for: project, in: defaults)
+        #expect(ImportJournal.load(from: defaults)[project]?.skipsText == nil)
+
+        // The answer arrives after the import began, as answers do.
+        ImportJournal.updateEngine(withoutText, for: project, in: defaults)
+        ImportJournal.updateSmartSeparate(true, for: project, in: defaults)
+        let entry = try #require(ImportJournal.load(from: defaults)[project])
+        #expect(entry.skipsText == true)
+        #expect(entry.smartSeparate)
+
+        // Resumed on a device whose setting is Quality: still without text.
+        let settings = OCREngineSettings(defaults: Fixtures.defaults("ImportJournal-withoutText-settings"), appleIntelligenceAvailability: { true })
+        let resumed = ImportJournal.configuration(for: entry, settings: settings)
+        #expect(resumed.skipsText)
+        #expect(resumed.kind == .vision)
+        #expect(resumed.smartSeparateEnabled)
+
+        // An entry from before the field existed is an ordinary import.
+        let older = #"{"engineKind":"vision","serverBaseURL":"http://localhost:1234","serverModelID":"","smartSeparate":false,"optimize":false,"isNewProject":true}"#
+        let decoded = try JSONDecoder().decode(ImportJournal.Entry.self, from: Data(older.utf8))
+        #expect(!ImportJournal.configuration(for: decoded, settings: settings).skipsText)
+
+        // And the option itself: last in the list, built on Apple Vision whatever the engine in Settings.
+        let option = settings.withoutTextOption()
+        #expect(option.configuration.skipsText && option.configuration.kind == .vision)
+        #expect(settings.configuration(choosing: option).skipsText)
+        #expect(!settings.configuration.skipsText)
     }
 
     @Test(.timeLimit(.minutes(1)))

@@ -32,13 +32,15 @@ extension FocusedValues {
     @Entry var showDeletePageConfirmation: Binding<Bool>?
     @Entry var showArtworkCapture: Binding<Bool>?
     @Entry var showDigest: Binding<Bool>?
-    @Entry var showChapterEditor: Binding<Bool>?
     @Entry var showPageNumbering: Binding<Bool>?
     /// iOS only: the Progress popover. (On the Mac progress has a window of its own, which the command opens directly.)
     @Entry var showProgress: Binding<Bool>?
 
     /// What the focused review view can do for a page: Smart Separate (page or project), rejoin, read the text again (Edit and File menus).
     @Entry var pageActions: PageActions?
+
+    /// Home's selection of projects and what the menu bar can do with it (select all, export, combine, delete). Set while Home is the window in front; `nil` in a project.
+    @Entry var homeSelection: HomeSelectionCommands?
 }
 
 // MARK: - App Entry Point
@@ -52,7 +54,7 @@ struct MultiScanApp: App {
 
     init() {
         // Build the container first so the load-state check sees the real outcome.
-        // The SwiftData + CloudKit setup, schema initialization, and versioning are documented in AppModelContainer / SchemaVersioning and CLAUDE.md.
+        // The SwiftData + CloudKit setup, schema initialization, and versioning are documented in AppModelContainer and SchemaVersioning.
         _ = AppModelContainer.shared
         _recoveryState = State(initialValue: Self.initialRecoveryState())
 

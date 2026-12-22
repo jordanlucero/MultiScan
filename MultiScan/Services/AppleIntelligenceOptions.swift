@@ -11,7 +11,7 @@
 //  | Name suggestions while renaming | `ProjectTitleSuggester.titleSuggestions` | the section after that one |
 //
 //  ## Which model
-//  A device has exactly one system model and an app can't choose it: **AFM 3 Core Advanced** (about 20 billion parameters, 8K context) on newer hardware, **AFM 3 Core** (3 billion, 4–8K) on the rest. `AppleIntelligence.modelName` is its name; the Debug sections show it, and in Debug builds the "which model?" question names it. The same prompt can read well on one and badly on the other, so every measurement recorded in this project says which model it was made with.
+//  A device has exactly one system model and an app can't choose it: **AFM 3 Core Advanced** (about 20 billion parameters, 8K context) on Macs with M3 or later, iPads with M4 or later, iPhone Air, iPhone 17 Pro, iPhone 18 Pro and iPhone Duo; **AFM 3 Core** (3 billion, 4–8K) on the rest. `AppleIntelligence.modelName` is its name; the Debug sections show it, and in Debug builds the "which model?" question names it. The same prompt can read well on one and badly on the other, so every measurement recorded in this project says which model it was made with.
 //
 //  ## Runtime options (a Debug feature)
 //  `AppleIntelligenceOptions` is what the system lets an app say about a request: how the next token is chosen, temperature, a limit on the answer, guardrails, and how hard to think where the model can. Each feature has its own copy, edited in its Debug section; **a Release build always runs with the feature's standard options** whatever is stored.

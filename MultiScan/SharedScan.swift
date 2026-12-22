@@ -10,6 +10,8 @@
 //  - it can run at import or any time afterwards (`PageSeparationService`);
 //  - a spread costs the same storage whether or not it is separated.
 //
+//  The first version stored two cropped copies instead. A wrong split couldn't be undone, separating after the import would have destroyed the original, and each half was a lossy re-encode.
+//
 //  A page that was never separated keeps its image in `Page.imageData` and has no `SharedScan`. `Page.imageSource` hides the difference from every reader (viewer, capture overlay, exports).
 //
 //  ## Lifetime

@@ -7,7 +7,7 @@
 //  - `IndexedEntity`: donated to the Spotlight semantic index by `SpotlightIndexer`.
 //  - `Transferable`: exports the whole project as RTF (file/data) or plain text, fetched lazily through `ProjectStore` — the entity itself carries only metadata.
 //
-//  `id` is the CloudKit-synced `Document.uuid`, so it is already stable across devices and launches.
+//  `id` is the CloudKit-synced `Document.uuid`, so it is already stable across devices and launches. `SyncableEntity` asks for nothing beyond that; what it offers is pairing an entity's local id with a stable one (`SyncableEntityIdentifier`). Don't adopt the pair: it has nothing to add here, and it would change the id's serialized form, which breaks saved shortcuts and the Spotlight manifest.
 //
 //  Isolation: main-actor isolated struct (project default) with `nonisolated` on the members the framework calls synchronously — see the note in `PageEntity` for why the wrapped properties are read through `_name.wrappedValue` there.
 //

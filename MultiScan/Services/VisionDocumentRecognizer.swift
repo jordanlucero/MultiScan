@@ -20,6 +20,12 @@
 //
 //  Bands are horizontal only: a line of text never straddles a horizontal cut for long (the overlap covers it), whereas a vertical cut would slice every line in two.
 //
+//  ## Where a line is, exactly
+//  A line keeps its **four corners** (`NormalizedQuad`) as well as the upright box around them. On a scan the two say the same; on a page photographed at an angle the box around a line takes in parts of the lines above and below it, and only the corners say where the line itself is — which is what the Line Guide lays itself over. Layouts stored before the corners were kept simply have none (`Line.quad == nil`).
+//
+//  ## Reading a page again, for its lines (`recognizeLines`)
+//  The Line Guide looks a page over once more when what it is looking for isn't in the stored layout (and for a page that has none): more and narrower bands, and **the bands' reading of a line is taken over the whole image's** — the same line is several times larger in a band, and what the whole pass garbled, or ran together with the line under it, a band reads properly. The result is a list of lines and nothing else: it is not stored, and the import's own reading (`recognize`) is unchanged by it.
+//
 import Foundation
 import CoreGraphics
 import ImageIO
@@ -80,15 +86,87 @@ nonisolated struct NormalizedBox: Codable, Sendable, Equatable, Hashable {
     }
 }
 
+/// The four corners of a line of text (0…1, upper-left origin), named the way the text reads: `topLeft` is where the line begins, at the top of its letters — wherever on the page that is. On a page photographed at an angle the corners keep the slant a box could only stand around; turned with the page (`rotated(clockwise:)`), they keep the direction the text runs in. Scalars, like `NormalizedBox`, so the plist encoding is stable across platforms.
+nonisolated struct NormalizedQuad: Codable, Sendable, Equatable, Hashable {
+    var topLeftX: Double
+    var topLeftY: Double
+    var topRightX: Double
+    var topRightY: Double
+    var bottomRightX: Double
+    var bottomRightY: Double
+    var bottomLeftX: Double
+    var bottomLeftY: Double
+
+    var topLeft: CGPoint { CGPoint(x: topLeftX, y: topLeftY) }
+    var topRight: CGPoint { CGPoint(x: topRightX, y: topRightY) }
+    var bottomRight: CGPoint { CGPoint(x: bottomRightX, y: bottomRightY) }
+    var bottomLeft: CGPoint { CGPoint(x: bottomLeftX, y: bottomLeftY) }
+
+    /// The corners in reading order: top left, top right, bottom right, bottom left.
+    var corners: [CGPoint] { [topLeft, topRight, bottomRight, bottomLeft] }
+
+    init(topLeft: CGPoint, topRight: CGPoint, bottomRight: CGPoint, bottomLeft: CGPoint) {
+        topLeftX = topLeft.x; topLeftY = topLeft.y
+        topRightX = topRight.x; topRightY = topRight.y
+        bottomRightX = bottomRight.x; bottomRightY = bottomRight.y
+        bottomLeftX = bottomLeft.x; bottomLeftY = bottomLeft.y
+    }
+
+    /// The corners of an upright box: a line of which nothing more is known.
+    init(_ box: NormalizedBox) {
+        self.init(
+            topLeft: CGPoint(x: box.minX, y: box.minY), topRight: CGPoint(x: box.maxX, y: box.minY),
+            bottomRight: CGPoint(x: box.maxX, y: box.maxY), bottomLeft: CGPoint(x: box.minX, y: box.maxY)
+        )
+    }
+
+    /// Converts Vision's corners (lower-left origin) to upper-left origin.
+    init(flippingVision topLeft: CGPoint, _ topRight: CGPoint, _ bottomRight: CGPoint, _ bottomLeft: CGPoint) {
+        func flipped(_ point: CGPoint) -> CGPoint { CGPoint(x: point.x, y: 1 - point.y) }
+        self.init(topLeft: flipped(topLeft), topRight: flipped(topRight), bottomRight: flipped(bottomRight), bottomLeft: flipped(bottomLeft))
+    }
+
+    /// The upright box around the corners.
+    var boundingBox: NormalizedBox {
+        let xs = corners.map(\.x), ys = corners.map(\.y)
+        let minX = xs.min() ?? 0, minY = ys.min() ?? 0
+        return NormalizedBox(x: minX, y: minY, width: (xs.max() ?? 0) - minX, height: (ys.max() ?? 0) - minY)
+    }
+
+    /// Every corner put through `transform`, keeping its name.
+    func mapped(_ transform: (CGPoint) -> CGPoint) -> NormalizedQuad {
+        NormalizedQuad(topLeft: transform(topLeft), topRight: transform(topRight), bottomRight: transform(bottomRight), bottomLeft: transform(bottomLeft))
+    }
+
+    /// Where the corners end up when their image is turned clockwise by `degrees` (a multiple of 90). The names go with the text: a line that read left to right reads top to bottom on a page turned a quarter clockwise, and its `topLeft` is then at the top *right*.
+    func rotated(clockwise degrees: Int) -> NormalizedQuad {
+        switch ((degrees % 360) + 360) % 360 {
+        case 90: mapped { CGPoint(x: 1 - $0.y, y: $0.x) }
+        case 180: mapped { CGPoint(x: 1 - $0.x, y: 1 - $0.y) }
+        case 270: mapped { CGPoint(x: $0.y, y: 1 - $0.x) }
+        default: self
+        }
+    }
+
+    /// The corners of a line found in a horizontal band of an image, on the image itself.
+    func placed(inBand region: NormalizedBox) -> NormalizedQuad {
+        mapped { CGPoint(x: region.x + $0.x * region.width, y: region.y + $0.y * region.height) }
+    }
+}
+
 /// Everything MultiScan keeps from a `RecognizeDocumentsRequest` pass over one page image. Persisted on `Page.visionLayoutData` as a binary plist.
 nonisolated struct VisionDocumentLayout: Codable, Sendable, Equatable {
     /// Bump when the structure changes; `decode` returns nil for other versions so callers fall back gracefully (the layout is derived data and can be regenerated by re-running Vision on the page image).
     static let currentVersion = 1
 
-    /// One recognized line: Vision's top transcript candidate and its box.
+    /// One recognized line: Vision's top transcript candidate, its box, and — in layouts written since they were kept — its four corners (see `NormalizedQuad`). Optional, so layouts stored before decode unchanged; `corners` is the one to read.
     struct Line: Codable, Sendable, Equatable {
         var text: String
         var box: NormalizedBox
+        var quad: NormalizedQuad? = nil
+
+        /// The line's corners: Vision's own, or those of its box where they weren't kept.
+        var corners: NormalizedQuad { quad ?? NormalizedQuad(box) }
     }
 
     /// A paragraph: Vision's grouping of lines that read together (one column, one block). `box` is the union of the lines.
@@ -193,9 +271,13 @@ nonisolated enum VisionDocumentRecognizer {
 
         let regions = detailBands(forImageWidth: upright.width, height: upright.height)
         async let wholePass = recognizeSinglePass(upright, orientation: .up)
+        let bands = await readBands(regions, of: upright)
+        return merging(whole: try await wholePass, bands: bands)
+    }
 
-        // A band that fails only costs its own contribution; the whole-image pass decides whether the page fails.
-        let bands = await withTaskGroup(of: (NormalizedBox, VisionDocumentLayout)?.self) { group -> [(region: NormalizedBox, layout: VisionDocumentLayout)] in
+    /// One pass over each of `regions` of an upright image, side by side, top band first. A band that fails only costs its own contribution; the whole-image pass decides whether the page fails.
+    private static func readBands(_ regions: [NormalizedBox], of upright: CGImage) async -> [(region: NormalizedBox, layout: VisionDocumentLayout)] {
+        await withTaskGroup(of: (NormalizedBox, VisionDocumentLayout)?.self) { group -> [(region: NormalizedBox, layout: VisionDocumentLayout)] in
             for region in regions {
                 group.addTask {
                     guard let crop = PlatformImage.cropped(upright, to: region.cgRect),
@@ -209,8 +291,80 @@ nonisolated enum VisionDocumentRecognizer {
             }
             return results.sorted { $0.region.y < $1.region.y }
         }
+    }
 
-        return merging(whole: try await wholePass, bands: bands)
+    // MARK: Lines, at the highest fidelity
+
+    /// The lines of an upright, page-sized bitmap, read as closely as Vision will: the whole image and the narrow bands of `fineBands`, with a band's reading of a line taken over the whole image's (see the file header). For the Line Guide, which has to find a line by its words; nothing here is stored.
+    static func recognizeLines(_ upright: CGImage) async throws -> [VisionDocumentLayout.Line] {
+        let regions = fineBands(forImageWidth: upright.width, height: upright.height)
+        async let wholePass = recognizeSinglePass(upright, orientation: .up)
+        let bands = await readBands(regions, of: upright)
+        return mergingLines(whole: try await wholePass, bands: bands)
+    }
+
+    /// The bands of the closer reading: five for a portrait page, three for a landscape one, each overlapping its neighbors by more than the tallest line that is still body text. Empty for small images.
+    static func fineBands(forImageWidth width: Int, height: Int) -> [NormalizedBox] {
+        guard height >= minimumHeightForDetailPass else { return [] }
+        let spans: [(start: Double, end: Double)] = height >= width
+            ? [(0, 0.28), (0.18, 0.46), (0.36, 0.64), (0.54, 0.82), (0.72, 1)]
+            : [(0, 0.42), (0.29, 0.71), (0.58, 1)]
+        return spans.map { NormalizedBox(x: 0, y: $0.start, width: 1, height: $0.end - $0.start) }
+    }
+
+    /// The lines of a page from a whole-image pass and its bands, **the bands first**: every line a band read whole (not one its cut went through), once, in the bands' order from the top; then the whole pass's lines that no band has anything for — a heading too tall for a band, most of all. Pure; unit-tested.
+    ///
+    /// The other way round from `merging(whole:bands:)`, which keeps the whole pass's reading and only fills its gaps: that one makes the stored layout, where the whole pass's paragraphs and transcript are the page's structure. Here only the lines matter, and a band reads them better.
+    ///
+    /// Two readings are **the same line when the middle of one lies within the corners of the other** (`isSameLine`) — not when their boxes overlap. On a page photographed at an angle the upright boxes of neighboring lines lie over one another by more than half, and told apart by their boxes every second line was thrown out as a repeat of the one above it (seen on a page turned by 3°: 9 of 13 lines).
+    static func mergingLines(whole: VisionDocumentLayout, bands: [(region: NormalizedBox, layout: VisionDocumentLayout)]) -> [VisionDocumentLayout.Line] {
+        var lines: [VisionDocumentLayout.Line] = []
+        for band in bands {
+            let region = band.region
+            for line in band.layout.allLines {
+                // Cut through by the band's edge? By the line's own height — the box around a slanted line is far taller than the line.
+                let corners = line.corners
+                let height = ((corners.bottomLeft.y - corners.topLeft.y) + (corners.bottomRight.y - corners.topRight.y)) / 2
+                let margin = abs(height) * 0.25
+                if region.minY > 0.0001, line.box.minY < margin { continue }
+                if region.maxY < 0.9999, line.box.maxY > 1 - margin { continue }
+                let placed = VisionDocumentLayout.Line(
+                    text: line.text,
+                    box: NormalizedBox(x: line.box.x, y: region.y + line.box.y * region.height, width: line.box.width, height: line.box.height * region.height),
+                    quad: corners.placed(inBand: region)
+                )
+                // The band above saw the same line, in the part the two share.
+                if lines.contains(where: { isSameLine($0, placed) }) { continue }
+                lines.append(placed)
+            }
+        }
+        for line in whole.allLines where !lines.contains(where: { isSameLine($0, line) }) {
+            // Where it is on the page: before the first line that begins below its middle.
+            let index = lines.firstIndex { $0.box.minY > line.box.midY } ?? lines.count
+            lines.insert(line, at: index)
+        }
+        return lines
+    }
+
+    /// Whether two readings are of one line of the page: the middle of either lies within the corners of the other. (One reading may be the line whole and the other a part of it, or two lines run together and one of them.) Not whether their boxes overlap: on a page turned by 3° the upright boxes of neighboring lines overlap by more than half, and every second line was thrown out as a repeat (9 of 13 read).
+    static func isSameLine(_ a: VisionDocumentLayout.Line, _ b: VisionDocumentLayout.Line) -> Bool {
+        let cornersA = a.corners.corners, cornersB = b.corners.corners
+        func middle(_ corners: [CGPoint]) -> CGPoint {
+            CGPoint(x: corners.map(\.x).reduce(0, +) / 4, y: corners.map(\.y).reduce(0, +) / 4)
+        }
+        return contains(cornersA, middle(cornersB)) || contains(cornersB, middle(cornersA))
+    }
+
+    /// Whether `point` is inside the four-cornered shape `corners` (given in order round it).
+    private static func contains(_ corners: [CGPoint], _ point: CGPoint) -> Bool {
+        var sign: CGFloat = 0
+        for index in corners.indices {
+            let a = corners[index], b = corners[(index + 1) % corners.count]
+            let cross = (b.x - a.x) * (point.y - a.y) - (b.y - a.y) * (point.x - a.x)
+            if cross == 0 { continue }
+            if sign == 0 { sign = cross } else if (sign > 0) != (cross > 0) { return false }
+        }
+        return true
     }
 
     // MARK: Detail bands
@@ -256,7 +410,7 @@ nonisolated enum VisionDocumentRecognizer {
                     if structuredRegions.contains(where: { $0.cgRect.contains(CGPoint(x: box.midX, y: box.midY)) }) { continue }
                     if knownLines.contains(where: { overlapShare($0, box) > 0.25 }) { continue }
                     knownLines.append(box)
-                    newLines.append(VisionDocumentLayout.Line(text: line.text, box: box))
+                    newLines.append(VisionDocumentLayout.Line(text: line.text, box: box, quad: line.quad?.placed(inBand: region)))
                 }
                 guard !newLines.isEmpty, let union = NormalizedBox.union(of: newLines.map(\.box)) else { continue }
                 recovered.append(VisionDocumentLayout.Paragraph(text: newLines.map(\.text).joined(separator: "\n"), box: union, lines: newLines))
@@ -368,7 +522,8 @@ nonisolated enum VisionDocumentRecognizer {
             let lines: [VisionDocumentLayout.Line] = paragraph.lines.map { line in
                 VisionDocumentLayout.Line(
                     text: line.transcript,
-                    box: NormalizedBox(flippingVision: line.boundingRegion.boundingBox.cgRect)
+                    box: NormalizedBox(flippingVision: line.boundingRegion.boundingBox.cgRect),
+                    quad: NormalizedQuad(flippingVision: line.topLeft.cgPoint, line.topRight.cgPoint, line.bottomRight.cgPoint, line.bottomLeft.cgPoint)
                 )
             }
             return VisionDocumentLayout.Paragraph(

@@ -42,6 +42,11 @@ enum InlineAttachmentViewProviders {
     /// Layout constants shared by both providers.
     nonisolated static let maximumWidth: CGFloat = 420
     nonisolated static let verticalPadding: CGFloat = 6
+
+    /// How tall an illustration's box is at a given width: the picture's proportions, plus the padding above and below it.
+    nonisolated static func height(forWidth width: CGFloat, aspectRatio: CGFloat) -> CGFloat {
+        width / max(aspectRatio, 0.05) + verticalPadding
+    }
 }
 
 // MARK: - Capture store
@@ -123,7 +128,7 @@ final class CaptureImageStore {
         }
     }
 
-    /// One at a time on purpose: image decodes block their thread, and a batch fanned out across the pool has stopped the app before (see "Blocking image work" in CLAUDE.md).
+    /// One at a time on purpose: image decodes block their thread, and a batch fanned out across the pool has stopped the app before (see `ThumbnailCache.decode` and `OCRService.thumbnails`).
     @concurrent
     private static func decodeImages(_ items: [(UUID, Data?)]) async -> [UUID: CGImage] {
         var result: [UUID: CGImage] = [:]
@@ -163,8 +168,7 @@ private nonisolated func inlineAttachmentBounds(aspectRatio: CGFloat, proposedLi
     // Fill the line (minus a little breathing room), capped, and never wider than the container.
     let available = max(proposedLineFragment.width - 8, 40)
     let width = min(available, maximumWidth)
-    let height = width / max(aspectRatio, 0.05)
-    return CGRect(x: 0, y: 0, width: width, height: height + InlineAttachmentViewProviders.verticalPadding)
+    return CGRect(x: 0, y: 0, width: width, height: InlineAttachmentViewProviders.height(forWidth: width, aspectRatio: aspectRatio))
 }
 
 // The providers are `nonisolated` because `NSTextAttachmentViewProvider` is; TextKit 2 calls them during layout on the main thread, so the bodies that touch views or the store assume main-actor isolation.
@@ -286,6 +290,11 @@ final class CaptureAttachmentView: NSView {
         badge.sizeToFit()
         setAccessibilityLabel(info.caption ?? String(localized: "Illustration", comment: "Accessibility label for an inline capture"))
         setAccessibilityValue(info.isDraft ? String(localized: "Draft") : nil)
+        // A recapture can give the picture another shape. The attachment's box follows this view's bounds (`tracksTextAttachmentViewBounds`), so the view takes the new proportions itself; `PageTextController.captureDidChange` then has the line laid out again. (It takes both — see there.)
+        let height = InlineAttachmentViewProviders.height(forWidth: bounds.width, aspectRatio: info.aspectRatio)
+        if bounds.width > 0, abs(height - bounds.height) > 0.5 {
+            setFrameSize(NSSize(width: bounds.width, height: height))
+        }
         needsLayout = true
     }
 
@@ -449,6 +458,11 @@ final class CaptureAttachmentView: UIView {
         accessibilityLabel = info.caption ?? String(localized: "Illustration", comment: "Accessibility label for an inline capture")
         accessibilityValue = info.isDraft ? String(localized: "Draft") : nil
         menuButton.menu = makeMenu(isDraft: info.isDraft)
+        // A recapture can give the picture another shape — see the macOS view: the attachment's box follows this view's bounds, so the view takes the new proportions itself.
+        let height = InlineAttachmentViewProviders.height(forWidth: bounds.width, aspectRatio: info.aspectRatio)
+        if bounds.width > 0, abs(height - bounds.height) > 0.5 {
+            bounds.size.height = height
+        }
         setNeedsLayout()
     }
 

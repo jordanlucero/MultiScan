@@ -6,7 +6,7 @@
 //
 //  Two shapes of drop arrive:
 //  - **A file URL** (Finder, and anything else that drags real files): used where it is. This is the only shape that can carry a file MultiScan can't import, which is how the "unsupported file" alert learns about it.
-//  - **File contents with no URL** (Files and Photos on iPadOS, an image dragged out of another app): the provider hands over a temporary file that exists only until its completion handler returns, so it is copied into a directory of our own first. `Loaded.cleanUp()` removes that directory once the import is done.
+//  - **File contents with no URL** (Files and Photos on iPadOS, an image dragged out of another app): the provider hands over a temporary file that exists only until its completion handler returns, so it is copied into a directory of our own first. `Loaded.cleanUp()` removes that directory once the import is done. ⚠️ Not yet tried on an iPad itself.
 //
 //  `nonisolated`: the providers call back on their own queues. Under approachable concurrency the async functions still run on their caller's actor, so the (non-Sendable) providers never change isolation.
 //

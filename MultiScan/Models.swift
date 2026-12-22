@@ -51,6 +51,8 @@ nonisolated final class Page {
 
     /// Stable, device-independent identity used by App Intents, Spotlight, and `SyncableEntity`.
     /// Optional on purpose: a non-optional `UUID()` default can stamp the *same* value onto every pre-existing row during lightweight migration. `ProjectMaintenance.backfill` assigns missing values.
+    ///
+    /// Its written form is a promise to things outside the app: saved shortcuts and the Spotlight manifest store it. So neither the type nor the value of an existing row may ever change.
     var uuid: UUID?
 
     /// Plain-text mirror of `richTextData`, kept in sync by the `attributedText` setter (and `init`).
@@ -65,7 +67,7 @@ nonisolated final class Page {
     /// When `plainText` was last derived from `richTextData`. `nil` or older than `lastModified` means the mirror is stale (e.g., written by a build without this column) and is re-derived on backfill.
     var plainTextUpdatedAt: Date?
 
-    // MARK: - 2.0 additive fields (no SwiftData schema-version bump needed — see CLAUDE.md "Storage additions")
+    // MARK: - 2.0 additive fields (no SwiftData schema-version bump needed — see the bump rules in `SchemaVersioning.swift`)
 
     /// Structured Vision result for this page's image: paragraphs, lines, tables, and their normalized regions, encoded as a `VisionDocumentLayout` (binary plist).
     ///
@@ -75,7 +77,7 @@ nonisolated final class Page {
 
     /// Vision's plain transcript of this page's image (`DocumentObservation.Container.Text.transcript`), stored even when another engine wrote `richTextData`, so both results survive side by side. `nil` for legacy rows and for pages created before 2.0.
     ///
-    /// **Encrypted in CloudKit**, like `plainText` and for the same reason: it is a complete, readable copy of the page's text in an ordinary record field. CloudKit accepts encryption only on a field that is new to the schema — this one is, as long as schema 3 has not been promoted (a development environment that already has a plain `CD_visionTranscript` must be reset before `-initializeCloudKitSchema` runs again). No `#Index` on it, ever.
+    /// **Encrypted in CloudKit**, like `plainText` and for the same reason: it is a complete, readable copy of the page's text in an ordinary record field. CloudKit accepts encryption only on a field that is new to the schema — this one is, as long as schema 3 has not been promoted (a development environment that already has a plain `CD_visionTranscript` must be reset before `-initializeCloudKitSchema` runs again). No `#Index` on it, ever. Fields that shipped with 1.x (`Document.name`, `originalFileName`, `thumbnailData`, `boundingBoxesData`) can never be converted.
     @Attribute(.allowsCloudEncryption)
     var visionTranscript: String?
 
@@ -83,7 +85,7 @@ nonisolated final class Page {
     var ocrEngine: String?
 
     /// Non-nil when this page begins a chapter / section / part. The value is the heading shown in the thumbnail sidebar, the page grid, the Digest, and exports.
-    /// Set by hand (page context menu ▸ Mark Chapter Start…). Reordering treats chapters as containers, so the mark can move to another page — see `ChapterSections`.
+    /// Set by hand (page context menu ▸ Mark Chapter Start). Reordering treats chapters as containers, so the mark can move to another page — see `ChapterSections`.
     var sectionTitle: String?
 
     /// `true` when `sectionTitle` was assigned by automatic chapter detection rather than by the user. Detection is on hold (see `ChapterDetector.swift`), so nothing sets or reads this today; it stays in the schema for marks earlier builds made and for the feature's return.
@@ -319,7 +321,7 @@ nonisolated final class Document {
     @Attribute(.externalStorage)
     var textExportCache: Data?
 
-    /// Stable, device-independent identity (see `Page.uuid` for why this is optional).
+    /// Stable, device-independent identity (see `Page.uuid` for why this is optional, and why it must never change).
     var uuid: UUID?
 
     /// Last local edit to the project itself or any of its pages (rename, emoji, page text).
@@ -360,7 +362,7 @@ nonisolated final class Document {
         pages ?? []
     }
 
-    /// The project's pages for a caller that only needs their small columns — page number, review mark, dates, identity, file name, split position, chapter title — and none of what makes a page row heavy.
+    /// The project's pages for a caller that only needs their small columns — page number, review mark, dates, identity, file name, split position, chapter title, recognition state — and none of what makes a page row heavy.
     ///
     /// ⚠️ **Walking `pages` loads every page's whole row**, and a row holds the page's thumbnail and both plain transcripts inline (only the scan and the rich text are external files). Measured on a 3,000-page library: about 150 MB to read one integer per page. Home's cards, the launch-time integrity pass, the uuid backfill, and the Spotlight fingerprints all did exactly that, for every project.
     ///
@@ -369,7 +371,7 @@ nonisolated final class Document {
         guard let modelContext else { return unwrappedPages }
         let id = persistentModelID
         var descriptor = FetchDescriptor<Page>(predicate: #Predicate { $0.document?.persistentModelID == id })
-        descriptor.propertiesToFetch = [\.pageNumber, \.isDone, \.lastModified, \.uuid, \.plainTextUpdatedAt, \.originalFileName, \.splitPosition, \.sectionTitle]
+        descriptor.propertiesToFetch = [\.pageNumber, \.isDone, \.lastModified, \.uuid, \.plainTextUpdatedAt, \.originalFileName, \.splitPosition, \.sectionTitle, \.recognitionStateRaw]
         let loaded = try? modelContext.fetch(descriptor)
         return withExtendedLifetime(loaded) { unwrappedPages }
     }

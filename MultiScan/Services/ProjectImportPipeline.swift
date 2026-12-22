@@ -9,7 +9,7 @@
 //  ## An import is visible from its first moment
 //  The project and **all of its pages exist before anything has been read**: each page is inserted with its image and `recognitionState == .pending`, then read in order. Home's card shows the page count and a rising fill; the project can be opened while it is still importing, pages that are done can be reviewed and edited, and the ones still waiting show their image with a spinner. Pages are saved as they are read, so an import that is interrupted (the app quits) is picked up again at the next launch (`resumeInterruptedImports`, from `ImportJournal` in UserDefaults — local on purpose, so a device that merely *receives* a half-imported project over iCloud never starts reading it).
 //
-//  Per page, two stages (`OCRService`): **layout** (Vision, always — and Smart Separate's decision, which can turn one page into two) and **text** (Vision's transcript, or a transformer model's). They are separate because the engine may not be known yet: with "Always ask which model to use" on, the question (`engineRequest`) is asked the moment an import is queued (`makeEngineChoice`) — not when its turn comes, which for an addition waiting behind another import can be much later — and the import never waits for the answer to start: the project is put in place and Vision reads the layout; the model reads each page when the answer arrives.
+//  Per page, two stages (`OCRService`): **layout** (Vision, always — and Smart Separate's decision, which can turn one page into two) and **text** (Vision's transcript, or a transformer model's). They are separate because the engine may not be known yet: with "Always ask which model to use" on, the question (`engineRequest`) is asked the moment an import is queued (`makeEngineChoice`) — not when its turn comes, which for an addition waiting behind another import can be much later — and the import never waits for the answer to start: the project is put in place and Vision reads the layout; the model reads each page when the answer arrives. **One exception:** an import started with Option held asks about itself as well — Smart Separate for this import, and "Don’t Recognize Text" (`EngineRequest.offersImportOptions`). Separating is decided while a layout is read, so that import's layouts wait for the answer too (`EngineChoice.decidesSmartSeparate`); its pages still go in meanwhile. With "Don’t Recognize Text" (`OCREngineConfiguration.skipsText`) the layout stage runs as always and the text stage writes nothing: the pages end `empty`.
 //
 //  What is going on is published per project as an `ImportActivity` (`activity(for:)`): which page is being read, which are queued, how far along it is, and with which engine. While a project has one, its page structure is the pipeline's to change — `NavigationState` refuses reorders and deletions (`isStructureLocked`).
 //
@@ -110,6 +110,11 @@ final class ProjectImportPipeline {
         var unresponsive: OCREngineOption?
         /// Whether the question can be turned down (`chooseEngine`: Recognize Text Again): closing the sheet then means "don't" — where an import, which is already under way, goes on without an answer (`askForEngine`).
         var allowsCancel = false
+        /// Set when an import asks because Option was held as it was started (`askForEngine`): "Don’t Recognize Text", the last entry of the sheet's list (`OCREngineConfiguration.skipsText`). Not one of `options`. With it the question is about the import as well as the model — see `offersImportOptions`.
+        var withoutText: OCREngineOption?
+
+        /// Whether the sheet also asks about the import itself: a Smart Separate switch for this import alone, beside "Don’t Recognize Text" in the list. Only for an import started with Option held — not when the question comes up by itself, and never for Recognize Text Again.
+        var offersImportOptions: Bool { withoutText != nil }
 
         static func == (lhs: EngineRequest, rhs: EngineRequest) -> Bool { lhs.id == rhs.id }
     }
@@ -202,6 +207,8 @@ final class ProjectImportPipeline {
     /// The question is asked when Settings says so ("Always ask which model to use"), unless an answer is being remembered (the sheet's "Remember until MultiScan quits") and its model is still there — and **whenever the user asks for it** (`asksForModel`: they held Option while starting the import, `ModelQuestionKey`), remembered answer or not, "Always ask" or not.
     ///
     /// **The question is asked by this call**, so call it when the user queues the import and only once it is known that there is something to import. Several imports queued one after another each get their question right away, one at a time in the order they were queued (`askForEngine`), instead of each asking when the import before it ends.
+    ///
+    /// **Asked for (`asksForModel`), the question is about this import too**: its sheet has a Smart Separate switch and "Don’t Recognize Text" (`EngineRequest.offersImportOptions`), so it is asked even when Apple Vision is the only model, and the import's layouts wait for the answer (`EngineChoice.decidesSmartSeparate`).
     /// - Parameters:
     ///   - subject: what the question is about, for the one caller whose question doesn't appear where the import was started (the share sheet).
     ///   - asksForModel: ask even where nothing would be asked.
@@ -216,7 +223,7 @@ final class ProjectImportPipeline {
         guard asksForModel || settings.shouldAskEachImport || settings.rememberedEngineChoice != nil else {
             return EngineChoice(configuration: settings.configuration)
         }
-        return EngineChoice { [weak self] in
+        return EngineChoice(decidesSmartSeparate: asksForModel) { [weak self] in
             await self?.askForEngine(subject: subject, asksForModel: asksForModel) ?? settings.configuration
         }
     }
@@ -245,14 +252,17 @@ final class ProjectImportPipeline {
     /// Finds out what there is to choose from and asks — unless the answer is already known (`standingAnswer`). One question at a time, so an import queued while the question is up for another is covered by that one's answer when it is remembered.
     private func askForEngine(subject: String?, asksForModel: Bool) async -> OCREngineConfiguration {
         await inTurn {
-            switch await self.standingAnswer(asksForModel: asksForModel) {
+            // Asked for with Option held, there is always something to ask: the import's own options are in the sheet.
+            switch await self.standingAnswer(asksForModel: asksForModel, alwaysAsks: asksForModel) {
             case .known(let configuration): return configuration
             case .ask(let options, let catalog):
                 let settings = OCREngineSettings.shared
-                // No answer (the sheet was closed): what the import would have used had nothing been asked — the remembered model, or the engine in Settings; and Apple Vision, the first option, where it had to ask.
+                // No answer (the sheet was closed): what the import would have used had nothing been asked — the remembered model, or the engine in Settings; and Apple Vision, the first option, where it had to ask. Smart Separate is then what Settings says, as in all of these.
                 let unanswered = settings.rememberedConfiguration(among: options)
                     ?? (settings.shouldAskEachImport ? options[0].configuration : settings.configuration)
-                return await self.answer(to: EngineRequest(options: options, catalog: catalog, subject: subject)) ?? unanswered
+                var request = EngineRequest(options: options, catalog: catalog, subject: subject)
+                if asksForModel { request.withoutText = settings.withoutTextOption() }
+                return await self.answer(to: request) ?? unanswered
             }
         }
     }
@@ -264,12 +274,12 @@ final class ProjectImportPipeline {
         case ask(options: [OCREngineOption], catalog: ModelServerCatalog?)
     }
 
-    /// What there is to choose from right now, and whether it has to be asked about: not when a remembered answer's model is still among the options (unless the user asked to be asked), and not when Apple Vision is all there is.
-    private func standingAnswer(asksForModel: Bool) async -> StandingAnswer {
+    /// What there is to choose from right now, and whether it has to be asked about: not when a remembered answer's model is still among the options (unless the user asked to be asked), and not when Apple Vision is all there is (unless the question is about more than the model: `alwaysAsks`).
+    private func standingAnswer(asksForModel: Bool, alwaysAsks: Bool = false) async -> StandingAnswer {
         let settings = OCREngineSettings.shared
         let (options, catalog) = await settings.engineChoices()
         if !asksForModel, let remembered = settings.rememberedConfiguration(among: options) { return .known(remembered) }
-        guard options.count > 1 else { return .known(options.first?.configuration ?? settings.configuration) }
+        guard options.count > 1 || (alwaysAsks && !options.isEmpty) else { return .known(options.first?.configuration ?? settings.configuration) }
         return .ask(options: options, catalog: catalog)
     }
 
@@ -317,7 +327,9 @@ final class ProjectImportPipeline {
     /// - Parameter remembering: the sheet's "Remember until MultiScan quits" box as it stood when the model was chosen. Checked, the answer stands for every later question until the app quits; unchecked, anything remembered before is forgotten.
     func answerEngineRequest(with configuration: OCREngineConfiguration, remembering: Bool) {
         guard engineRequest != nil else { return }
-        if remembering {
+        if configuration.skipsText {
+            // "Don’t Recognize Text" is about the one import: never remembered — every later import would arrive without text, with nothing to say why — and what is remembered stays as it is.
+        } else if remembering {
             OCREngineSettings.shared.rememberEngineChoice(configuration)
         } else {
             OCREngineSettings.shared.forgetEngineChoice()
@@ -1048,7 +1060,8 @@ final class ProjectImportPipeline {
         let document: Document
         let activity: ImportActivity
         let engine: EngineChoice
-        let smartSeparate: Bool
+        /// What Settings said when the job started — or, for an import whose question decides it (`EngineChoice.decidesSmartSeparate`), the answer, set before the first layout is read.
+        var smartSeparate: Bool
         let optimize: Bool
         /// Whether this session's activity entry was created by it (and so is removed with it).
         let isNewProject: Bool
@@ -1187,6 +1200,18 @@ final class ProjectImportPipeline {
     private func read(_ session: ReadingSession) async throws {
         session.activity.phase = .reading
         var awaitingText: [Page] = []
+
+        // Asked with Option held, the question also says whether this import separates two-page scans — and separating is part of reading a layout. So here the layouts wait for the answer as well; the pages are in the project by now.
+        if session.engine.decidesSmartSeparate {
+            let answer = await session.engine.value()
+            // The wait doesn't end when the job is cancelled (the project was deleted while the question was up).
+            try Task.checkCancellation()
+            guard session.document.modelContext != nil, !session.document.isDeleted else { throw CancellationError() }
+            session.smartSeparate = answer.smartSeparateEnabled
+            if let uuid = session.document.uuid, !AppModelContainer.isHostingTestsOrCanvas {
+                ImportJournal.updateSmartSeparate(answer.smartSeparateEnabled, for: uuid)
+            }
+        }
 
         var index = 0
         while index < session.pages.count {
@@ -1342,7 +1367,16 @@ final class ProjectImportPipeline {
         session.activity.currentPageID = page.persistentModelID
 
         let recognized: RecognizedPage
-        if session.transcriber == nil || !configuration.usesTransformer {
+        if configuration.skipsText {
+            // "Don’t Recognize Text": the page gets none. What Apple Vision read in stage 1 stays on it — the layout and the transcript — so the page has what any imported page has, and Restore Apple Vision Text can still put the transcript in.
+            recognized = RecognizedPage(
+                text: "",
+                richTextData: nil,
+                visionLayoutData: page.visionLayoutData,
+                visionTranscript: page.visionTranscript ?? "",
+                ocrEngine: OCREngineKind.noTextProvenance
+            )
+        } else if session.transcriber == nil || !configuration.usesTransformer {
             // Apple Vision is the engine: its transcript is already on the page.
             let transcript = page.visionTranscript ?? ""
             recognized = RecognizedPage(

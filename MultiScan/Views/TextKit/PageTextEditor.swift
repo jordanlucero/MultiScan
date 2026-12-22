@@ -58,6 +58,11 @@ struct PageTextEditor: NSViewRepresentable {
             controller?.textDidChange()
         }
 
+        /// The insertion point or the selection moved: what follows the place being edited (the Line Guide) is told.
+        func textViewDidChangeSelection(_ notification: Notification) {
+            controller?.selectionDidChange()
+        }
+
         /// Per-editor undo manager — see the file comment.
         func undoManager(for view: NSTextView) -> UndoManager? {
             controller?.editorUndoManager
@@ -102,6 +107,11 @@ struct PageTextEditor: UIViewRepresentable {
 
         func textViewDidChange(_ textView: UITextView) {
             controller?.textDidChange()
+        }
+
+        /// The insertion point or the selection moved: what follows the place being edited (the Line Guide) is told.
+        func textViewDidChangeSelection(_ textView: UITextView) {
+            controller?.selectionDidChange()
         }
     }
 }

@@ -385,6 +385,55 @@ nonisolated struct PageLabels: Sendable, Equatable {
     }
 }
 
+nonisolated extension PageLabels {
+    /// Several pages named together, for a sentence: "10", "3–7 and 12", "vii–ix and 4", "import 9" — each page by what it is called on screen, consecutive pages as a range.
+    ///
+    /// A page the numbering leaves out goes by its place in the project and says so ("import 9"), so that it can't be read as a printed number. Past `maximumRuns` runs the rest are counted ("1, 3, 5, and 37 more").
+    /// - Parameter pageNumbers: project page numbers, in any order.
+    func rangeDescription(ofPages pageNumbers: [Int], maximumRuns: Int = 4) -> String {
+        /// What keeps two neighboring pages in one run: the same kind of name.
+        enum Kind: Equatable { case plain, printedDigits, printedOther, unnumbered }
+        struct Run { var kind: Kind; var first: Int; var last: Int }
+
+        func kind(of number: Int) -> Kind {
+            switch self[number] {
+            case .plain: .plain
+            case .printed(let label, _, _): Int(label) != nil ? .printedDigits : .printedOther
+            case .unnumbered: .unnumbered
+            }
+        }
+        func name(of number: Int) -> String {
+            self[number].printedLabel ?? String(number)
+        }
+
+        var runs: [Run] = []
+        for number in Set(pageNumbers).sorted() {
+            let kind = kind(of: number)
+            if let last = runs.last, last.kind == kind, last.last == number - 1 {
+                runs[runs.count - 1].last = number
+            } else {
+                runs.append(Run(kind: kind, first: number, last: number))
+            }
+        }
+
+        func text(of run: Run) -> String {
+            let range = run.first == run.last ? name(of: run.first) : "\(name(of: run.first))–\(name(of: run.last))"
+            return run.kind == .unnumbered
+                ? String(localized: "import \(range)", comment: "Names pages by their place in the import rather than a printed number, inside a list of pages: “pages vii–ix and import 12”")
+                : range
+        }
+
+        var parts = runs.prefix(maximumRuns).map(text)
+        if runs.count > maximumRuns {
+            // One run fewer than there is room for, and the rest as a count.
+            parts = runs.prefix(maximumRuns - 1).map(text)
+            let remaining = runs.dropFirst(maximumRuns - 1).reduce(0) { $0 + $1.last - $1.first + 1 }
+            parts.append(String(localized: "\(remaining) more", comment: "Closes a list of page numbers that is too long to give in full: “pages 1, 3, 5, and 37 more”"))
+        }
+        return parts.formatted(.list(type: .and))
+    }
+}
+
 nonisolated enum PageNumbering {
 
     /// The largest value a range may start at. No book is numbered anywhere near it; it exists because labels are computed by counting up from the start value, and a start value near `Int.max` (nineteen digits typed into "Set Printed Page Number…") overflowed there — a trap every time the project's page list was drawn, stored in the plan and synced to every device.

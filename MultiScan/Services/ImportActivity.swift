@@ -4,7 +4,7 @@
 //
 //  The pieces of an import that live outside the pipeline's own bookkeeping:
 //  - `ImportActivity` — what is happening in one project right now, for the views that show it (Home's card, the Import Status view, the spinners beside page labels, the text panel of a page that is waiting).
-//  - `EngineChoice` — which engine reads the pages of one user action, possibly not known yet (the user is asked as soon as the import is queued).
+//  - `EngineChoice` — which engine reads the pages of one user action, possibly not known yet (the user is asked as soon as the import is queued). Asked with Option held, the same answer says whether this import uses Smart Separate, and may be "Don’t Recognize Text".
 //  - `ImportJournal` — the imports this device started and hasn't finished, so they can be resumed.
 //
 //  `ProjectImportPipeline` is the only writer of an activity; views read it. It is a class of its own, rather than fields on the pipeline, so that a page being read invalidates the views of *that* project and nothing else.
@@ -115,13 +115,18 @@ final class EngineChoice {
 
     private var task: Task<OCREngineConfiguration, Never>?
 
+    /// The answer also says whether *this import* separates two-page scans (`OCREngineConfiguration.smartSeparateEnabled` of the answer): the question was asked because Option was held, and its sheet has a Smart Separate switch for the import (`ProjectImportPipeline.EngineRequest.withoutText`). Separating is part of reading a page's layout, so such an import's layouts wait for the answer as well as its text (`ProjectImportPipeline.read`); the pages still go into the project meanwhile. Everywhere else Smart Separate is what Settings says when the job starts.
+    let decidesSmartSeparate: Bool
+
     /// An engine that is already decided.
     init(configuration: OCREngineConfiguration) {
         resolved = configuration
+        decidesSmartSeparate = false
     }
 
     /// An engine the user is asked for. `ask` runs once, starting now.
-    init(asking ask: @escaping () async -> OCREngineConfiguration) {
+    init(decidesSmartSeparate: Bool = false, asking ask: @escaping () async -> OCREngineConfiguration) {
+        self.decidesSmartSeparate = decidesSmartSeparate
         task = Task {
             let configuration = await ask()
             self.resolved = configuration
@@ -131,6 +136,9 @@ final class EngineChoice {
 
     /// A second answer, after the first turned out not to work (a model server that isn't responding — `ProjectImportPipeline.respondingEngine`). Every import that shares this choice uses it from here on, so a selection that makes several projects is asked once, not once per project.
     func replace(with configuration: OCREngineConfiguration) {
+        var configuration = configuration
+        // Another model, the same import: what was said about Smart Separate for it stands.
+        if let resolved { configuration.smartSeparateEnabled = resolved.smartSeparateEnabled }
         resolved = configuration
     }
 
@@ -143,7 +151,9 @@ final class EngineChoice {
 
 // MARK: - Asking for the question
 
-/// The key that asks for "which model?": **Option, held while an import is started** (Mac). The question is then asked whatever would otherwise have settled it — a remembered answer, or "Always ask which model to use" being off.
+/// The key that asks for "which model?": **Option, held while an import is started** (Mac). The question is then asked whatever would otherwise have settled it — a remembered answer, or "Always ask which model to use" being off, or Apple Vision being the only model there is.
+///
+/// **For an import, the question asked this way is about the import too** (`ProjectImportPipeline.EngineRequest.withoutText`): its sheet has a Smart Separate switch that applies to this import alone, and the model list ends in "Don’t Recognize Text". Neither is offered when the question comes up by itself ("Always ask which model to use"), nor for Recognize Text Again.
 ///
 /// "Started" is either end of the action: when its command is chosen (the picker opens) or when the files are handed over (Open is clicked, the drop is let go). A view that presents a picker keeps one of these as `@State`, calls `commandChosen()` as the picker opens, and `take()` when the selection arrives; a drop, or a command that acts at once, reads `isHeldNow`.
 ///
@@ -184,6 +194,8 @@ enum ImportJournal {
         var serverBaseURL: String
         var serverModelID: String
         var smartSeparate: Bool
+        /// The import leaves its pages without text (`OCREngineConfiguration.skipsText`). Absent = no, which is every entry written before this existed.
+        var skipsText: Bool?
         var optimize: Bool
         var isNewProject: Bool
         /// The date-placeholder name of a project the on-device model may still title.
@@ -199,6 +211,7 @@ enum ImportJournal {
             engineKind = configuration.kind.rawValue
             serverBaseURL = configuration.serverBaseURL.absoluteString
             serverModelID = configuration.serverModelID
+            skipsText = configuration.skipsText ? true : nil
             self.smartSeparate = smartSeparate
             self.optimize = optimize
             self.isNewProject = isNewProject
@@ -231,6 +244,16 @@ enum ImportJournal {
         entry.engineKind = configuration.kind.rawValue
         entry.serverBaseURL = configuration.serverBaseURL.absoluteString
         entry.serverModelID = configuration.serverModelID
+        entry.skipsText = configuration.skipsText ? true : nil
+        journal[uuid] = entry
+        store(journal, in: defaults)
+    }
+
+    /// Records whether the import separates two-page scans, once that is known (an import whose question decides it — `EngineChoice.decidesSmartSeparate`).
+    static func updateSmartSeparate(_ smartSeparate: Bool, for uuid: UUID, in defaults: UserDefaults = .standard) {
+        var journal = load(from: defaults)
+        guard var entry = journal[uuid], entry.smartSeparate != smartSeparate else { return }
+        entry.smartSeparate = smartSeparate
         journal[uuid] = entry
         store(journal, in: defaults)
     }
@@ -279,6 +302,11 @@ enum ImportJournal {
         }
         configuration.serverModelID = entry.serverModelID
         configuration.smartSeparateEnabled = entry.smartSeparate
+        // An import without text stays one when it is resumed: its remaining pages mustn't come back read.
+        if entry.skipsText == true {
+            configuration.kind = .vision
+            configuration.skipsText = true
+        }
         return configuration
     }
 }

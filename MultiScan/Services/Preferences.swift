@@ -19,15 +19,20 @@ nonisolated enum DefaultsKey {
     static let showTextPanel = "showTextPanel"
     static let showStatisticsPane = "showStatisticsPane"
     static let showSmartCleanup = "showSmartCleanup"
-    static let filterOption = "filterOption"
+    /// The Line Guide is on (View ▸ Line Guide, the review toolbar's Line Guide tool). Default off.
+    static let showLineGuide = "showLineGuide"
     static let viewerBackground = "viewerBackground"
     static let viewerShowsHDR = "viewerShowsHDR"
     /// Suggest a project title with the on-device model after a new import (Foundation Models). Default on; silently inert where Apple Intelligence is unavailable.
     static let autoTitleProjects = "autoTitleProjects"
+    /// Offer names from the on-device model while a chapter's title is typed in the page list (Settings ▸ Editor ▸ Suggest chapter titles). Default on; silently inert where Apple Intelligence is unavailable.
+    static let suggestChapterTitles = "suggestChapterTitles"
     // On hold with automatic chapter detection (see ChapterDetector.swift). The key string is kept here so the setting comes back under the same name:
     // static let autoDetectChapters = "autoDetectChapters"
     /// Include "[Illustration]" placeholders and draft reminders in exported text.
     static let exportIncludeDraftReminders = "exportIncludeDraftReminders"
+    /// Exporting several projects from Home: all of them in one file (`true`) or a file each (the default).
+    static let exportCombinesProjects = "exportCombinesProjects"
 }
 
 private extension UserDefaults {

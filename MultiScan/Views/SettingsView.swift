@@ -6,7 +6,7 @@
 //
 //  Panes: Import & Storage (import options, intelligence toggles, iCloud), Editor, and OCR Engine — Fast (Apple Vision) or Quality (Apple Intelligence) for everyone, and below that, in DEBUG builds only, the other engines (an on-device Core AI model, a model server).
 //
-//  DEBUG builds also show, beside each Apple Intelligence feature, that feature's Debug section — the model in use, its prompt, and how the request is run: reading a page in the OCR Engine pane (`EngineRuntimeOptions.swift`), the automatic title and the name suggestions under the "Automatically title projects" toggle (`IntelligenceDebugSections.swift`).
+//  DEBUG builds also show, beside each Apple Intelligence feature, that feature's Debug section — the model in use, its prompt, and how the request is run: reading a page in the OCR Engine pane (`EngineRuntimeOptions.swift`), the automatic title and the name suggestions while renaming under the "Automatically title projects" toggle, and the names for a chapter under "Suggest chapter titles" in the Editor pane (all three `IntelligenceDebugSections.swift`).
 //
 
 import SwiftUI
@@ -58,7 +58,7 @@ struct ImportAndStorageSettingsView: View {
             }
 
             #if DEBUG
-            // Each Apple Intelligence feature's Debug settings sit beside the feature (IntelligenceDebugSections.swift): the toggle above governs both of these.
+            // Each Apple Intelligence feature's Debug settings sit beside the feature (IntelligenceDebugSections.swift): the toggle above governs both of these. (The names for a chapter are in the Editor pane, beside their own toggle.)
             TitleRequestDebugSection(feature: .automaticTitle)
             TitleRequestDebugSection(feature: .renameSuggestions)
             #endif
@@ -129,6 +129,7 @@ struct ImportAndStorageSettingsView: View {
 
 struct EditorSettingsView: View {
     @AppStorage(DefaultsKey.viewerBackground) private var viewerBackground = ViewerBackground.system.rawValue
+    @AppStorage(DefaultsKey.suggestChapterTitles) private var suggestChapterTitles = true
     private let navigationSettings = NavigationSettings.shared
 
     var body: some View {
@@ -148,6 +149,21 @@ struct EditorSettingsView: View {
             } footer: {
                 Text("When a filter is active, the previous and next page buttons will skip pages that don't match the filter.")
             }
+
+            Section {
+                Toggle("Suggest chapter titles", isOn: $suggestChapterTitles)
+            } header: {
+                Text("Intelligence")
+            } footer: {
+                Text(ProjectTitleSuggester.isModelAvailable
+                     ? "Apple Intelligence can suggest titles for chapters."
+                     : DeviceCategory.current.appleIntelligenceUnavailableNote)
+            }
+
+            #if DEBUG
+            // The feature's Debug settings sit beside the feature (IntelligenceDebugSections.swift): the request the toggle above governs.
+            TitleRequestDebugSection(feature: .chapterSuggestions)
+            #endif
         }
         .formStyle(.grouped)
     }
@@ -599,6 +615,13 @@ private struct CloudKitDebugSection: View {
     }
 }
 #endif
+
+#Preview("Editor") {
+    EditorSettingsView()
+    #if os(macOS)
+        .frame(width: 520, height: 900)
+    #endif
+}
 
 #Preview("OCR Engine") {
     OCREngineSettingsView()

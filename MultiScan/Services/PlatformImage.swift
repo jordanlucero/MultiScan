@@ -152,8 +152,8 @@ nonisolated enum PlatformImage {
 
     // MARK: - Processed CGImage for Platform Views
 
-    /// Shared CIContext for image processing (thread-safe, reusable)
-    private static let ciContext = CIContext()
+    /// Shared CIContext for image processing (thread-safe, reusable). `PictureWarp` renders with it too.
+    static let ciContext = CIContext()
 
     /// Create a processed CGImage with rotation and optional adjustments baked in.
     /// Unlike `from(data:userRotation:)` which returns a SwiftUI Image with orientation metadata,

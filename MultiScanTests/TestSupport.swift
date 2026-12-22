@@ -4,6 +4,10 @@
 //
 //  In-memory SwiftData fixtures. Every test builds its own container, so suites run in parallel without sharing state. The app itself opens an in-memory store under test (`AppModelContainer.isHostingTestsOrCanvas`), so the user's real projects are never touched.
 //
+//  Tests that touch `UserDefaults.standard` are `.serialized` and put back what they change; preference objects get a suite of their own (`Fixtures.defaults(_:)`).
+//
+//  Tests that recognize text say with what: `configuration: .default`, or `EngineChoice(configuration: .default)`. The default argument is this Mac's own OCR Engine setting, which is Apple Intelligence wherever that is available.
+//
 
 import Foundation
 import SwiftData

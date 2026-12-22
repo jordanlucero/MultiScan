@@ -324,6 +324,22 @@ enum TextExportCacheService {
         saveCache(cache, to: document)
     }
 
+    /// Removes several pages' entries and closes the gaps they leave, in one write — deleting a selection of pages. `pageNumbers` are the pages' numbers *before* the deletion.
+    static func removeEntries(pageNumbers: Set<Int>, from document: Document) {
+        guard !pageNumbers.isEmpty, var cache = loadCache(from: document) else { return }
+        var removedSoFar = 0
+        var kept: [PageCacheEntry] = []
+        kept.reserveCapacity(cache.pages.count)
+        let removed = pageNumbers.sorted()
+        for entry in cache.pages.sorted(by: { $0.pageNumber < $1.pageNumber }) {
+            while removedSoFar < removed.count, removed[removedSoFar] < entry.pageNumber { removedSoFar += 1 }
+            if pageNumbers.contains(entry.pageNumber) { continue }
+            kept.append(removedSoFar == 0 ? entry : entry.renumbered(to: entry.pageNumber - removedSoFar))
+        }
+        cache.pages = kept
+        saveCache(cache, to: document)
+    }
+
     /// Moves entries at or after `start` up by `count` page numbers, without adding any — the first half of an insertion whose pages aren't read yet (the import pipeline adds their entries with `reconcile` when they are). Raw-field copies, one write. No-op without a cache.
     static func shiftEntries(from start: Int, by count: Int, in document: Document) {
         guard count != 0, var cache = loadCache(from: document) else { return }

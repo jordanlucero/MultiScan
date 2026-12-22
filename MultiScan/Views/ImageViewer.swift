@@ -39,8 +39,14 @@ enum ViewerBackground: String, CaseIterable {
 struct ImageViewer: View {
     let navigationState: NavigationState
 
+    /// What the review view is drawing on top of the page, if it is in such a mode (`ReviewOverlay.swift`). Shown once the page it is about is the one on screen.
+    var overlay: (any ReviewOverlay)? = nil
+
     /// Right-click / long-press "Capture Artwork Here…" — the point is normalized (0…1, upper-left) within the displayed page image.
     var onCaptureArtwork: ((CGPoint) -> Void)? = nil
+
+    /// Where the iPhone's text sheet is, when what is on top of the page has to know: the sheet is no part of the viewer's safe area, and covers its lower part. `nil`: nothing to know. The picture is fitted as always; it can be scrolled up out from under the sheet, and an overlay is told that part isn't free (see `ZoomableImageView.obscuredBottom`).
+    var textSheet: TextSheetPlace? = nil
 
     // Settings
     @AppStorage(DefaultsKey.viewerBackground) private var viewerBackgroundRaw = ViewerBackground.system.rawValue
@@ -54,6 +60,8 @@ struct ImageViewer: View {
 
     /// Zoom command/state bridge shared with the platform scroll view and menu commands
     @State private var zoomController = ImageZoomController()
+    /// Where the picture is on screen, reported by the scroll view for whatever is drawn over it.
+    @State private var viewport = ViewerViewport()
     /// Processed image ready for display (rotation + adjustments baked in)
     @State private var displayImage: ProcessedPageImage?
     /// The page on screen has no picture to show: its image isn't on this device (a page that synced ahead of its scan), or it couldn't be decoded. Without this the viewer said "Loading image…" for as long as the page was open.
@@ -105,22 +113,45 @@ struct ImageViewer: View {
             }
 
             if let displayImage {
+                let activeOverlay = activeOverlay(over: displayImage)
                 GeometryReader { geometry in
-                    ZoomableImageView(
-                        image: displayImage,
-                        // Ahead of `displayImage` from the moment the page is rotated until the new orientation is decoded: the picture turns meanwhile.
-                        turningToward: reduceMotion ? nil : contentID(of: imageRequest),
-                        controller: zoomController,
-                        displaysHDR: viewerShowsHDR,
-                        safeAreaInsets: geometry.safeAreaInsets,
-                        onCaptureArtwork: onCaptureArtwork
-                    )
+                    WarpedPicture(overlay: activeOverlay) { warp in
+                        ZoomableImageView(
+                            image: displayImage,
+                            // Ahead of `displayImage` from the moment the page is rotated until the new orientation is decoded: the picture turns meanwhile.
+                            turningToward: reduceMotion ? nil : contentID(of: imageRequest),
+                            controller: zoomController,
+                            displaysHDR: viewerShowsHDR,
+                            // With room left at the bottom for controls the overlay keeps there: none of the page is under them.
+                            safeAreaInsets: insets(geometry.safeAreaInsets, clearing: activeOverlay?.bottomControlsHeight ?? 0),
+                            onCaptureArtwork: onCaptureArtwork,
+                            viewport: viewport,
+                            pointerResponder: activeOverlay?.pointerResponder,
+                            warp: warp,
+                            obscuredBottom: obscuredBottom(in: geometry)
+                        )
+                    }
+                    // `zoomLevel` updates continuously while pinching. Reading it in a
+                    // modifier keeps that dependency off this body, so a zoom gesture
+                    // doesn't re-run the representable's update pass every frame.
+                    .modifier(ZoomAccessibility(controller: zoomController))
+                    // On the scroll view itself, inside `ignoresSafeArea`: the overlay is laid out in the scroll view's own coordinates, which is what the viewport reports in.
+                    .overlay {
+                        if let activeOverlay {
+                            ReviewOverlayHost(overlay: activeOverlay, picture: displayImage, viewport: viewport)
+                                // Another overlay is another view, not this one with new contents.
+                                .id(ObjectIdentifier(activeOverlay))
+                                .transition(.opacity)
+                        }
+                    }
                     .ignoresSafeArea()
                 }
-                // `zoomLevel` updates continuously while pinching. Reading it in a
-                // modifier keeps that dependency off this body, so a zoom gesture
-                // doesn't re-run the representable's update pass every frame.
-                .modifier(ZoomAccessibility(controller: zoomController))
+                // The overlay's own controls, at the viewer's edges — in the part of it that bars and panels leave free, unlike what it draws on the page.
+                if let activeOverlay, let controls = activeOverlay.controls(in: viewport) {
+                    controls
+                        .id(ObjectIdentifier(activeOverlay))
+                        .transition(.opacity)
+                }
             } else if imageIsUnavailable {
                 ContentUnavailableView(
                     "No Image",
@@ -156,6 +187,25 @@ struct ImageViewer: View {
 
     private var controlsVisible: Bool {
         isHovering || focusedButton != nil
+    }
+
+    /// `insets` with at least `height` left free at the bottom.
+    private func insets(_ insets: EdgeInsets, clearing height: CGFloat) -> EdgeInsets {
+        var insets = insets
+        insets.bottom = max(insets.bottom, height)
+        return insets
+    }
+
+    /// The overlay, once the picture on screen is the page it is about — not over the page before it, while that one's picture is still up. An overlay that stays from page to page is over whatever is on screen, and sees to it itself that what it draws is about that picture.
+    private func activeOverlay(over picture: ProcessedPageImage) -> (any ReviewOverlay)? {
+        guard let overlay, overlay.staysAcrossPages || overlay.page.persistentModelID == picture.contentID.pageID else { return nil }
+        return overlay
+    }
+
+    /// How much of the scroll view's bottom the text sheet covers. The scroll view reaches past the safe area, to the bottom of the window.
+    private func obscuredBottom(in geometry: GeometryProxy) -> CGFloat {
+        guard let top = textSheet?.top else { return 0 }
+        return max(0, geometry.frame(in: .global).maxY + geometry.safeAreaInsets.bottom - top)
     }
 
     // MARK: - Image Processing
@@ -200,6 +250,27 @@ struct ImageViewer: View {
             increaseContrast: request.increaseContrast,
             increaseBlackPoint: request.increaseBlackPoint
         )
+    }
+}
+
+// MARK: - The text sheet over the viewer
+
+/// Where the iPhone's text sheet is: its top edge, as a height in the window. Reported by the sheet's content as the sheet is moved, read by the viewer under it — an object of its own so that only the viewer follows it.
+@Observable
+final class TextSheetPlace {
+    /// `nil` while the sheet isn't up.
+    var top: CGFloat?
+}
+
+// MARK: - The overlay's perspective
+
+/// Gives the scroll view the perspective the overlay wants the picture shown in (`ReviewOverlay.pictureWarp`). A view of its own: a ruler being dragged changes that many times a second, and this — not the viewer — is what follows it.
+private struct WarpedPicture<Content: View>: View {
+    let overlay: (any ReviewOverlay)?
+    @ViewBuilder let content: (PictureWarp) -> Content
+
+    var body: some View {
+        content(overlay?.pictureWarp ?? .identity)
     }
 }
 

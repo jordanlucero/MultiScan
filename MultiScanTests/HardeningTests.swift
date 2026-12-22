@@ -2,7 +2,7 @@
 //  HardeningTests.swift
 //  MultiScanTests
 //
-//  What the review of the import path, the recognition client, persistence, the text engine and navigation turned up — each test is a case that used to crash, lose something, or quietly do the wrong thing.
+//  What the review of the import path, the recognition client, persistence, the text engine and navigation turned up — each test is a case that used to crash, lose something, or quietly do the wrong thing. Also the place for the test of a later fix that belongs to no other suite.
 //
 
 import Foundation

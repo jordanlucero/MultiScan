@@ -33,6 +33,20 @@ struct HomeView: View {
     @State private var isDragOver = false
     @State private var isOptimizing = false
 
+    // Selecting several projects (see ProjectSelection.swift)
+    /// The projects selected for a command to act on together. Session state: gone when a project is opened.
+    @State private var selection = ProjectSelection()
+    /// Where the grid's cards are, for selection rectangles and drags.
+    @State private var gridGeometry = ProjectGridGeometry()
+    /// The projects the Combine sheet is up for.
+    @State private var combineRequest: ProjectGroup?
+    /// The projects the export panel is up for (several; one project's panel is its card's).
+    @State private var exportRequest: ProjectGroup?
+    /// The projects the delete confirmation asks about.
+    @State private var projectsToDelete: [Document] = []
+    @State private var combineError: String?
+    @AppStorage(SchemaVersioning.iCloudSyncEnabledKey) private var iCloudSyncEnabled = false
+
     /// Share-sheet imports are prepared outside this view; they show the same placeholder card.
     private let sharedImports = SharedImportCoordinator.shared
 
@@ -53,7 +67,7 @@ struct HomeView: View {
         // iOS needs a NavigationStack for the toolbar; macOS uses the window toolbar
         NavigationStack {
             homeContent
-                .navigationTitle("MultiScan")
+                .navigationTitle(navigationTitle)
         }
         .sheet(isPresented: $showingSettings) {
             SettingsSheetView()
@@ -66,6 +80,53 @@ struct HomeView: View {
     /// Whether the app-wide search results replace the project grid.
     private var isShowingSearchResults: Bool {
         router.isSearchPresented && !router.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    #if os(iOS)
+    /// The app's name — or, in Select mode, how many projects are selected (as in Photos and Files).
+    private var navigationTitle: Text {
+        guard selection.isSelecting else { return Text(verbatim: "MultiScan") }
+        switch selection.count {
+        case 0: return Text("Select Projects", comment: "Home's title in Select mode while no project is selected yet")
+        case 1: return Text("1 Project Selected")
+        default: return Text("\(selection.count) Projects Selected")
+        }
+    }
+    #endif
+
+    /// The selection, with what Home does for it, as the grid, the cards and the menus get it.
+    private var selectionContext: HomeSelectionContext {
+        HomeSelectionContext(
+            selection: selection,
+            documents: documents,
+            geometry: gridGeometry,
+            actions: ProjectSelectionActions(
+                export: { projects in
+                    guard !projects.isEmpty else { return }
+                    exportRequest = ProjectGroup(projects)
+                },
+                combine: { projects in
+                    guard projects.count > 1 else { return }
+                    combineRequest = ProjectGroup(projects)
+                },
+                optimize: { projects in optimizeImages(for: projects) },
+                delete: { projects in projectsToDelete = projects }
+            )
+        )
+    }
+
+    /// What the menu bar does on Home (`MultiScanCommands`).
+    private var selectionCommands: HomeSelectionCommands {
+        let context = selectionContext
+        return HomeSelectionCommands(
+            selectedCount: isShowingSearchResults ? 0 : selection.count,
+            projectCount: isShowingSearchResults ? 0 : documents.count,
+            selectAll: { withAnimation { context.selectAll() } },
+            deselectAll: { context.selection.clear() },
+            export: { context.actions.export(context.selectedDocuments) },
+            combine: { context.actions.combine(context.selectedDocuments) },
+            delete: { context.actions.delete(context.selectedDocuments) }
+        )
     }
 
     private var homeContent: some View {
@@ -81,11 +142,34 @@ struct HomeView: View {
                     documents: documents,
                     columns: gridColumns,
                     placeholders: placeholders,
+                    home: selectionContext,
                     onSelect: onDocumentSelected,
-                    onDelete: deleteDocument,
-                    onOptimize: { document in optimizeImages(for: document) }
+                    onDelete: { document in deleteDocuments([document]) },
+                    onOptimize: { document in optimizeImages(for: [document]) }
                 )
             }
+        }
+        // A selection names projects that are there to be seen: one that is deleted (here, or on another device) leaves it, and the search results replacing the grid end it.
+        .onChange(of: documents.map(\.persistentModelID)) { _, ids in
+            selection.prune(to: Set(ids))
+            if documents.isEmpty { selection.end() }
+        }
+        .onChange(of: isShowingSearchResults) { _, searching in
+            if searching { selection.end() }
+        }
+        .focusedSceneValue(\.homeSelection, selectionCommands)
+        .sheet(item: $combineRequest) { group in
+            CombineProjectsSheet(projects: group.projects) { ordered, name in
+                combine(ordered, named: name)
+            }
+        }
+        .sheet(item: $exportRequest) { group in
+            ExportPanelView(projects: group.projects)
+        }
+        .alert("Couldn’t Combine Projects", isPresented: Binding(get: { combineError != nil }, set: { if !$0 { combineError = nil } })) {
+            Button("OK") { }
+        } message: {
+            Text(combineError ?? "")
         }
         .onDrop(of: DroppedFiles.acceptedTypes, isTargeted: $isDragOver) { providers in
             handleDrop(providers: providers)
@@ -170,39 +254,136 @@ struct HomeView: View {
         } else {
             DefaultToolbarItem(kind: .search)
         }
+
+        // Select mode: "Select" turns it on; while it is on, the "…" menu with what can be done and "Done" take the place of "Select" and the + button.
+        if selection.isSelecting {
+            ToolbarItem(placement: .topBarTrailing) {
+                // The title already says how many are selected.
+                confirmingDeletion(ProjectSelectionToolbarMenu(context: selectionContext, showsCount: false))
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                ProjectSelectModeButton(selection: selection)
+            }
+        } else {
+            if !documents.isEmpty, !isShowingSearchResults {
+                ToolbarItem(placement: .topBarTrailing) {
+                    ProjectSelectModeButton(selection: selection)
+                }
+            }
+            ToolbarItem(placement: .primaryAction) {
+                addProjectMenu
+            }
+        }
         #else
         DefaultToolbarItem(kind: .search)
-        #endif
+
+        // What can be done with the selected projects — there only while some are selected.
+        if !selection.isEmpty, !isShowingSearchResults {
+            ToolbarItem(placement: .primaryAction) {
+                confirmingDeletion(ProjectSelectionToolbarMenu(context: selectionContext))
+            }
+        }
 
         ToolbarItem(placement: .primaryAction) {
-            // Imports started here queue up behind one another, so the menu stays available while they run; only a share-sheet batch still being read holds it back.
-            AddProjectMenu(
-                isPreparingImport: sharedImports.isPreparing,
-                onImportFromPhotos: { showingPhotosPicker = true },
-                onImportFromFiles: { showingFilePicker = true }
-            )
+            addProjectMenu
         }
+        #endif
+    }
+
+    /// Imports started here queue up behind one another, so the menu stays available while they run; only a share-sheet batch still being read holds it back.
+    private var addProjectMenu: some View {
+        AddProjectMenu(
+            isPreparingImport: sharedImports.isPreparing,
+            onImportFromPhotos: { showingPhotosPicker = true },
+            onImportFromFiles: { showingFilePicker = true }
+        )
     }
 
     // MARK: - Document Actions
 
-    private func deleteDocument(_ document: Document) {
-        let uuid = document.uuid
+    /// Deletes projects — one from its card, or the selection. Everything after the wait happens in one main-actor turn, as stopping an import requires.
+    private func deleteDocuments(_ projects: [Document]) {
+        let uuids = projects.compactMap(\.uuid)
         Task {
-            // Another window may have this project open: it goes back to Home first. (No wait at all when none does.)
-            if let uuid { await router.closeWindows(showing: [uuid]) }
-            guard Self.isLive(document) else { return }
+            // Another window may have one of these projects open: it goes back to Home first. (No wait at all when none does.)
+            await router.closeWindows(showing: uuids)
+            let live = projects.filter(Self.isLive)
+            guard !live.isEmpty else { return }
 
-            // A project that is still importing: stop the reading first (this is how an import is cancelled), then delete it in the same turn.
-            pipeline.cancelImport(of: document)
-            modelContext.delete(document)
+            for document in live {
+                // A project that is still importing: stop the reading first (this is how an import is cancelled), then delete it in the same turn.
+                pipeline.cancelImport(of: document)
+                modelContext.delete(document)
+            }
+            // Select mode has done what it was entered for (as in Photos).
+            if projects.count > 1 || selection.isSelecting { selection.end() }
             do {
                 try modelContext.save()
                 MultiScanShortcuts.updateAppShortcutParameters()
                 // Donations outlive the data they point at unless we prune them.
-                ProjectMaintenance.deleteDonations(forProjects: [uuid].compactMap { $0 })
+                ProjectMaintenance.deleteDonations(forProjects: uuids)
             } catch {
-                print("Failed to delete document: \(error)")
+                print("Failed to delete projects: \(error)")
+            }
+        }
+    }
+
+    /// "Delete 3 Projects?" — attached to the toolbar's "…" button, which is on screen whenever there is a selection to delete, so that on iPad and iPhone the dialog points at the control the deletion was chosen from (attached to the grid it pointed into the middle of the cards).
+    private func confirmingDeletion(_ content: some View) -> some View {
+        content
+        .confirmationDialog(
+            deleteConfirmationTitle,
+            isPresented: Binding(get: { !projectsToDelete.isEmpty }, set: { if !$0 { projectsToDelete = [] } }),
+            titleVisibility: .visible
+        ) {
+            // Captured for the action: the request is cleared as the dialog goes away, and which happens first isn't promised (see `PageMenuDialogs`).
+            let projects = projectsToDelete
+            Button(role: .destructive) {
+                projectsToDelete = []
+                deleteDocuments(projects)
+            } label: {
+                if projects.count == 1 {
+                    Text("Delete")
+                } else {
+                    Text("Delete \(projects.count) Projects")
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            deleteConfirmationMessage
+        }
+    }
+
+    private var deleteConfirmationTitle: Text {
+        if projectsToDelete.count == 1, let project = projectsToDelete.first, Self.isLive(project) {
+            return Text("Delete \"\(project.name)\"?")
+        }
+        return Text("Delete \(projectsToDelete.count) Projects?")
+    }
+
+    private var deleteConfirmationMessage: Text {
+        switch (projectsToDelete.count == 1, iCloudSyncEnabled) {
+        case (true, true): Text("Are you sure you want to delete this project? It will also be removed from your other iCloud devices. This cannot be undone.")
+        case (true, false): Text("Are you sure you want to delete this project? This cannot be undone.")
+        case (false, true): Text("Are you sure you want to delete these projects? They will also be removed from your other iCloud devices. This cannot be undone.")
+        case (false, false): Text("Are you sure you want to delete these projects? This cannot be undone.")
+        }
+    }
+
+    /// Combines the projects, in this order, into the first of them (`ProjectCombiner`).
+    private func combine(_ ordered: [Document], named name: String) {
+        let uuids = ordered.compactMap(\.uuid)
+        Task {
+            // A window showing one of them goes back to Home first: a review view holds the page order of the project it shows.
+            await router.closeWindows(showing: uuids)
+            let live = ordered.filter(Self.isLive)
+            do {
+                let outcome = try withAnimation { try ProjectCombiner.combine(live, named: name, context: modelContext) }
+                selection.end()
+                MultiScanShortcuts.updateAppShortcutParameters()
+                ProjectMaintenance.deleteDonations(forProjects: outcome.removedProjects)
+            } catch {
+                combineError = error.localizedDescription
             }
         }
     }
@@ -212,43 +393,49 @@ struct HomeView: View {
         model.modelContext != nil && !model.isDeleted
     }
 
-    /// Re-encodes every page image as HEIC, keeping the smaller of the two. Encoding runs on the cooperative pool; the model writes stay here on the main actor.
-    private func optimizeImages(for document: Document) {
+    /// Re-encodes every page image of `projects` as HEIC, keeping the smaller of the two — one project after another. Encoding runs on the cooperative pool; the model writes stay here on the main actor.
+    private func optimizeImages(for projects: [Document]) {
         guard !isOptimizing else { return }
         isOptimizing = true
 
         Task {
             defer { isOptimizing = false }
-            // ⚠️ Each re-encode is a wait, and the project stays usable meanwhile: it can be deleted (Delete… is enabled on its card), a page of it can be deleted, a scan separated or rejoined. So after every wait the model is checked before it is touched — a deleted one traps — and the image is only replaced if it is still the one that was re-encoded.
-            var unsaved = 0
-            for page in document.unwrappedPages {
-                guard Self.isLive(document) else { return }
-                guard Self.isLive(page), let imageData = page.imageData else { continue }
-                guard let compressed = await PlatformImage.heicReencodingInBackground(imageData),
-                      compressed.count < imageData.count else { continue }
-                guard Self.isLive(page), page.imageData?.count == imageData.count else { continue }
-                page.imageData = compressed
-                // Saved as it goes: a long project's re-encoded images otherwise sit in memory as unsaved changes until the last page, and quitting before then throws the work away.
-                unsaved += 1
-                if unsaved >= 16 {
-                    try? modelContext.save()
-                    unsaved = 0
-                }
+            for document in projects where Self.isLive(document) && !pipeline.isImporting(document) {
+                await optimizeImages(of: document)
             }
-            guard Self.isLive(document) else { return }
-            // Scans shared by separated pages are stored once, on their own records.
-            for scan in document.unwrappedSharedScans {
-                guard Self.isLive(document) else { return }
-                guard Self.isLive(scan), let imageData = scan.imageData else { continue }
-                guard let compressed = await PlatformImage.heicReencodingInBackground(imageData),
-                      compressed.count < imageData.count else { continue }
-                guard Self.isLive(scan), scan.imageData?.count == imageData.count else { continue }
-                scan.imageData = compressed
-            }
-            guard Self.isLive(document) else { return }
-            document.recalculateStorageSize()
-            try? modelContext.save()
         }
+    }
+
+    private func optimizeImages(of document: Document) async {
+        // ⚠️ Each re-encode is a wait, and the project stays usable meanwhile: it can be deleted (Delete… is enabled on its card), a page of it can be deleted, a scan separated or rejoined. So after every wait the model is checked before it is touched — a deleted one traps — and the image is only replaced if it is still the one that was re-encoded.
+        var unsaved = 0
+        for page in document.unwrappedPages {
+            guard Self.isLive(document) else { return }
+            guard Self.isLive(page), let imageData = page.imageData else { continue }
+            guard let compressed = await PlatformImage.heicReencodingInBackground(imageData),
+                  compressed.count < imageData.count else { continue }
+            guard Self.isLive(page), page.imageData?.count == imageData.count else { continue }
+            page.imageData = compressed
+            // Saved as it goes: a long project's re-encoded images otherwise sit in memory as unsaved changes until the last page, and quitting before then throws the work away.
+            unsaved += 1
+            if unsaved >= 16 {
+                try? modelContext.save()
+                unsaved = 0
+            }
+        }
+        guard Self.isLive(document) else { return }
+        // Scans shared by separated pages are stored once, on their own records.
+        for scan in document.unwrappedSharedScans {
+            guard Self.isLive(document) else { return }
+            guard Self.isLive(scan), let imageData = scan.imageData else { continue }
+            guard let compressed = await PlatformImage.heicReencodingInBackground(imageData),
+                  compressed.count < imageData.count else { continue }
+            guard Self.isLive(scan), scan.imageData?.count == imageData.count else { continue }
+            scan.imageData = compressed
+        }
+        guard Self.isLive(document) else { return }
+        document.recalculateStorageSize()
+        try? modelContext.save()
     }
 
     // MARK: - Import Handling
@@ -315,6 +502,8 @@ struct DocumentsGrid: View {
     let columns: [GridItem]
     /// Projects on their way, in the order they will be created.
     let placeholders: [ProjectImportPipeline.PendingProject]
+    /// The selection and what can be done with it (see `ProjectSelection.swift`).
+    let home: HomeSelectionContext
     let onSelect: (Document) -> Void
     let onDelete: (Document) -> Void
     let onOptimize: (Document) -> Void
@@ -322,6 +511,11 @@ struct DocumentsGrid: View {
     #if os(iOS)
     /// ⚠️ RENAME TAP-AWAY (iOS only) — which card is being renamed, shared with every card through the environment. See `HomeRenameTracker` in DocumentCard.swift.
     @State private var renameTracker = HomeRenameTracker()
+    #else
+    /// The selection rectangle being dragged, if one is.
+    @State private var marquee = ProjectMarquee()
+    /// The height of the grid's visible area: the grid fills at least that, so the empty space under a short list of projects takes clicks and drags too.
+    @State private var visibleHeight: CGFloat = 0
     #endif
 
     var body: some View {
@@ -335,6 +529,7 @@ struct DocumentsGrid: View {
                 ForEach(documents) { document in
                     DocumentGridItem(
                         document: document,
+                        home: home,
                         onSelect: onSelect,
                         onDelete: onDelete,
                         onOptimize: onOptimize
@@ -345,7 +540,28 @@ struct DocumentsGrid: View {
             .padding()
             // The placeholders are view state, not a query result, so they need their own animation.
             .animation(.default, value: placeholders)
+            #if os(macOS)
+            .frame(maxWidth: .infinity, minHeight: visibleHeight, alignment: .top)
+            // Behind the cards: a click on empty space ends the selection, a drag from it draws the selection rectangle.
+            .background { ProjectMarqueeCatcher(context: home, marquee: marquee) }
+            .overlay(alignment: .topLeading) { ProjectMarqueeOverlay(marquee: marquee) }
+            #else
+            .frame(maxWidth: .infinity, alignment: .top)
+            // ⌘-/⇧-tap, dragging across the cards in Select mode, and the pointer's selection rectangle: see `ProjectGridTouchInteractions`.
+            .background { ProjectGridTouchInteractions(home: home, isSelecting: home.selection.isSelecting) }
+            #endif
+            // The cards report their frames in this space (`ProjectGridGeometry`); it scrolls with them.
+            .coordinateSpace(.named(ProjectGridGeometry.space))
         }
+        #if os(macOS)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.height - proxy.safeAreaInsets.top - proxy.safeAreaInsets.bottom
+        } action: { height in
+            visibleHeight = max(0, height)
+        }
+        // Escape ends the selection, while something in the grid has the keyboard.
+        .onExitCommand { home.selection.clear() }
+        #endif
         // Scrolling the projects puts the keyboard away, which ends a rename (DocumentCardName follows its field's focus).
         .scrollDismissesKeyboard(.immediately)
         #if os(iOS)
@@ -365,6 +581,7 @@ struct DocumentsGrid: View {
 
 struct DocumentGridItem: View {
     let document: Document
+    let home: HomeSelectionContext
     let onSelect: (Document) -> Void
     let onDelete: (Document) -> Void
     let onOptimize: (Document) -> Void
@@ -374,21 +591,43 @@ struct DocumentGridItem: View {
     var body: some View {
         // Only whether there is an import is read here; its progress is read inside the card's thumbnail, so a page being read doesn't re-evaluate the card.
         let activity = pipeline.activity(for: document)
+        let id = document.persistentModelID
+        let isSelected = home.selection.contains(id)
+        let isSelecting = home.selection.isSelecting
+        let geometry = home.geometry
 
         DocumentCard(
             document: document,
             activity: activity,
             onOpen: { onSelect(document) },
             onDelete: { onDelete(document) },
-            onOptimize: { onOptimize(document) }
+            onOptimize: { onOptimize(document) },
+            home: home,
+            isSelected: isSelected,
+            isSelecting: isSelecting
         )
+        // Where the card is, for selection rectangles and drags across the cards.
+        .onGeometryChange(for: CGRect.self) { proxy in
+            proxy.frame(in: .named(ProjectGridGeometry.space))
+        } action: { frame in
+            geometry.setFrame(frame, for: id)
+        }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(accessibilityLabel)
-        .accessibilityHint(activity != nil ? "Importing. Activate to open the pages that are ready." : "Activate to open project")
-        .accessibilityAddTraits(.isButton)
+        .accessibilityHint(accessibilityHint(isImporting: activity != nil, isSelecting: isSelecting))
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction(.default) {
-            onSelect(document)
+            if isSelecting {
+                home.choose(document, modifiers: [])
+            } else {
+                onSelect(document)
+            }
         }
+    }
+
+    private func accessibilityHint(isImporting: Bool, isSelecting: Bool) -> Text {
+        if isSelecting { return Text("Selects this project") }
+        return isImporting ? Text("Importing. Activate to open the pages that are ready.") : Text("Activate to open project")
     }
 
     private var accessibilityLabel: String {
@@ -405,6 +644,28 @@ struct DocumentGridItem: View {
 
         return String(localized: "\(emojiPrefix)\(document.name), \(pageCount), \(percentage.formatted(.percent)) reviewed, last modified \(dateString)", comment: "VoiceOver label for a project card: emoji, name, page count, percent reviewed, last-modified date")
     }
+}
+
+/// Projects a sheet is up for (Combine Projects, an export of several). Identifiable so each request presents once.
+struct ProjectGroup: Identifiable {
+    let id = UUID()
+    let projects: [Document]
+
+    init(_ projects: [Document]) {
+        self.projects = projects
+    }
+}
+
+/// What the menu bar can do with Home's selection (`FocusedValues.homeSelection`, read by `MultiScanCommands`). Present whenever Home is the window in front.
+struct HomeSelectionCommands {
+    let selectedCount: Int
+    /// How many projects Home lists.
+    let projectCount: Int
+    let selectAll: () -> Void
+    let deselectAll: () -> Void
+    let export: () -> Void
+    let combine: () -> Void
+    let delete: () -> Void
 }
 
 struct NewProjectPlaceholderCard: View {

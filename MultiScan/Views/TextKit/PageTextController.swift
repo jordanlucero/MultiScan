@@ -18,6 +18,9 @@
 //  ## Tables (macOS)
 //  On the Mac, table reference attachments are expanded into `NSTextTable` paragraphs when the page loads (`TextTableRendering.expandingTableAttachments`) and collapsed back on save, so the stored page is the same cross-platform attachment form. iOS shows the attachment view read-only.
 //
+//  ## Where the editor is (the Line Guide)
+//  `readingPosition()` says where the insertion point is — or the two ends of the selection — with the text around it, and `onReadingPositionChanged` says when that has changed (the selection moved, or the text was edited). `LineGuideSession` finds the place on the page from that. Nothing is worked out unless it is asked for.
+//
 //  ## Captures
 //  `insertCapture(_:)` places a reference attachment on its own paragraph at the caret; `removeCapture(_:)` deletes the attachment *and* the model; `toggleDraft(forCapture:)` flips the flag and refreshes the attachment view. The controller is the `CaptureImageStore.actionHandler` while attached, so the attachment views' menus reach it.
 //
@@ -69,6 +72,12 @@ final class PageTextController {
 
     /// Host callback: the user asked to recapture (re-crop) an existing illustration. `ReviewView` opens the capture overlay seeded with the capture's rectangle.
     @ObservationIgnored var onRecaptureRequested: ((PageCapture) -> Void)?
+
+    /// Told when where the editor is may have changed: the insertion point or the selection moved (`false`), or the text was edited (`true`). What follows the place being edited — the Line Guide — asks `readingPosition()` then.
+    @ObservationIgnored var onReadingPositionChanged: ((_ byEditing: Bool) -> Void)?
+
+    /// The selection as it was last, for `readingPosition()` while no view is attached (the text panel hidden, the iPhone's text sheet away). The beginning of the text until there has been one.
+    @ObservationIgnored private var lastSelectedRange = NSRange(location: 0, length: 0)
 
     /// Illustrations removed from this page while the controller has been open, by capture uuid — what `reconcileCaptures(with:)` needs to bring one back when the removal is undone.
     @ObservationIgnored private var removedCaptures: [UUID: RemovedCapture] = [:]
@@ -213,6 +222,9 @@ final class PageTextController {
         }
         #endif
         CaptureImageStore.shared.actionHandler = self
+        // A view begins at the top of the text.
+        lastSelectedRange = NSRange(location: 0, length: 0)
+        onReadingPositionChanged?(false)
     }
 
     #if os(iOS)
@@ -256,6 +268,7 @@ final class PageTextController {
     /// The text view is being torn down while this controller stays (same page, the panel or sheet showing it is going away): keep what it holds, save it, and let go of it. The representable's `dismantle` calls this; a view that belongs to another controller by now is ignored.
     func editorViewWillGoAway(_ view: PageTextView) {
         guard textView === view else { return }
+        lastSelectedRange = view.selectedRange
         saveNow()
         snapshot = NSAttributedString(attributedString: view.contentStorage)
         textView = nil
@@ -284,6 +297,77 @@ final class PageTextController {
         wordCount = TextStatistics.wordCount(of: plain)
         charCount = TextStatistics.characterCount(of: plain)
         scheduleDebouncedSave()
+        onReadingPositionChanged?(true)
+    }
+
+    // MARK: - Where the editor is
+
+    /// Called by the view delegate when the insertion point or the selection moved.
+    func selectionDidChange() {
+        guard let textView else { return }
+        lastSelectedRange = textView.selectedRange
+        onReadingPositionChanged?(false)
+    }
+
+    /// Puts the selection (or, with no length, the insertion point) there — in the view when one is attached, and for `readingPosition()` either way.
+    func select(_ range: NSRange) {
+        let length = (currentPlainString as NSString).length
+        let location = min(max(range.location, 0), length)
+        let clamped = NSRange(location: location, length: min(max(range.length, 0), length - location))
+        lastSelectedRange = clamped
+        if let textView {
+            // The view's delegate reports the change.
+            textView.selectedRange = clamped
+        } else {
+            onReadingPositionChanged?(false)
+        }
+    }
+
+    /// Where the editor is: the insertion point with the text around it, or — with text selected — the two ends of the selection. Without a view, where the selection was last.
+    func readingPosition() -> ReadingPosition {
+        Self.readingPosition(in: currentPlainString, selection: textView?.selectedRange ?? lastSelectedRange)
+    }
+
+    /// How much of the text on each side of a place is handed over: of its own paragraph, and across paragraphs. In UTF-16 units; several times what the matcher looks at, so that punctuation and spaces don't leave it short.
+    private static let positionContext = 240
+    private static let widerPositionContext = 640
+
+    /// `readingPosition()` for any text and selection. Static and pure, so that it can be tested without a text view.
+    static func readingPosition(in text: String, selection: NSRange) -> ReadingPosition {
+        let string = text as NSString
+        let length = string.length
+        var range = NSRange(location: min(max(selection.location, 0), length), length: 0)
+        range.length = min(max(selection.length, 0), length - range.location)
+
+        // A selection ends where its last word does: a triple click takes the paragraph's line break along, and its end would then be the beginning of the next paragraph.
+        if range.length > 0 {
+            let blank = CharacterSet.whitespacesAndNewlines
+            while range.length > 0, let scalar = Unicode.Scalar(string.character(at: NSMaxRange(range) - 1)), blank.contains(scalar) { range.length -= 1 }
+            while range.length > 0, let scalar = Unicode.Scalar(string.character(at: range.location)), blank.contains(scalar) {
+                range.location += 1
+                range.length -= 1
+            }
+        }
+
+        func place(at location: Int) -> ReadingPosition.Place {
+            func text(from start: Int, to end: Int) -> String {
+                guard end > start else { return "" }
+                // Whole characters: a cut through the middle of one (at the far end — the place itself is never inside one) would leave half of it behind.
+                return string.substring(with: string.rangeOfComposedCharacterSequences(for: NSRange(location: start, length: end - start)))
+            }
+            let paragraph = string.paragraphRange(for: NSRange(location: location, length: 0))
+            return ReadingPosition.Place(
+                before: text(from: max(paragraph.location, location - positionContext), to: location),
+                after: text(from: location, to: min(NSMaxRange(paragraph), location + positionContext)),
+                widerBefore: text(from: max(0, location - widerPositionContext), to: location),
+                widerAfter: text(from: location, to: min(length, location + widerPositionContext)),
+                fraction: length > 0 ? Double(location) / Double(length) : 0
+            )
+        }
+        return ReadingPosition(
+            start: place(at: range.location),
+            end: range.length > 0 ? place(at: NSMaxRange(range)) : nil
+        )
     }
 
     // MARK: - Saving
@@ -552,9 +636,19 @@ final class PageTextController {
         saveNow()
     }
 
-    /// Replaces the pixels of an existing capture (recapture). The attachment stays in place; only the store entry is refreshed.
+    /// Replaces the pixels of an existing capture (recapture). The attachment stays in place; the store entry is refreshed — and the line the illustration is on is laid out again, because the picture may have another shape now.
+    ///
+    /// ⚠️ It takes both halves, each checked alone on macOS 27.4 and iOS 27.3: the attachment's view gives itself the new proportions when the store changes (`CaptureAttachmentView.reload` — the attachment's box follows its view's bounds), and the layout of its line is invalidated here. With only one of them the picture sat letterboxed in its old box until the page was opened again.
     func captureDidChange(_ capture: PageCapture) {
         CaptureImageStore.shared.register(capture)
+        guard let id = capture.uuid, let textView,
+              let range = InlineAttachments.range(ofCapture: id, in: textView.contentStorage),
+              let layoutManager = textView.textLayoutManager,
+              let contentManager = layoutManager.textContentManager,
+              let start = contentManager.location(contentManager.documentRange.location, offsetBy: range.location),
+              let end = contentManager.location(start, offsetBy: range.length),
+              let textRange = NSTextRange(location: start, end: end) else { return }
+        layoutManager.invalidateLayout(for: textRange)
     }
 
     private func capture(withID id: UUID) -> PageCapture? {

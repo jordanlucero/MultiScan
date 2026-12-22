@@ -20,6 +20,9 @@
 //
 //  `exportShareSheet(item:)` is the whole interface: set the binding to an `ExportShareItem` and the sheet appears, anchored to the view the modifier is on.
 //
+//  ## Several files at once
+//  An item can hold more than one text — several projects exported from Home as a file each. Every destination then gets all of them: the files, or the texts where text is what it takes. On the Mac, Save As… becomes **Save to Folder…** (a folder is chosen and each file is written into it under its own name, never over a file that is already there), and Copy Text is left out — which of the texts it would copy isn't something a menu item can say.
+//
 
 import SwiftUI
 import UniformTypeIdentifiers
@@ -30,13 +33,17 @@ import UIKit
 import LinkPresentation
 #endif
 
-/// Text on its way out: the payload, already encoded (`RichText`), and an identity so each request presents once.
+/// Text on its way out: the payload, already encoded (`RichText`) — one text, or several that leave together as a file each — and an identity so each request presents once.
 struct ExportShareItem: Identifiable {
     let id = UUID()
-    let richText: RichText
+    let richTexts: [RichText]
 
     init(_ richText: RichText) {
-        self.richText = richText
+        richTexts = [richText]
+    }
+
+    init(_ richTexts: [RichText]) {
+        self.richTexts = richTexts
     }
 }
 
@@ -92,6 +99,17 @@ nonisolated enum ExportFile {
         }
     }
 
+    /// Where a file called `name` can be written in `folder` without replacing anything: "Notes.rtf", or "Notes 2.rtf" when that is taken. Saving several files into a folder the user chose has no "Replace?" to ask.
+    static func unusedURL(named name: String, type: UTType, in folder: URL) -> URL {
+        var candidate = folder.appending(path: name).appendingPathExtension(for: type)
+        var suffix = 2
+        while FileManager.default.fileExists(atPath: candidate.path(percentEncoded: false)) {
+            candidate = folder.appending(path: "\(name) \(suffix)").appendingPathExtension(for: type)
+            suffix += 1
+        }
+        return candidate
+    }
+
     /// Removes the folder a shared file was written into.
     static func remove(_ url: URL?) {
         guard let url else { return }
@@ -133,7 +151,7 @@ private struct ShareSheetAnchor: NSViewRepresentable {
         let binding = $item
         // Not during the view update: showing the picker runs its own event loop turn, and the binding is cleared.
         DispatchQueue.main.async {
-            coordinator.present(item.richText, from: view)
+            coordinator.present(item.richTexts, from: view)
             binding.wrappedValue = nil
         }
     }
@@ -142,18 +160,21 @@ private struct ShareSheetAnchor: NSViewRepresentable {
 private final class ShareCoordinator: NSObject, NSSharingServicePickerDelegate {
     var presentedID: UUID?
 
-    private var richText: RichText?
+    private var richTexts: [RichText] = []
     private weak var anchor: NSView?
     /// Kept alive while it is on screen (the picker doesn't retain its delegate, and nothing else retains the picker).
     private var picker: NSSharingServicePicker?
 
-    func present(_ richText: RichText, from view: NSView) {
-        guard view.window != nil, let fileURL = ExportFile.write(richText) else { return }
-        self.richText = richText
+    func present(_ richTexts: [RichText], from view: NSView) {
+        guard view.window != nil else { return }
+        // A text whose file can't be written is left out along with its file, so the two stay in step.
+        let written = richTexts.compactMap { richText in ExportFile.write(richText).map { (richText, $0) } }
+        guard !written.isEmpty else { return }
+        self.richTexts = written.map(\.0)
         anchor = view
 
-        // The file is what the picker is given, so the system proposes everything that can take a file; the text destinations are swapped out below.
-        let picker = NSSharingServicePicker(items: [fileURL])
+        // The files are what the picker is given, so the system proposes everything that can take a file; the text destinations are swapped out below.
+        let picker = NSSharingServicePicker(items: written.map(\.1))
         picker.delegate = self
         self.picker = picker
         picker.show(relativeTo: view.bounds, of: view, preferredEdge: .minY)
@@ -170,15 +191,28 @@ private final class ShareCoordinator: NSObject, NSSharingServicePickerDelegate {
     }()
 
     func sharingServicePicker(_ sharingServicePicker: NSSharingServicePicker, sharingServicesForItems items: [Any], proposedSharingServices proposedServices: [NSSharingService]) -> [NSSharingService] {
-        guard let richText else { return proposedServices }
-        let text = Self.attributedString(for: richText)
+        let richTexts = richTexts
+        guard let richText = richTexts.first else { return proposedServices }
+        let texts = richTexts.map(Self.attributedString(for:))
 
         var services = proposedServices.map { service -> NSSharingService in
-            guard Self.textServiceTitles.contains(service.title), service.canPerform(withItems: [text]) else { return service }
+            guard Self.textServiceTitles.contains(service.title), service.canPerform(withItems: texts) else { return service }
             // Same name and icon; performs the real service with the text instead of the file.
             return NSSharingService(title: service.title, image: service.image, alternateImage: service.alternateImage) {
-                service.perform(withItems: [text])
+                service.perform(withItems: texts)
             }
+        }
+
+        guard richTexts.count == 1 else {
+            // Several files: they are saved into a folder, each under its own name.
+            services.append(NSSharingService(
+                title: String(localized: "Save to Folder…"),
+                image: NSImage(systemSymbolName: "square.and.arrow.down", accessibilityDescription: nil) ?? NSImage(),
+                alternateImage: nil
+            ) { [weak self] in
+                self?.saveToFolder(richTexts)
+            })
+            return services
         }
 
         services.append(NSSharingService(
@@ -212,6 +246,8 @@ private final class ShareCoordinator: NSObject, NSSharingServicePickerDelegate {
     }
 
     /// Save As…: the system save panel, named after the project.
+    ///
+    /// This is what the sandbox's Read/Write access to user-selected files is for (`ENABLE_USER_SELECTED_FILES`): with read-only access AppKit refuses to show a save panel at all. MultiScan never writes to a file it was given to import.
     private func save(_ richText: RichText) {
         let type = richText.preferredFileType
         let panel = NSSavePanel()
@@ -224,6 +260,34 @@ private final class ShareCoordinator: NSObject, NSSharingServicePickerDelegate {
             guard response == .OK, let url = panel.url else { return }
             do {
                 try ExportFile.write(richText, as: type, to: url)
+            } catch {
+                NSAlert(error: error).runModal()
+            }
+        }
+        if let window = anchor?.window {
+            panel.beginSheetModal(for: window, completionHandler: completion)
+        } else {
+            panel.begin(completionHandler: completion)
+        }
+    }
+
+    /// Save to Folder…: a folder is chosen, and each text is written into it as a file of its own.
+    private func saveToFolder(_ richTexts: [RichText]) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = String(localized: "Save", comment: "Button of the folder panel that saves several exported files")
+        panel.message = String(localized: "Choose a folder for the \(richTexts.count) exported files.")
+
+        let completion: (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .OK, let folder = panel.url else { return }
+            do {
+                for richText in richTexts {
+                    let type = richText.preferredFileType
+                    try ExportFile.write(richText, as: type, to: ExportFile.unusedURL(named: richText.fileBaseName, type: type, in: folder))
+                }
             } catch {
                 NSAlert(error: error).runModal()
             }
@@ -261,7 +325,7 @@ private struct ShareSheetAnchor: UIViewRepresentable {
         let binding = $item
         // Not during the view update.
         DispatchQueue.main.async {
-            coordinator.present(item.richText, from: view)
+            coordinator.present(item.richTexts, from: view)
             binding.wrappedValue = nil
         }
     }
@@ -270,17 +334,21 @@ private struct ShareSheetAnchor: UIViewRepresentable {
 private final class ShareCoordinator {
     var presentedID: UUID?
 
-    func present(_ richText: RichText, from view: UIView) {
-        guard let presenter = Self.presenter(for: view), let fileURL = ExportFile.write(richText) else { return }
+    func present(_ richTexts: [RichText], from view: UIView) {
+        guard let presenter = Self.presenter(for: view) else { return }
+        // One item source per text: each answers with its own file, or its own text.
+        let sources = richTexts.compactMap { richText in
+            ExportFile.write(richText).map { ExportItemSource(richText: richText, fileURL: $0) }
+        }
+        guard !sources.isEmpty else { return }
 
-        let source = ExportItemSource(richText: richText, fileURL: fileURL)
-        let controller = UIActivityViewController(activityItems: [source], applicationActivities: nil)
+        let controller = UIActivityViewController(activityItems: sources, applicationActivities: nil)
         controller.completionWithItemsHandler = { activityType, completed, _, _ in
-            // Copy is handed plain text (an item source returns one item); put the rich forms on the pasteboard as well.
-            if completed, activityType == .copyToPasteboard {
-                richText.copyToPasteboard()
+            // Copy is handed plain text (an item source returns one item); put the rich forms on the pasteboard as well. With several texts the plain copies stand.
+            if completed, activityType == .copyToPasteboard, sources.count == 1 {
+                sources[0].richText.copyToPasteboard()
             }
-            ExportFile.remove(fileURL)
+            for source in sources { ExportFile.remove(source.fileURL) }
         }
         // iPad presents the sheet as a popover and needs to know where from.
         controller.popoverPresentationController?.sourceView = view
@@ -360,18 +428,31 @@ private nonisolated final class ExportItemSource: NSObject, UIActivityItemSource
 
 /// "Share…" for an export: one button, one sheet. Disabled while there is nothing to share.
 struct ExportShareButton<Label: View>: View {
-    let richText: RichText
+    /// What is shared: one text, or several that leave as a file each.
+    let richTexts: [RichText]
     @ViewBuilder let label: () -> Label
 
     @State private var shareItem: ExportShareItem?
 
+    init(richText: RichText, @ViewBuilder label: @escaping () -> Label) {
+        richTexts = [richText]
+        self.label = label
+    }
+
+    init(richTexts: [RichText], @ViewBuilder label: @escaping () -> Label) {
+        self.richTexts = richTexts
+        self.label = label
+    }
+
     var body: some View {
+        // Texts with nothing in them aren't shared (a project none of whose pages has been read).
+        let shareable = richTexts.filter { !$0.plainText.isEmpty }
         Button {
-            shareItem = ExportShareItem(richText)
+            shareItem = ExportShareItem(shareable)
         } label: {
             label()
         }
-        .disabled(richText.plainText.isEmpty)
+        .disabled(shareable.isEmpty)
         .exportShareSheet(item: $shareItem)
     }
 }

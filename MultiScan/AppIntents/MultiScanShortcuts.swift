@@ -2,6 +2,9 @@
 //  MultiScanShortcuts.swift
 //  MultiScan
 //
+//  The phrases Siri and Spotlight offer without any setup (localized in `AppShortcuts.xcstrings`).
+//
+//  Phrases that name a project are filled from the projects there are, and the system only looks again when it is told: whatever creates, renames or deletes a project calls `updateAppShortcutParameters()`.
 //
 
 import AppIntents

@@ -44,7 +44,50 @@ nonisolated struct ChapterSection: Identifiable {
     }
 }
 
+/// How much of a chapter has been reviewed — what its header's badge shows.
+nonisolated struct ChapterReviewProgress: Equatable, Sendable {
+    /// Every page of the chapter, whatever the list's filter is showing of it.
+    var pageCount = 0
+    var unreviewedCount = 0
+
+    var isFullyReviewed: Bool { unreviewedCount == 0 }
+}
+
 nonisolated enum ChapterSections {
+
+    // MARK: Naming a new chapter
+
+    /// The number a chapter starting on `page` goes by until it has a name: one more than the chapters that begin before it, whatever those are called. (`pages` in order.)
+    static func defaultChapterNumber(forChapterStartingAt page: Page, in pages: [Page]) -> Int {
+        var earlier = 0
+        for candidate in pages {
+            if candidate.persistentModelID == page.persistentModelID { break }
+            if let title = candidate.sectionTitle, !title.isEmpty { earlier += 1 }
+        }
+        return earlier + 1
+    }
+
+    /// "Chapter 3": what a chapter is called from the moment it is marked, so the mark exists before anything has been typed.
+    static func defaultTitle(forChapterNumber number: Int) -> String {
+        String(localized: "Chapter \(number)", comment: "Default title of a newly marked chapter; the number counts the chapters before it")
+    }
+
+    // MARK: Review progress
+
+    /// Each chapter's review progress, by the page that opens it (`ChapterSection.id`), counted over *all* of the project's pages in order — not over what a filter leaves of them, which is what the lists' own sections hold.
+    static func reviewProgress(for pages: [Page]) -> [PersistentIdentifier: ChapterReviewProgress] {
+        var result: [PersistentIdentifier: ChapterReviewProgress] = [:]
+        var current: PersistentIdentifier?
+        for page in pages {
+            if let title = page.sectionTitle, !title.isEmpty { current = page.persistentModelID }
+            guard let current else { continue }
+            result[current, default: ChapterReviewProgress()].pageCount += 1
+            if !page.isDone { result[current, default: ChapterReviewProgress()].unreviewedCount += 1 }
+        }
+        return result
+    }
+
+    // MARK: Sections
 
     /// Splits an ordered page list into sections: a page with a `sectionTitle` starts a new one; pages before the first chapter form an untitled leading section.
     static func sections(for pages: [Page]) -> [ChapterSection] {
@@ -103,31 +146,46 @@ nonisolated enum ChapterSections {
 
     /// Moves one page a single visual slot up (`offset` < 0) or down: within its section, or across the neighboring header when it sits at the section's edge. `nil` when there is nowhere to go.
     static func applyingStep(of pageID: PersistentIdentifier, by offset: Int, in sections: [ChapterSection]) -> Arrangement? {
-        guard offset != 0,
-              let sectionIndex = sections.firstIndex(where: { $0.pages.contains { $0.persistentModelID == pageID } }),
-              let pageIndex = sections[sectionIndex].pages.firstIndex(where: { $0.persistentModelID == pageID }) else { return nil }
+        applyingStep(of: [pageID], by: offset, in: sections)
+    }
+
+    /// Moves each of `pageIDs` a single visual slot up (`offset` < 0) or down, the way a selection moves in any list: the pages keep their order, and one that has nowhere to go — it is at the end of the project, or right behind another moving page that is — stays where it is while the rest close up to it. `nil` when none of them can move.
+    static func applyingStep(of pageIDs: [PersistentIdentifier], by offset: Int, in sections: [ChapterSection]) -> Arrangement? {
+        guard offset != 0 else { return nil }
+        let moving = Set(pageIDs)
+        // In the direction of travel, front first: by the time a page is looked at, a moving page still in front of it is one that couldn't go any further.
+        let inOrder = sections.flatMap(\.pages).map(\.persistentModelID).filter(moving.contains)
+        let order = offset < 0 ? inOrder : inOrder.reversed()
 
         var updated = sections
-        if offset < 0 {
-            if pageIndex > 0 {
-                updated[sectionIndex].pages.swapAt(pageIndex, pageIndex - 1)
-            } else if sectionIndex > 0 {
-                let page = updated[sectionIndex].pages.remove(at: pageIndex)
-                updated[sectionIndex - 1].pages.append(page)
+        var movedAny = false
+        for pageID in order {
+            guard let sectionIndex = updated.firstIndex(where: { $0.pages.contains { $0.persistentModelID == pageID } }),
+                  let pageIndex = updated[sectionIndex].pages.firstIndex(where: { $0.persistentModelID == pageID }) else { continue }
+            if offset < 0 {
+                if pageIndex > 0 {
+                    guard !moving.contains(updated[sectionIndex].pages[pageIndex - 1].persistentModelID) else { continue }
+                    updated[sectionIndex].pages.swapAt(pageIndex, pageIndex - 1)
+                } else if sectionIndex > 0 {
+                    let page = updated[sectionIndex].pages.remove(at: pageIndex)
+                    updated[sectionIndex - 1].pages.append(page)
+                } else {
+                    continue
+                }
             } else {
-                return nil
+                if pageIndex < updated[sectionIndex].pages.count - 1 {
+                    guard !moving.contains(updated[sectionIndex].pages[pageIndex + 1].persistentModelID) else { continue }
+                    updated[sectionIndex].pages.swapAt(pageIndex, pageIndex + 1)
+                } else if sectionIndex < updated.count - 1 {
+                    let page = updated[sectionIndex].pages.remove(at: pageIndex)
+                    updated[sectionIndex + 1].pages.insert(page, at: 0)
+                } else {
+                    continue
+                }
             }
-        } else {
-            if pageIndex < updated[sectionIndex].pages.count - 1 {
-                updated[sectionIndex].pages.swapAt(pageIndex, pageIndex + 1)
-            } else if sectionIndex < updated.count - 1 {
-                let page = updated[sectionIndex].pages.remove(at: pageIndex)
-                updated[sectionIndex + 1].pages.insert(page, at: 0)
-            } else {
-                return nil
-            }
+            movedAny = true
         }
-        return arrangement(of: updated)
+        return movedAny ? arrangement(of: updated) : nil
     }
 
     /// Flattens sections back to a page order, with each surviving chapter's mark on its (possibly new) first page.

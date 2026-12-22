@@ -79,9 +79,6 @@ struct PageNumberingSettingsView: View {
             Form {
                 Section {
                     Toggle("Use printed page numbers", isOn: $isEnabled)
-                    Text("Show the numbers printed in the physical book next to MultiScan's own page numbers — in the sidebar, the Digest, exports, and reminders to rescan illustrations.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
 
                 if isEnabled {

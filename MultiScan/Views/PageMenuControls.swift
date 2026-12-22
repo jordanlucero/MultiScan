@@ -9,10 +9,13 @@
 //  ## The page context menu
 //  Top to bottom: the **page-number submenu** (its label is what the page is called — "Page 7 of 180", or "Page vii" once the project has printed numbering; inside, the page's place in the import, the quick numbering edits, and the way into the numbering sheet), Share Page Text…, the chapter items, the **Scan** submenu (file name, what recognized the text, separate / rejoin / view the original, read again), the **Adjust** submenu (rotation, contrast, black point), move up/down, insert (iOS), delete.
 //
+//  ## One page or several
+//  Every piece here takes the **pages** it acts on: one page from a page's own menu, the selection when several pages are selected (`NavigationState.actionPages` is what the toolbar and the menu bar pass). A page's context menu becomes the selection's menu (`PageSelectionMenuItems`) when the page it was opened on is one of several selected pages — as in the Finder, a menu opened on an unselected page is about that page alone.
+//
 //  ## Why the menu is a view, and where its dialogs live
 //  `pageContextMenu` is attached to every thumbnail, so whatever it does per cell is paid for every cell that scrolls into view. Two rules follow:
 //  - **The menu's content is a `View` type (`PageContextMenuItems`), not expressions written inside the `contextMenu { }` closure.** The closure runs whenever the cell's body does; a view's `body` runs when the menu is actually opened. The earlier inline version built a share payload — decoding and re-encoding the page's whole text — for each thumbnail as it appeared, which is what made long sidebars stutter.
-//  - **Nothing a menu item leads to is declared per cell.** The delete confirmation, the chapter and printed-number alerts, and the share sheet are declared once per list (`pageMenuDialogs`) and driven by a `PageMenuRequests` the items write to.
+//  - **Nothing a menu item leads to is declared per cell.** The delete confirmation, the printed-number alert, and the share sheet are declared once per list (`pageMenuDialogs`) and driven by a `PageMenuRequests` the items write to.
 //
 
 import SwiftUI
@@ -25,18 +28,20 @@ struct PageActions {
     /// Insert pages at a position; the Int is the page number to insert after (0 = at the beginning). The context menu offers these on iOS only — macOS appends through the File menu.
     var insertFromPhotos: ((Int) -> Void)?
     var insertFromFiles: ((Int) -> Void)?
-    /// Opens the artwork capture overlay for a page.
+    /// Starts capturing artwork on a page (which is brought on screen first, if it isn't).
     var captureArtwork: ((Page) -> Void)?
     /// Smart Separate after import: looks at one page / at the whole project.
     var separate: ((Page) -> Void)?
     var separateProject: (() -> Void)?
-    /// Puts a separated scan back on one page.
-    var rejoin: ((Page) -> Void)?
+    /// Puts separated scans back on one page each: every scan that one of these pages shows part of.
+    var rejoin: (([Page]) -> Void)?
     /// Shows the whole scan a separated page was cut from.
     var viewOriginalScan: ((Page) -> Void)?
-    /// Reads the page's text again with the configured engine / puts Apple Vision's text back.
-    var recognizeAgain: ((Page) -> Void)?
-    var restoreVisionText: ((Page) -> Void)?
+    /// Reads the pages' text again with the configured engine / puts Apple Vision's text back.
+    var recognizeAgain: (([Page]) -> Void)?
+    var restoreVisionText: (([Page]) -> Void)?
+    /// Opens the export panel on these pages only (the panel can still be switched to the whole project).
+    var exportPages: (([Page]) -> Void)?
     /// Opens the project's Page Numbering sheet.
     var openPageNumbering: (() -> Void)?
 }
@@ -50,18 +55,18 @@ extension Page {
 
 // MARK: - Image
 
-/// Rotate Clockwise / Rotate Counterclockwise.
+/// Rotate Clockwise / Rotate Counterclockwise, for one page or several.
 struct PageRotationButtons: View {
-    let page: Page?
-    /// Performs the rotation, so it can be undone (`NavigationState.rotatePage`).
+    let pages: [Page]
+    /// Performs the rotation, so it can be undone (`NavigationState.rotatePages`).
     let navigationState: NavigationState?
 
     /// Adds ⌘R / ⌘⇧R. Only the macOS Image menu should set this — duplicating the shortcut on context menus would make it ambiguous.
     var showsKeyboardShortcuts = false
 
     var body: some View {
-        PageRotationButton(page: page, navigationState: navigationState, direction: .clockwise, showsKeyboardShortcut: showsKeyboardShortcuts)
-        PageRotationButton(page: page, navigationState: navigationState, direction: .counterclockwise, showsKeyboardShortcut: showsKeyboardShortcuts)
+        PageRotationButton(pages: pages, navigationState: navigationState, direction: .clockwise, showsKeyboardShortcut: showsKeyboardShortcuts)
+        PageRotationButton(pages: pages, navigationState: navigationState, direction: .counterclockwise, showsKeyboardShortcut: showsKeyboardShortcuts)
     }
 }
 
@@ -71,8 +76,8 @@ struct PageRotationButton: View {
         case clockwise, counterclockwise
     }
 
-    let page: Page?
-    /// Performs the rotation, so it can be undone (`NavigationState.rotatePage`).
+    let pages: [Page]
+    /// Performs the rotation, so it can be undone (`NavigationState.rotatePages`).
     let navigationState: NavigationState?
     let direction: Direction
 
@@ -81,10 +86,8 @@ struct PageRotationButton: View {
 
     var body: some View {
         Button {
-            // `rotatePage` goes through `rotateDisplay`, which also turns the page's capture rectangles; never assign `rotation` directly.
-            if let page, let navigationState {
-                navigationState.rotatePage(page, by: direction == .clockwise ? 90 : 270)
-            }
+            // `rotatePages` goes through `rotateDisplay`, which also turns the pages' capture rectangles; never assign `rotation` directly.
+            navigationState?.rotatePages(pages, by: direction == .clockwise ? 90 : 270)
         } label: {
             switch direction {
             case .clockwise: Label("Rotate Clockwise", systemImage: "rotate.right")
@@ -94,34 +97,34 @@ struct PageRotationButton: View {
         .keyboardShortcut(showsKeyboardShortcut
             ? KeyboardShortcut("R", modifiers: direction == .clockwise ? [.command] : [.command, .shift])
             : nil)
-        .disabled(page == nil || navigationState == nil)
+        .disabled(pages.isEmpty || navigationState == nil)
     }
 }
 
-/// Increase Contrast / Increase Black Point toggles (non-destructive display adjustments).
+/// Increase Contrast / Increase Black Point toggles (non-destructive display adjustments), for one page or several. A toggle is on when every one of the pages has the adjustment; choosing it turns the adjustment on for all of them, or — when it is on — off. Undoable (`NavigationState.setFlag`).
 struct PageAdjustmentToggles: View {
-    let page: Page?
+    let pages: [Page]
+    let navigationState: NavigationState?
 
     var body: some View {
-        Toggle(isOn: Binding(
-            get: { page?.increaseContrast ?? false },
-            set: { page?.increaseContrast = $0 }
-        )) {
+        toggle(.increaseContrast) {
             Label("Increase Contrast", systemImage: "circle.lefthalf.filled")
         }
-        .disabled(page == nil)
-
-        Toggle(isOn: Binding(
-            get: { page?.increaseBlackPoint ?? false },
-            set: { page?.increaseBlackPoint = $0 }
-        )) {
+        toggle(.increaseBlackPoint) {
             Label("Increase Black Point", systemImage: "character.magnify")
         }
-        .disabled(page == nil)
+    }
+
+    private func toggle(_ flag: PageFlag, @ViewBuilder label: () -> some View) -> some View {
+        Toggle(isOn: Binding(
+            get: { !pages.isEmpty && pages.allSatisfy(flag.value(of:)) },
+            set: { navigationState?.setFlag(flag, to: $0, for: pages) }
+        ), label: label)
+        .disabled(pages.isEmpty || navigationState == nil)
     }
 }
 
-/// "Capture Artwork…" — opens the crop overlay for a page. Shown wherever a page is in context (viewer context menu, Edit menu, the review toolbar — on iOS its overflow menu).
+/// "Capture Artwork…" — starts capturing artwork on the page (`ArtworkCaptureOverlay.swift`). Shown wherever a page is in context (Edit menu, the review toolbar — on iOS its overflow menu).
 struct CaptureArtworkButton: View {
     let page: Page?
     let action: () -> Void
@@ -138,57 +141,79 @@ struct CaptureArtworkButton: View {
     }
 }
 
-/// Smart Separate for one page: Separate into Two Pages… (a whole scan) or Rejoin Separated Pages… (a page that was separated), and View Original Scan… — the whole image a separated page was cut from. The menu bar shows these as Edit ▸ Smart Separate; the page context menu and the iOS overflow menu list them inline.
-struct SmartSeparateMenuItems: View {
-    let page: Page?
-    let actions: PageActions
+/// View ▸ Line Guide and the review toolbar's Line Guide tool: the guide on or off. The same control in both places, so that the name and the symbol can't drift apart.
+struct LineGuideToggle: View {
+    @Binding var isOn: Bool
 
     var body: some View {
-        let isImporting = page?.isInImportingProject ?? false
-
-        if let page, page.isSeparated {
-            if let rejoin = actions.rejoin {
-                Button { rejoin(page) } label: {
-                    Label("Rejoin Separated Pages…", systemImage: "rectangle.portrait.on.rectangle.portrait")
-                }
-                .disabled(isImporting)
-            }
-        } else if let separate = actions.separate {
-            Button { if let page { separate(page) } } label: {
-                Label("Separate into Two Pages…", systemImage: "rectangle.split.2x1")
-            }
-            .disabled(isImporting || (page.map { !PageSeparationService.canSeparate($0) } ?? true))
-        }
-
-        if let viewOriginalScan = actions.viewOriginalScan {
-            // Only a separated page has an original that differs from what the viewer already shows.
-            Button { if let page { viewOriginalScan(page) } } label: {
-                Label("View Original Scan…", systemImage: "photo")
-            }
-            .disabled(page?.isSeparated != true)
+        Toggle(isOn: $isOn) {
+            Label("Line Guide", systemImage: "text.line.magnify")
         }
     }
 }
 
-/// Reading a page's text again: Recognize Text Again and, when a model wrote the current text, Restore Apple Vision Text….
-///
-/// Recognize Text Again acts at once (the replaced text comes back with Undo), so its title has no ellipsis — except while choosing it leads to the "which model?" question (Settings ▸ OCR Engine ▸ Always ask which model to use, and no answer being remembered).
-struct PageRecognitionMenuItems: View {
-    let page: Page?
+/// Smart Separate for the pages a menu is about. For one page: Separate into Two Pages… (a whole scan) or Rejoin Separated Pages… (a page that was separated), and View Original Scan… — the whole image a separated page was cut from. For several: Rejoin Separated Pages…, when any of them is separated (separating many scans at once is File ▸ Smart Separate Pages…, which looks at each first). The menu bar shows these as Edit ▸ Smart Separate; the page context menu and the iOS overflow menu list them inline.
+struct SmartSeparateMenuItems: View {
+    let pages: [Page]
     let actions: PageActions
 
     var body: some View {
-        let isImporting = page?.isInImportingProject ?? false
+        let isImporting = pages.first?.isInImportingProject ?? false
+
+        if pages.count > 1 {
+            if let rejoin = actions.rejoin, pages.contains(where: \.isSeparated) {
+                Button { rejoin(pages.filter(\.isSeparated)) } label: {
+                    Label("Rejoin Separated Pages…", systemImage: "rectangle.portrait.on.rectangle.portrait")
+                }
+                .disabled(isImporting)
+            }
+        } else {
+            let page = pages.first
+            if let page, page.isSeparated {
+                if let rejoin = actions.rejoin {
+                    Button { rejoin([page]) } label: {
+                        Label("Rejoin Separated Pages…", systemImage: "rectangle.portrait.on.rectangle.portrait")
+                    }
+                    .disabled(isImporting)
+                }
+            } else if let separate = actions.separate {
+                Button { if let page { separate(page) } } label: {
+                    Label("Separate into Two Pages…", systemImage: "rectangle.split.2x1")
+                }
+                .disabled(isImporting || (page.map { !PageSeparationService.canSeparate($0) } ?? true))
+            }
+
+            if let viewOriginalScan = actions.viewOriginalScan {
+                // Only a separated page has an original that differs from what the viewer already shows.
+                Button { if let page { viewOriginalScan(page) } } label: {
+                    Label("View Original Scan…", systemImage: "photo")
+                }
+                .disabled(page?.isSeparated != true)
+            }
+        }
+    }
+}
+
+/// Reading pages' text again: Recognize Text Again and, when a model wrote the current text (of any of the pages), Restore Apple Vision Text….
+///
+/// Recognize Text Again acts at once (the replaced text comes back with Undo), so its title has no ellipsis — except while choosing it leads to the "which model?" question (Settings ▸ OCR Engine ▸ Always ask which model to use, and no answer being remembered).
+struct PageRecognitionMenuItems: View {
+    let pages: [Page]
+    let actions: PageActions
+
+    var body: some View {
+        let isImporting = pages.first?.isInImportingProject ?? false
 
         if let recognizeAgain = actions.recognizeAgain {
-            Button { if let page { recognizeAgain(page) } } label: {
+            Button { recognizeAgain(pages) } label: {
                 Label(OCREngineSettings.shared.asksForModelNow ? "Recognize Text Again…" : "Recognize Text Again", systemImage: "text.viewfinder")
             }
-            .disabled(page == nil || isImporting)
+            .disabled(pages.isEmpty || isImporting)
         }
 
-        if let page, let restore = actions.restoreVisionText, PageRecognitionService.textCameFromModel(page) {
-            Button { restore(page) } label: {
+        let fromModel = pages.filter(PageRecognitionService.textCameFromModel)
+        if let restore = actions.restoreVisionText, !fromModel.isEmpty {
+            Button { restore(fromModel) } label: {
                 Label("Restore Apple Vision Text…", systemImage: "arrow.uturn.backward")
             }
             .disabled(isImporting)
@@ -196,25 +221,29 @@ struct PageRecognitionMenuItems: View {
     }
 }
 
-/// The **Scan** submenu of a page's menus (context menu, iOS overflow menu): where the page came from — its file name, and what recognized its text when that wasn't Apple Vision — then Smart Separate's items and reading the text again. What replaces or merges page text here is confirmed by the host before it acts — except Recognize Text Again, which can be undone instead.
+/// The **Scan** submenu of a page's menus (context menu, iOS overflow menu, a selection's menu): where the page came from — its file name, and what recognized its text when that wasn't Apple Vision — then Smart Separate's items and reading the text again. For several pages it is the items alone. What replaces or merges page text here is confirmed by the host before it acts — except Recognize Text Again, which can be undone instead.
 struct PageScanMenu: View {
-    let page: Page
+    let pages: [Page]
     let actions: PageActions
 
     var body: some View {
         Menu {
-            Section {
-                if let fileName = page.originalFileName {
-                    Text(fileName)
-                }
-                if let engine = page.ocrEngine, engine != "vision" {
-                    Text("Recognized by \(OCREngineKind.displayName(forProvenance: engine))", comment: "Scan submenu: OCR engine that produced the page text")
+            if pages.count == 1, let page = pages.first {
+                Section {
+                    if let fileName = page.originalFileName {
+                        Text(fileName)
+                    }
+                    if page.ocrEngine == OCREngineKind.noTextProvenance {
+                        Text("Imported Without Text", comment: "Scan submenu: the page was imported with “Don’t Recognize Text”")
+                    } else if let engine = page.ocrEngine, engine != "vision" {
+                        Text("Recognized by \(OCREngineKind.displayName(forProvenance: engine))", comment: "Scan submenu: OCR engine that produced the page text")
+                    }
                 }
             }
 
             Section {
-                SmartSeparateMenuItems(page: page, actions: actions)
-                PageRecognitionMenuItems(page: page, actions: actions)
+                SmartSeparateMenuItems(pages: pages, actions: actions)
+                PageRecognitionMenuItems(pages: pages, actions: actions)
             }
         } label: {
             Label("Scan", systemImage: "document.viewfinder")
@@ -222,18 +251,18 @@ struct PageScanMenu: View {
     }
 }
 
-/// The **Adjust** submenu: how the page's picture is shown — rotation, contrast, black point. Display only; nothing here changes the stored image.
+/// The **Adjust** submenu: how the pages' pictures are shown — rotation, contrast, black point. Display only; nothing here changes a stored image.
 struct PageAdjustMenu: View {
-    let page: Page
+    let pages: [Page]
     let navigationState: NavigationState
 
     var body: some View {
         Menu {
             Section {
-                PageRotationButtons(page: page, navigationState: navigationState)
+                PageRotationButtons(pages: pages, navigationState: navigationState)
             }
             Section {
-                PageAdjustmentToggles(page: page)
+                PageAdjustmentToggles(pages: pages, navigationState: navigationState)
             }
         } label: {
             Label("Adjust", systemImage: "slider.horizontal.3")
@@ -326,14 +355,15 @@ extension View {
 
 // MARK: - Review
 
-/// Marks the current page reviewed / not reviewed.
+/// Marks the page on screen — or the selected pages — reviewed / not reviewed.
 struct PageReviewStatusButton: View {
     let navigationState: NavigationState
 
     var body: some View {
-        let isDone = navigationState.currentPage?.isDone == true
+        let pages = navigationState.actionPages
+        let isDone = !pages.isEmpty && pages.allSatisfy(\.isDone)
         Button {
-            navigationState.toggleCurrentPageDone()
+            navigationState.toggleReviewed(pages)
         } label: {
             Label(
                 isDone ? "Mark as Not Reviewed" : "Mark as Reviewed",
@@ -362,7 +392,7 @@ struct PageOrderButton: View {
 
 // MARK: - Chapters
 
-/// "Mark Chapter Start…" / "Edit Chapter Title…" + "Remove Chapter Mark". The editing alert is owned by whoever presents these (`chapterTitleEditor`).
+/// "Mark Chapter Start" / "Edit Chapter Title" + "Remove Chapter Mark". `onEdit` starts the typing of the title in the page list (`NavigationState.beginTitlingChapter`) — there is no alert, hence no ellipsis.
 struct ChapterMenuItems: View {
     let page: Page?
     let onEdit: () -> Void
@@ -373,19 +403,17 @@ struct ChapterMenuItems: View {
     }
 }
 
-/// "Mark Chapter Start…", or "Edit Chapter Title…" on a page that starts a chapter. On its own it is the review toolbar's chapter item.
+/// "Mark Chapter Start", or "Edit Chapter Title" on a page that starts a chapter. On its own it is the review toolbar's chapter item. Both act at once — the chapter is marked as "Chapter N" and its title becomes a text field in the page list — so neither title ends in an ellipsis.
 struct ChapterTitleButton: View {
     let page: Page?
     let onEdit: () -> Void
-    /// `false` for a Mac toolbar item — see `ReviewView`'s `toolTitlesShowEllipsis`.
-    var showsEllipsis = true
 
     var body: some View {
         Button(action: onEdit) {
             if page?.sectionTitle != nil {
-                Label(showsEllipsis ? "Edit Chapter Title…" : "Edit Chapter Title", systemImage: "bookmark")
+                Label("Edit Chapter Title", systemImage: "bookmark")
             } else {
-                Label(showsEllipsis ? "Mark Chapter Start…" : "Mark Chapter Start", systemImage: "bookmark")
+                Label("Mark Chapter Start", systemImage: "bookmark")
             }
         }
         .disabled(page == nil)
@@ -409,44 +437,28 @@ struct RemoveChapterMarkButton: View {
     }
 }
 
-extension View {
-    /// The one chapter-title alert: a text field prefilled with the current title. Saving writes `sectionTitle` and marks it manual so automatic detection never overrides it.
-    func chapterTitleEditor(isPresented: Binding<Bool>, page: Page?, draft: Binding<String>) -> some View {
-        alert(
-            page?.sectionTitle == nil ? "Mark Chapter Start" : "Edit Chapter Title",
-            isPresented: isPresented
-        ) {
-            TextField("Chapter title", text: draft)
-            Button("Save") {
-                let trimmed = draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard let page, !trimmed.isEmpty else { return }
-                page.sectionTitle = trimmed
-                page.sectionTitleIsAutomatic = false
-                page.document?.lastModified = Date()
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            if let page {
-                Text("Page \(page.pageNumber) will begin this chapter in the sidebar, the Digest, and exports.")
-            }
-        }
-    }
-}
-
 // MARK: - Delete
 
 extension View {
-    /// The one "Delete Page N?" confirmation, shared by the page context menu and the Edit ▸ Delete Page… command.
-    func deletePageConfirmation(isPresented: Binding<Bool>, pageNumber: Int, onDelete: @escaping () -> Void) -> some View {
+    /// The one "Delete Page N?" / "Delete N Pages?" confirmation, shared by the page menus, the selection's menu, and the Edit ▸ Delete Page… command.
+    ///
+    /// Deleting can be undone (`NavigationState.deletePages`) — but only until the project is closed, and a scan is the one thing in a project that can't be made again. So it still asks.
+    func deletePagesConfirmation(isPresented: Binding<Bool>, pages: [Page], onDelete: @escaping () -> Void) -> some View {
         confirmationDialog(
-            "Delete Page \(pageNumber)?",
+            pages.count == 1
+                ? Text("Delete Page \(pages.first?.pageNumber ?? 0)?")
+                : Text("Delete \(pages.count) Pages?", comment: "Confirmation title; the count is two or more"),
             isPresented: isPresented,
             titleVisibility: .visible
         ) {
             Button("Delete", role: .destructive, action: onDelete)
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This will permanently delete the page from your project. This cannot be undone.")
+            if pages.count == 1 {
+                Text("This page will be deleted from your project..")
+            } else {
+                Text("These pages will be deleted from your project.")
+            }
         }
     }
 }
@@ -456,12 +468,8 @@ extension View {
 /// What a page menu has asked for that needs a dialog or a sheet. One per list (`pageMenuDialogs`), written by the menu items of whichever page was right-clicked — so the dialogs exist once, not once per thumbnail.
 @Observable
 final class PageMenuRequests {
-    /// The page whose deletion is being confirmed.
-    var pageToDelete: Page?
-
-    /// The page whose chapter title is being edited, and the text field's contents.
-    var chapterPage: Page?
-    var chapterDraft = ""
+    /// The pages whose deletion is being confirmed (none: no confirmation is up).
+    var pagesToDelete: [Page] = []
 
     /// The page whose printed number is being entered, and the text field's contents.
     var printedNumberPage: Page?
@@ -472,12 +480,7 @@ final class PageMenuRequests {
 
     /// A confirmation or alert of this list's is up. (The iPhone review view's text sheet steps aside for these.)
     var isPresentingDialog: Bool {
-        pageToDelete != nil || chapterPage != nil || printedNumberPage != nil
-    }
-
-    func editChapter(of page: Page) {
-        chapterDraft = page.sectionTitle ?? ""
-        chapterPage = page
+        !pagesToDelete.isEmpty || printedNumberPage != nil
     }
 
     func setPrintedNumber(of page: Page) {
@@ -493,6 +496,8 @@ final class PageMenuRequests {
 }
 
 /// The contents of the per-page context menu. A view of its own so that its body — which resolves the page's label and looks through the project's pages — runs when the menu opens, not for every thumbnail that scrolls past.
+///
+/// Opened on one of several selected pages it is the selection's menu instead (`PageSelectionMenuItems`).
 struct PageContextMenuItems: View {
     let page: Page
     let document: Document
@@ -501,6 +506,16 @@ struct PageContextMenuItems: View {
     let requests: PageMenuRequests
 
     var body: some View {
+        let selected = navigationState.selectedPages
+        if selected.count > 1, selected.contains(where: { $0 === page }) {
+            PageSelectionMenuItems(pages: selected, document: document, navigationState: navigationState, actions: actions, requests: requests)
+        } else {
+            pageItems
+        }
+    }
+
+    @ViewBuilder
+    private var pageItems: some View {
         let isLocked = navigationState.isStructureLocked
         let hasPageBefore = document.unwrappedPages.contains { $0.pageNumber == page.pageNumber - 1 }
         let hasPageAfter = document.unwrappedPages.contains { $0.pageNumber == page.pageNumber + 1 }
@@ -522,15 +537,27 @@ struct PageContextMenuItems: View {
                 Label("Share Page Text…", systemImage: "square.and.arrow.up")
             }
             .disabled(page.recognitionState == .pending)
+
+            #if os(iOS)
+            // Into Select mode, starting with this page — the way Files and Mail offer it on a long press. (The Mac selects with ⌘ and ⇧.)
+            if !navigationState.selection.isSelecting {
+                Button {
+                    withAnimation { navigationState.selection.begin(with: page.persistentModelID) }
+                } label: {
+                    Label("Select", systemImage: "checkmark.circle")
+                }
+            }
+            #endif
         }
 
         Section {
-            ChapterMenuItems(page: page) { requests.editChapter(of: page) }
+            // Typed in the list this menu belongs to: the chapter's header turns into a text field.
+            ChapterMenuItems(page: page) { navigationState.beginTitlingChapter(at: page) }
         }
 
         Section {
-            PageScanMenu(page: page, actions: actions)
-            PageAdjustMenu(page: page, navigationState: navigationState)
+            PageScanMenu(pages: [page], actions: actions)
+            PageAdjustMenu(pages: [page], navigationState: navigationState)
         }
 
         // Reordering (undoable, through NavigationState)
@@ -561,7 +588,7 @@ struct PageContextMenuItems: View {
 
         Section {
             Button(role: .destructive) {
-                requests.pageToDelete = page
+                requests.pagesToDelete = [page]
             } label: {
                 Label("Delete Page…", systemImage: "trash")
             }
@@ -589,7 +616,79 @@ struct PageContextMenuItems: View {
     #endif
 }
 
-/// Everything the page menus of one list can lead to, declared once: the delete confirmation, the chapter-title and printed-number alerts, and the share sheet.
+/// What can be done with the selected pages together: the context menu of a selected page (the Mac, and iOS in Select mode) and the menu of the selection bar (`PageSelectionBar`, where one selected page is a selection too).
+///
+/// Top to bottom: export only these pages, the review mark, the **Scan** submenu (rejoin, read again, Apple Vision's text), the **Adjust** submenu, move up/down, delete. What is about one page — its printed number, a chapter starting on it, separating it, inserting pages beside it — isn't here.
+struct PageSelectionMenuItems: View {
+    /// The selected pages, in page order.
+    let pages: [Page]
+    let document: Document
+    let navigationState: NavigationState
+    let actions: PageActions
+    let requests: PageMenuRequests
+    /// Says how many pages the menu is about, as the first section's title. The selection bar leaves it out: it shows the count itself.
+    var showsCount = true
+
+    var body: some View {
+        let isLocked = navigationState.isStructureLocked
+        let allReviewed = !pages.isEmpty && pages.allSatisfy(\.isDone)
+
+        Section {
+            if let exportPages = actions.exportPages {
+                Button { exportPages(pages) } label: {
+                    Label(pages.count == 1 ? "Export Selected Page…" : "Export Selected Pages…", systemImage: "square.and.arrow.up")
+                }
+                // Pages that haven't been read have no text to export.
+                .disabled(pages.allSatisfy { $0.recognitionState == .pending })
+            }
+
+            Button { navigationState.toggleReviewed(pages) } label: {
+                Label(
+                    allReviewed ? "Mark as Not Reviewed" : "Mark as Reviewed",
+                    systemImage: allReviewed ? "checkmark.circle.fill" : "checkmark.circle"
+                )
+            }
+        } header: {
+            if showsCount {
+                Text("\(pages.count) Pages Selected", comment: "Title of the menu for several selected pages; the count is two or more")
+            }
+        }
+
+        Section {
+            PageScanMenu(pages: pages, actions: actions)
+            PageAdjustMenu(pages: pages, navigationState: navigationState)
+        }
+
+        // Reordering (undoable, through NavigationState): each selected page moves one place.
+        Section {
+            Button { navigationState.movePages(pages, by: -1) } label: {
+                Label(pages.count == 1 ? "Move Page Up" : "Move Pages Up", systemImage: "arrow.up")
+            }
+            .disabled(!navigationState.canMovePages(pages, by: -1))
+
+            Button { navigationState.movePages(pages, by: 1) } label: {
+                Label(pages.count == 1 ? "Move Page Down" : "Move Pages Down", systemImage: "arrow.down")
+            }
+            .disabled(!navigationState.canMovePages(pages, by: 1))
+        }
+
+        Section {
+            Button(role: .destructive) {
+                requests.pagesToDelete = pages
+            } label: {
+                if pages.count == 1 {
+                    Label("Delete Page…", systemImage: "trash")
+                } else {
+                    Label("Delete \(pages.count) Pages…", systemImage: "trash")
+                }
+            }
+            // A project keeps at least one page.
+            .disabled(pages.count >= document.unwrappedPages.count || isLocked)
+        }
+    }
+}
+
+/// Everything the page menus of one list can lead to, declared once: the delete confirmation, the printed-number alert, and the share sheet. (A chapter's title is typed in the list itself.)
 private struct PageMenuDialogs: ViewModifier {
     @Bindable var requests: PageMenuRequests
     let navigationState: NavigationState
@@ -598,25 +697,24 @@ private struct PageMenuDialogs: ViewModifier {
 
     func body(content: Content) -> some View {
         // Captured for the button's action: the request is cleared as the dialog goes away, and which happens first isn't promised.
-        let pageToDelete = requests.pageToDelete
+        let pagesToDelete = requests.pagesToDelete
 
         content
-            .deletePageConfirmation(
-                isPresented: Binding(get: { requests.pageToDelete != nil }, set: { if !$0 { requests.pageToDelete = nil } }),
-                pageNumber: pageToDelete?.pageNumber ?? 0
+            .deletePagesConfirmation(
+                isPresented: Binding(get: { !requests.pagesToDelete.isEmpty }, set: { if !$0 { requests.pagesToDelete = [] } }),
+                pages: pagesToDelete
             ) {
-                guard let page = pageToDelete else { return }
-                // ⚠️ The request is over before the page goes — not when the dialog's binding is set afterwards. With the deletion's animated update still waiting, SwiftUI re-read this body *while* the binding was clearing the request (an `@Observable` tells its observers before the value changes), saw the page still asked for, and never looked again: the dialog came back, for a page that was gone (measured on macOS 27, deleting a page ahead of the one on screen).
-                requests.pageToDelete = nil
+                guard !pagesToDelete.isEmpty else { return }
+                // ⚠️ The request is over before the pages go — not when the dialog's binding is set afterwards. With the deletion's animated update still waiting, SwiftUI re-read this body *while* the binding was clearing the request (an `@Observable` tells its observers before the value changes), saw the page still asked for, and never looked again: the dialog came back, for a page that was gone (measured on macOS 27, deleting a page ahead of the one on screen; found by tracing the real app, as a small copy of these views doesn't show it).
+                requests.pagesToDelete = []
                 withAnimation {
-                    navigationState.deletePage(page, modelContext: modelContext)
+                    navigationState.deletePages(pagesToDelete, modelContext: modelContext)
+                    // Select mode has done what it was entered for (as in Photos).
+                    if navigationState.selection.isSelecting, navigationState.selection.isEmpty {
+                        navigationState.selection.end()
+                    }
                 }
             }
-            .chapterTitleEditor(
-                isPresented: Binding(get: { requests.chapterPage != nil }, set: { if !$0 { requests.chapterPage = nil } }),
-                page: requests.chapterPage,
-                draft: $requests.chapterDraft
-            )
             .printedPageNumberEditor(page: $requests.printedNumberPage, draft: $requests.printedNumberDraft)
             .exportShareSheet(item: $requests.shareItem)
     }
@@ -698,7 +796,7 @@ struct PageStatisticsLabel: View {
     navigationState.setupNavigation(for: numbered)
     let actions = PageActions(
         separate: { _ in }, rejoin: { _ in }, viewOriginalScan: { _ in },
-        recognizeAgain: { _ in }, restoreVisionText: { _ in }, openPageNumbering: {}
+        recognizeAgain: { _ in }, restoreVisionText: { _ in }, exportPages: { _ in }, openPageNumbering: {}
     )
 
     return Form {
@@ -706,8 +804,8 @@ struct PageStatisticsLabel: View {
             if let document = page.document {
                 Section("\(document.name) — project page \(page.pageNumber)") {
                     PageNumberMenu(page: page, document: document, onSetPrintedNumber: {}, onOpenNumbering: {})
-                    PageScanMenu(page: page, actions: actions)
-                    PageAdjustMenu(page: page, navigationState: navigationState)
+                    PageScanMenu(pages: [page], actions: actions)
+                    PageAdjustMenu(pages: [page], navigationState: navigationState)
                     // The whole menu, as the sidebar and the page grid attach it.
                     Text("Right-click for the page’s whole menu")
                         .foregroundStyle(.secondary)
@@ -720,5 +818,35 @@ struct PageStatisticsLabel: View {
     }
     .formStyle(.grouped)
     .frame(width: 420, height: 760)
+    .modelContainer(container)
+}
+
+// The menu for several selected pages: two separated halves (one read by a model) and an ordinary page.
+#Preview("Selection menu") {
+    let container = previewContainer()
+    let document = Document(name: "Selection", totalPages: 4)
+    container.mainContext.insert(document)
+    let pages = (1...4).map {
+        Page(pageNumber: $0, text: "Sample text for page \($0).", imageData: nil, originalFileName: "IMG_\(7300 + $0).HEIC")
+    }
+    for page in pages { page.document = document }
+    document.pages = pages
+    try? container.mainContext.save()
+    pages[1].ocrEngine = "appleintelligence"
+    pages[2].isDone = true
+
+    let navigationState = NavigationState()
+    navigationState.setupNavigation(for: document)
+    navigationState.selectPages(pages.prefix(3).map(\.persistentModelID))
+    let actions = PageActions(
+        separate: { _ in }, rejoin: { _ in }, viewOriginalScan: { _ in },
+        recognizeAgain: { _ in }, restoreVisionText: { _ in }, exportPages: { _ in }, openPageNumbering: {}
+    )
+
+    return Menu("Three pages selected") {
+        PageSelectionMenuItems(pages: navigationState.selectedPages, document: document, navigationState: navigationState, actions: actions, requests: PageMenuRequests())
+    }
+    .padding(40)
+    .frame(width: 320, height: 200)
     .modelContainer(container)
 }

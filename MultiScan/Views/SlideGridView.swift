@@ -6,7 +6,9 @@
 //
 //  While the project is being imported into, the bottom bar carries an **Import Status** button (spinner + label) that goes back to the status view — a toolbar item, not a cell of the grid, for the same reason the sidebar pins its entry outside the list. Pages waiting to be read show a spinner beside their label.
 //
-//  2.0: feature parity with the thumbnail sidebar — the grid filters by review status (the same `PageFilterOption` stored in `@AppStorage(DefaultsKey.filterOption)`) as well as by text, syncs both into `NavigationState` so Previous/Next honor the filter, and shows pages in the same collapsible chapter sections (`ChapterDisclosureHeader`, fold state shared through `NavigationState.collapsedChapters`) with the same collection-aware drag reordering (see `ThumbnailPageList`). The search field sits in the bottom bar with the status filter next to it (`DefaultToolbarItem(kind: .search, placement: .bottomBar)` + a `ToolbarItem` — the iOS 26 Mail/Messages arrangement), so the sheet's top bar keeps just the title and the add/done actions.
+//  **Selecting several pages**: "Select" in the top bar turns on Select mode (`NavigationState.selection`, see `PageSelection.swift`). A tap then selects a page instead of going to it, the title counts the selection, and `PageSelectionBar` is pinned under the grid with what can be done — the same bar the thumbnail sidebar shows on iPad. Dragging a selected page moves the whole selection. The mode ends with Done, and with the sheet.
+//
+//  2.0: feature parity with the thumbnail sidebar — the grid filters by review status and by chapter (`NavigationState.activeStatusFilter` and `chapterFilter` — the project's own, so the sidebar and the grid always agree) as well as by text, syncs the text into `NavigationState` so Previous/Next honor the filter, and shows pages in the same collapsible chapter sections (`ChapterSectionHeader` — the same header, with its review badge and its title typed in place — fold state shared through `NavigationState.collapsedChapters`) with the same collection-aware drag reordering (see `ThumbnailPageList`). The search field sits in the bottom bar with the status filter next to it (`DefaultToolbarItem(kind: .search, placement: .bottomBar)` + a `ToolbarItem` — the iOS 26 Mail/Messages arrangement), so the sheet's top bar keeps just the title and the add/done actions.
 //
 
 #if os(iOS)
@@ -30,9 +32,8 @@ struct SlideGridView: View {
     /// Page actions that are presented by the review view, not by this sheet (artwork capture, separate / rejoin, read again). The grid dismisses itself before handing one over — iOS presents one sheet per host.
     var actions = PageActions()
 
-    @AppStorage(DefaultsKey.filterOption) private var filterOptionString = "all"
     @State private var searchText = ""
-    /// What the cells' context menus have asked for (delete confirmation, chapter and printed-number alerts, share).
+    /// What the cells' context menus have asked for (delete confirmation, printed-number alert, share).
     @State private var menuRequests = PageMenuRequests()
     private let pipeline = ProjectImportPipeline.shared
     @State private var selectedPhotos: [PhotosPickerItem] = []
@@ -49,16 +50,16 @@ struct SlideGridView: View {
     ]
 
     private var filterOption: PageFilterOption {
-        PageFilterOption(rawValue: filterOptionString) ?? .all
+        navigationState.activeStatusFilter
     }
 
     private var isAnyFilterActive: Bool {
-        filterOption != .all || !searchText.isEmpty
+        filterOption != .all || !searchText.isEmpty || navigationState.isChapterFilterActive
     }
 
     private var filteredPages: [Page] {
         _ = navigationState.pageOrderVersion
-        return PageFilter.apply(to: document.unwrappedPages, option: filterOption, searchText: searchText)
+        return PageFilter.apply(to: document.unwrappedPages, option: filterOption, chapters: navigationState.chapterFilter, searchText: searchText)
     }
 
     private var hasAddCallbacks: Bool {
@@ -80,11 +81,11 @@ struct SlideGridView: View {
                 showFileImporter = true
             }
         }
-        func forwarding(_ action: ((Page) -> Void)?) -> ((Page) -> Void)? {
+        func forwarding<Subject>(_ action: ((Subject) -> Void)?) -> ((Subject) -> Void)? {
             guard let action else { return nil }
-            return { page in
+            return { subject in
                 dismiss()
-                action(page)
+                action(subject)
             }
         }
         result.captureArtwork = forwarding(actions.captureArtwork)
@@ -93,6 +94,7 @@ struct SlideGridView: View {
         result.viewOriginalScan = forwarding(actions.viewOriginalScan)
         result.recognizeAgain = forwarding(actions.recognizeAgain)
         result.restoreVisionText = forwarding(actions.restoreVisionText)
+        result.exportPages = forwarding(actions.exportPages)
         if let openPageNumbering = actions.openPageNumbering {
             result.openPageNumbering = {
                 dismiss()
@@ -108,8 +110,14 @@ struct SlideGridView: View {
         let collapsed = navigationState.collapsedChapters
         let labels = document.pageLabels()
         let activity = pipeline.activity(for: document)
+        // Counted over the whole project: a filter must not make a chapter look reviewed.
+        let reviewProgress = ChapterSections.reviewProgress(for: document.sortedPages)
+        let selectedIDs = navigationState.selection.ids
+        let isSelecting = navigationState.selection.isSelecting
+        let isReorderEnabled = !isAnyFilterActive && activity == nil
 
         NavigationStack {
+            ScrollViewReader { proxy in
             ScrollView {
                 let currentPageNumber = navigationState.currentPageNumber
 
@@ -119,14 +127,17 @@ struct SlideGridView: View {
                             if !section.isFolded(in: collapsed) {
                                 ForEach(section.pages) { page in
                                     Button {
-                                        navigationState.goToPage(pageNumber: page.pageNumber)
-                                        dismiss()
+                                        // In Select mode a tap selects; otherwise it goes to the page, and the grid has done its job.
+                                        navigationState.choosePage(page)
+                                        if !isSelecting { dismiss() }
                                     } label: {
                                         SlideGridCell(
                                             page: page,
                                             isSelected: currentPageNumber == page.pageNumber,
                                             label: labels[page.pageNumber],
-                                            activity: activity
+                                            activity: activity,
+                                            isInSelection: selectedIDs.contains(page.persistentModelID),
+                                            showsSelectionMark: isSelecting
                                         )
                                     }
                                     .buttonStyle(.plain)
@@ -135,14 +146,11 @@ struct SlideGridView: View {
                                 .reorderable(collectionID: section.id)
                             }
                         } header: {
-                            if let title = section.title {
-                                ChapterDisclosureHeader(
-                                    title: title,
-                                    pageCount: section.pages.count,
-                                    isExpanded: Binding(
-                                        get: { !navigationState.isChapterCollapsed(section.id) },
-                                        set: { navigationState.setChapter(section.id, collapsed: !$0) }
-                                    )
+                            if section.title != nil {
+                                ChapterSectionHeader(
+                                    section: section,
+                                    progress: reviewProgress[section.id] ?? ChapterReviewProgress(),
+                                    navigationState: navigationState
                                 )
                             }
                         }
@@ -151,7 +159,7 @@ struct SlideGridView: View {
                 .padding()
                 .animation(.easeInOut(duration: 0.3), value: navigationState.pageOrderVersion)
                 .animation(.snappy(duration: 0.25), value: collapsed)
-                .reorderContainer(for: Page.self, in: PersistentIdentifier.self, isEnabled: !isAnyFilterActive && activity == nil) { difference in
+                .reorderContainer(for: Page.self, in: PersistentIdentifier.self, isEnabled: isReorderEnabled) { difference in
                     let targetID: PersistentIdentifier?
                     switch difference.destination.position {
                     case .before(let id): targetID = id
@@ -159,6 +167,8 @@ struct SlideGridView: View {
                     }
                     navigationState.applyReorder(of: difference.sources, toChapter: difference.destination.collectionID, before: targetID)
                 }
+                // A drag that starts on a selected page takes the selection along.
+                .pageSelectionDrag(navigationState: navigationState, isEnabled: isReorderEnabled)
 
                 if pages.isEmpty {
                     if isAnyFilterActive {
@@ -171,6 +181,21 @@ struct SlideGridView: View {
                     }
                 }
             }
+            // The names suggested for a chapter title being typed (`ChapterTitleField`).
+            .renameSuggestionsOverlay()
+            // A chapter being named: from a cell's menu here, or from the review view's Chapter tool, which opens this sheet for it (there is no other place on iPhone to type a chapter's title in).
+            .onChange(of: navigationState.chapterBeingTitled, initial: true) { _, chapter in
+                guard let chapter else { return }
+                // A chapter whose first page the filter hides has no header here: it keeps the name it was marked with.
+                guard pages.contains(where: { $0.persistentModelID == chapter }) else {
+                    navigationState.endTitlingChapter()
+                    return
+                }
+                if navigationState.revealsChapterBeingTitled {
+                    withAnimation { proxy.scrollTo(chapter, anchor: .center) }
+                }
+            }
+            }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if isAddingPages {
                     AddingPagesIndicator()
@@ -178,14 +203,29 @@ struct SlideGridView: View {
                 }
             }
             .animation(.default, value: isAddingPages)
+            // Select mode's bar: what can be done with the selected pages.
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if isSelecting {
+                    PageSelectionBar(document: document, navigationState: navigationState, actions: cellActions, requests: menuRequests)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .animation(.default, value: isSelecting)
+            // A selected page the grid stops showing (a filter, a search, a deletion) stops being selected.
+            .onChange(of: pages.map(\.persistentModelID)) { _, visible in
+                navigationState.pruneSelection(toVisible: Set(visible))
+            }
+            // The selection doesn't outlive the grid: nothing else on iPhone shows it.
+            .onDisappear { navigationState.selection.end() }
             .pageMenuDialogs(menuRequests, navigationState: navigationState)
             // The "which model?" question for pages added from this sheet: it is the frontmost presenter while it is up.
             .engineChoicePrompt()
             .searchable(text: $searchText, prompt: "Search")
-            .navigationTitle("Pages")
+            .navigationTitle(isSelecting ? selectionTitle(count: selectedIDs.count) : Text("Pages"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if hasAddCallbacks {
+                // While pages are being selected the top bar is about the selection: Done ends it, and adding pages and closing the grid wait.
+                if !isSelecting, hasAddCallbacks {
                     ToolbarItem(placement: .navigation) {
                         Menu {
                             if onAddPhotos != nil {
@@ -210,11 +250,17 @@ struct SlideGridView: View {
                     }
                 }
 
-                ToolbarItem(placement: .confirmationAction) {
-                    Button { dismiss() } label: {
-                        Image(systemName: "checkmark")
+                ToolbarItem(placement: .topBarTrailing) {
+                    PageSelectModeButton(navigationState: navigationState)
+                }
+
+                if !isSelecting {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button { dismiss() } label: {
+                            Image(systemName: "checkmark")
+                        }
+                        .buttonStyle(.glassProminent)
                     }
-                    .buttonStyle(.glassProminent)
                 }
 
                 // Back to the Import Status view, for as long as there is an import to look at.
@@ -233,9 +279,10 @@ struct SlideGridView: View {
                 ToolbarSpacer(.fixed, placement: .bottomBar)
                 ToolbarItem(placement: .bottomBar) {
                     PageStatusFilterMenu(
-                        filterOptionString: $filterOptionString,
+                        filterOption: Bindable(navigationState).activeStatusFilter,
                         visiblePageCount: pages.count,
-                        totalPageCount: document.unwrappedPages.count
+                        totalPageCount: document.unwrappedPages.count,
+                        navigationState: navigationState
                     )
                 }
             }
@@ -262,12 +309,20 @@ struct SlideGridView: View {
                 navigationState.revealCurrentPage()
             }
             // Filter-aware Previous/Next on iPhone too.
-            .onChange(of: filterOptionString, initial: true) { _, _ in
-                navigationState.activeStatusFilter = filterOption
-            }
             .onChange(of: searchText, initial: true) { _, newValue in
                 navigationState.activeSearchText = newValue
             }
+        }
+    }
+}
+
+extension SlideGridView {
+    /// The grid's title in Select mode.
+    fileprivate func selectionTitle(count: Int) -> Text {
+        switch count {
+        case 0: Text("Select Pages", comment: "Shown in the selection bar while no page is selected yet")
+        case 1: Text("1 Page Selected")
+        default: Text("\(count) Pages Selected")
         }
     }
 }
@@ -280,6 +335,10 @@ struct SlideGridCell: View {
     let isSelected: Bool
     let label: PageDisplayLabel
     var activity: ImportActivity?
+    /// One of the pages selected in Select mode (see `ThumbnailView.isInSelection`).
+    var isInSelection = false
+    /// Select mode: the cell carries a selection circle.
+    var showsSelectionMark = false
 
     var body: some View {
         VStack(spacing: 6) {
@@ -287,16 +346,22 @@ struct SlideGridCell: View {
                 // Thumbnail image
                 ZStack {
                     RoundedRectangle(cornerRadius: 6)
-                        .fill(Color.gray.opacity(0.1))
+                        .fill(isInSelection ? AnyShapeStyle(Color.accentColor.opacity(0.22)) : AnyShapeStyle(Color.gray.opacity(0.1)))
 
                     PageThumbnailImage(page: page)
                 }
                 .aspectRatio(8.5/11, contentMode: .fit)
                 .clipShape(RoundedRectangle(cornerRadius: 6))
                 .overlay {
-                    if isSelected {
+                    if isSelected || isInSelection {
                         RoundedRectangle(cornerRadius: 6)
                             .stroke(Color.accentColor, lineWidth: 2)
+                    }
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    if showsSelectionMark {
+                        PageSelectionMark(isSelected: isInSelection)
+                            .transition(.opacity)
                     }
                 }
 
@@ -310,11 +375,11 @@ struct SlideGridCell: View {
             }
 
             // "Page 5", the printed number when the project has one, and a spinner while the page is waiting to be read.
-            PageLabelText(page: page, isSelected: isSelected, label: label, activity: activity, font: .caption2)
+            PageLabelText(page: page, isSelected: isSelected || isInSelection, label: label, activity: activity, font: .caption2)
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(label.short)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityAddTraits(isSelected || isInSelection ? .isSelected : [])
     }
 }
 

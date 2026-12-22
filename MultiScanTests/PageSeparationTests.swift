@@ -214,11 +214,18 @@ struct PageSeparationTests {
         let state = NavigationState(settings: NavigationSettings(defaults: Fixtures.defaults("separation-\(UUID().uuidString)")))
         state.setupNavigation(for: document)
         state.goToPage(pageNumber: 2)
-        second.attributedText = NSAttributedString(string: second.plainText + "\nEDITED BY HAND")
+        // An edit by hand, as the editor makes it: added to the text, whose reference to the illustration stays.
+        let edited = NSMutableAttributedString(attributedString: second.attributedText)
+        edited.append(NSAttributedString(string: "\nEDITED BY HAND", attributes: [.font: PageTextStyle.storageFont]))
+        second.attributedText = edited
         TextExportCacheService.replaceEntry(for: second, in: document)
 
         document.recalculateStorageSize() // the hand edit above isn't a tracked change
-        let survivor = try await PageSeparationService.rejoin(second, navigationState: state, context: context)
+        let secondID = try #require(second.uuid)
+        let rightHalfText = second.plainText
+        let leftHalfText = page.plainText
+        let rejoinResult = try await PageSeparationService.rejoin(second, navigationState: state, context: context)
+        let survivor = rejoinResult.survivor
         #expect(survivor === page)
         #expect(document.cachedStorageBytes == Self.recountedStorage(of: document))
         let rejoined = Fixtures.sortedPages(of: document)
@@ -236,6 +243,48 @@ struct PageSeparationTests {
         #expect(page.printedPageLabel == "41" && rejoined[1].printedPageLabel == "42")
         let cacheAfter = try #require(TextExportCacheService.loadFreshCache(from: document))
         #expect(cacheAfter.pages.map(\.pageNumber) == [1, 2])
+
+        // — Undo the rejoin: both pages again, each as it was, sharing the scan —
+        let undoManager = UndoManager()
+        undoManager.groupsByEvent = false
+        state.undoManager = undoManager
+        undoManager.beginUndoGrouping()
+        state.registerStructureChange(rejoinResult.change, actionName: "Rejoin Separated Pages")
+        undoManager.endUndoGrouping()
+        let joinedText = page.plainText
+
+        undoManager.undo()
+        let halves = Fixtures.sortedPages(of: document)
+        #expect(halves.count == 3 && document.totalPages == 3)
+        #expect(halves[0] === page && halves[2].plainText == "after" && halves[2].pageNumber == 3)
+        let restored = halves[1]
+        #expect(restored.uuid == secondID)
+        #expect(restored.plainText == rightHalfText && page.plainText == leftHalfText)
+        #expect(page.imageData == nil && restored.imageData == nil)
+        #expect(page.sharedScan != nil && page.sharedScan === restored.sharedScan)
+        #expect(document.unwrappedSharedScans.count == 1)
+        #expect(page.sourceImageData == data)
+        #expect(page.imageCrop == firstCrop && restored.imageCrop == secondCrop)
+        #expect(page.splitPosition == 1 && restored.splitPosition == 2)
+        #expect(page.originalFileName == "scan.jpg (1 of 2)" && restored.originalFileName == "scan.jpg (2 of 2)")
+        // The illustration is back on the half it was cut from, and that half's text still refers to it.
+        #expect(restored.unwrappedCaptures.count == 1 && page.unwrappedCaptures.isEmpty)
+        #expect(InlineAttachments.captureIDs(in: restored.attributedText) == [capture.uuid].compactMap { $0 })
+        #expect(page.printedPageLabel == "41" && restored.printedPageLabel == "42")
+        #expect(document.cachedStorageBytes == Self.recountedStorage(of: document))
+        let cacheUndone = try #require(TextExportCacheService.loadFreshCache(from: document))
+        #expect(cacheUndone.pages.map(\.pageNumber) == [1, 2, 3])
+        #expect(cacheUndone.pages[1].plainText == rightHalfText)
+
+        // — Redo: one page again, with the text it had —
+        #expect(undoManager.redoActionName == "Rejoin Separated Pages")
+        undoManager.redo()
+        #expect(Fixtures.sortedPages(of: document).count == 2 && document.totalPages == 2)
+        #expect(page.imageData == data && page.sharedScan == nil && page.splitPosition == 0)
+        #expect(document.unwrappedSharedScans.isEmpty)
+        #expect(page.plainText == joinedText)
+        #expect(page.unwrappedCaptures.count == 1)
+        #expect(undoManager.canUndo)
     }
 
     /// What `recalculateStorageSize()` makes of the project, leaving the stored figure as it was.

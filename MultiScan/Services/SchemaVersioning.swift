@@ -26,10 +26,12 @@
 //  | Remove property          | NO    | Yes           |
 //  | Rename property          | NO    | Yes           |
 //  | Change property type     | NO    | Yes           |
+//  | Change what is inside a  | NO    | Yes           |
+//  | stored `Data` blob       |       |               |
+//
+//  Why the last four are never done lightly: another device, or an older build, goes on using the old shape. A renamed or removed property loses its data there (or crashes the build that expects it), a retyped one fails to sync, and a blob in a new format decodes as nothing and is then written back empty. A field that is only added is simply ignored by builds that don't know it.
 //
 //  ## Version History
-//
-//  See CLAUDE.md for detailed version history.
 //
 //  | Version | Notes                                                        |
 //  |---------|--------------------------------------------------------------|
@@ -63,12 +65,13 @@ nonisolated enum SchemaVersioning {
     /// - Removing a property from Document or Page
     /// - Renaming a property
     /// - Changing a property's type
+    /// - Changing the format inside a stored `Data` blob (what versions 2 and 3 were)
     ///
     /// **When NOT to bump:**
     /// - Adding a new property with a default value
     /// - Adding a new @Model class
     ///
-    /// After bumping, update the version history in CLAUDE.md and add handling
+    /// After bumping, update the version history at the top of this file and add handling
     /// in SchemaValidationService for the migration path.
     ///
     /// Version 2 (2.0 preview builds): rich text data format changed to RTF. Older app

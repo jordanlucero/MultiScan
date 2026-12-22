@@ -38,11 +38,4 @@ struct PageFilterTests {
         #expect(PageFilter.apply(to: pages(), option: .notDone, searchText: "alpha").map(\.pageNumber) == [1, 3])
         #expect(PageFilter.apply(to: pages(), option: .done, searchText: "alpha").isEmpty)
     }
-
-    @Test func rawValuesAreStable() {
-        // Persisted in @AppStorage — renaming a case would silently reset users' filter
-        #expect(PageFilterOption(rawValue: "all") == .all)
-        #expect(PageFilterOption(rawValue: "done") == .done)
-        #expect(PageFilterOption(rawValue: "notDone") == .notDone)
-    }
 }

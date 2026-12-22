@@ -14,6 +14,8 @@ struct GetProjectTextIntent: AppIntent {
         categoryName: "Projects"
     )
 
+    // No `allowedExecutionTargets`, unlike the other intents, on purpose: those need the app's own process (its windows, the main context, the import pipeline), while this one only reads through `ProjectStore`.
+
     /// The whole recognized text of a scanned document is not for a locked device (the default policy allows an intent to run there).
     nonisolated static var authenticationPolicy: IntentAuthenticationPolicy { .requiresAuthentication }
 

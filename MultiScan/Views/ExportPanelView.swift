@@ -7,29 +7,113 @@
 //  Cache-based export, and **one way out: Share…**. The share sheet gives each destination what suits it — text to Messages and Notes, a file named after the project to Files, AirDrop, and Mail — and carries Copy and saving to a file itself (see `ExportShareSheet.swift`). There are no separate Copy and Save As… buttons.
 //  The panel also surfaces draft-capture reminders so the user sees what still needs a better scan before the text leaves the app.
 //
+//  **Several projects at once.** Opened for a selection of projects on Home (`init(projects:)`), the panel has a **Projects** control at the top of the options: a file for each project, or all of them in one file — in an order that is set right there, each under its name as a heading. Either way every project is exported with the same options. With a file each, the preview shows one of them at a time (the menu in its header says which); Share… hands over all of them.
+//
+//  **Some pages or all of them.** Opened for a selection of pages ("Export Selected Pages…") the panel exports those — and says so, in a **Pages** control at the top of the options that switches between the selected pages and the whole project. That control is the way back for whoever didn't mean to leave the rest out: nothing has left the app yet, and the preview shows exactly what will. It is also there, set to the whole project, when Export Project Text… is chosen while pages happen to be selected. With no selection it isn't shown.
+//
 
 import SwiftUI
 import SwiftData
 import UniformTypeIdentifiers
 
 struct ExportPanelView: View {
-    /// Document to export (enables cache-based export for performance)
+    /// Document to export (enables cache-based export for performance). With several projects, the first of them.
     let document: Document
+    /// The pages selected in the page list, when the export can be limited to them. Empty: the panel is about the whole project and offers no choice.
+    var selectedPageIDs: [PersistentIdentifier] = []
 
     @Environment(\.dismiss) private var dismiss
 
+    /// Which pages are exported. Session state of this panel — never a stored preference: leaving pages out of an export is something to choose each time.
+    @State private var scope: ExportScope
+
+    /// The projects exported, in the order they go into one file. One project: the ordinary panel. More: a selection on Home.
+    @State private var projects: [Document]
+    /// Several projects: all in one file, or a file each. Remembered, like the export options.
+    @AppStorage(DefaultsKey.exportCombinesProjects) private var combinesProjects = false
+
     @State private var settings = ExportSettings()
-    @State private var exportResult: TextExportResult = .empty
+    /// What Share… hands over: one text, or — several projects, a file each — one per project.
+    @State private var results: [TextExportResult] = []
+    /// Which of several files the preview shows.
+    @State private var previewedFile = 0
     @State private var isLoading = false
     @State private var exportTask: Task<Void, Never>?
     @State private var debounceTask: Task<Void, Never>?
 
-    /// Convenience accessor for page count display
-    private var pageCount: Int { document.unwrappedPages.count }
+    init(document: Document, selectedPageIDs: [PersistentIdentifier] = [], startsWithSelection: Bool = false) {
+        self.document = document
+        self.selectedPageIDs = selectedPageIDs
+        _scope = State(initialValue: startsWithSelection && !selectedPageIDs.isEmpty ? .selection : .project)
+        _projects = State(initialValue: [document])
+    }
+
+    /// An export of several projects together. `projects` must not be empty; the panel opens with them oldest first, the order a document scanned in parts was scanned in.
+    init(projects: [Document]) {
+        let ordered = ProjectCombiner.defaultOrder(projects)
+        document = ordered[0]
+        _scope = State(initialValue: .project)
+        _projects = State(initialValue: ordered)
+    }
+
+    private var isSeveralProjects: Bool { projects.count > 1 }
+
+    /// The text in the preview.
+    private var exportResult: TextExportResult {
+        results.indices.contains(previewedFile) ? results[previewedFile] : results.first ?? .empty
+    }
+
+    /// The selected pages that are still in the project.
+    private var selectedPageCount: Int {
+        let ids = Set(selectedPageIDs)
+        return document.unwrappedPages.count { ids.contains($0.persistentModelID) }
+    }
+
+    /// What the export is limited to, if anything.
+    private var exportedPageIDs: Set<PersistentIdentifier>? {
+        scope == .selection && selectedPageCount > 0 ? Set(selectedPageIDs) : nil
+    }
+
+    /// How many pages the previewed text holds.
+    private var pageCount: Int {
+        if isSeveralProjects { return exportResult.pageCount }
+        return exportedPageIDs == nil ? document.unwrappedPages.count : selectedPageCount
+    }
+
+    /// The Pages control, where there is a choice to make.
+    private var scopeChoice: ExportScopeChoice? {
+        guard !isSeveralProjects else { return nil }
+        let selected = selectedPageCount
+        guard selected > 0 else { return nil }
+        return ExportScopeChoice(scope: $scope, selectedPageCount: selected, totalPageCount: document.unwrappedPages.count)
+    }
+
+    /// The Projects control, for an export of several.
+    private var projectChoice: ProjectExportChoice? {
+        isSeveralProjects ? ProjectExportChoice(combines: $combinesProjects, projects: $projects) : nil
+    }
+
+    /// The names of the files, when there is more than one to look at.
+    private var previewFileNames: [String] {
+        results.count > 1 ? results.map(\.documentName) : []
+    }
+
+    /// Draft illustrations in everything that is exported. With a file per project a reminder says whose page it means (one file of several projects already does).
+    private var draftReminders: [String] {
+        guard results.count > 1 else { return exportResult.draftReminders }
+        return results.flatMap { result in result.draftReminders.map { "\(result.documentName) — \($0)" } }
+    }
+
+    private var richTexts: [RichText] {
+        results.map(\.richText)
+    }
 
     var body: some View {
         panelContent
             .onAppear { schedulePreviewUpdate(immediate: true) }
+            .onChange(of: scope) { schedulePreviewUpdate(immediate: true) }
+            .onChange(of: combinesProjects) { schedulePreviewUpdate(immediate: true) }
+            .onChange(of: projects.map(\.persistentModelID)) { schedulePreviewUpdate(immediate: true) }
             // The settings reads live in a modifier: reading them here would make every toggle invalidate the (expensive) preview pane as well.
             .modifier(ExportSettingsObserver(settings: settings) { schedulePreviewUpdate() })
             .onDisappear {
@@ -48,12 +132,14 @@ struct ExportPanelView: View {
                     attributedText: exportResult.attributedText,
                     hasContent: !exportResult.plainText.isEmpty,
                     isLoading: isLoading,
-                    pageCount: pageCount
+                    pageCount: pageCount,
+                    fileNames: previewFileNames,
+                    previewedFile: $previewedFile
                 )
 
                 Divider()
 
-                ExportOptionsPane(settings: settings, draftReminders: exportResult.draftReminders)
+                ExportOptionsPane(settings: settings, draftReminders: draftReminders, scopeChoice: scopeChoice, projectChoice: projectChoice)
             }
             .navigationTitle("Export")
             .navigationBarTitleDisplayMode(.inline)
@@ -66,7 +152,7 @@ struct ExportPanelView: View {
                     }
                 }
                 ToolbarItem(placement: .primaryAction) {
-                    ExportShareButton(richText: exportResult.richText) {
+                    ExportShareButton(richTexts: richTexts) {
                         Image(systemName: "square.and.arrow.up")
                     }
                     .buttonStyle(.glassProminent)
@@ -81,7 +167,9 @@ struct ExportPanelView: View {
                 attributedText: exportResult.attributedText,
                 hasContent: !exportResult.plainText.isEmpty,
                 isLoading: isLoading,
-                pageCount: pageCount
+                pageCount: pageCount,
+                fileNames: previewFileNames,
+                previewedFile: $previewedFile
             )
             .frame(minWidth: 350, idealWidth: 450)
 
@@ -89,8 +177,10 @@ struct ExportPanelView: View {
 
             ExportOptionsPane(
                 settings: settings,
-                draftReminders: exportResult.draftReminders,
-                richText: exportResult.richText
+                draftReminders: draftReminders,
+                scopeChoice: scopeChoice,
+                projectChoice: projectChoice,
+                richTexts: richTexts
             )
             .frame(width: 300)
         }
@@ -124,10 +214,18 @@ struct ExportPanelView: View {
             isLoading = true
             defer { isLoading = false }
 
-            let result = await TextExporter.export(document, options: settings.options)
+            let exported: [TextExportResult]
+            if isSeveralProjects {
+                // A project deleted since the panel opened (a change from iCloud) is left out; a deleted model must not be read.
+                let live = projects.filter { $0.modelContext != nil && !$0.isDeleted }
+                exported = await TextExporter.export(live, options: settings.options, combined: combinesProjects)
+            } else {
+                exported = [await TextExporter.export(document, options: settings.options, only: exportedPageIDs)]
+            }
 
             guard !Task.isCancelled else { return }
-            exportResult = result
+            results = exported
+            if !exported.indices.contains(previewedFile) { previewedFile = 0 }
         }
     }
 }
@@ -140,12 +238,27 @@ struct ExportPreviewPane: View {
     let hasContent: Bool
     let isLoading: Bool
     let pageCount: Int
+    /// The files of an export of several projects, a file each; empty when there is one text to show.
+    var fileNames: [String] = []
+    /// Which of `fileNames` is shown.
+    var previewedFile: Binding<Int> = .constant(0)
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text("Preview")
                     .font(.headline)
+                if fileNames.count > 1 {
+                    // One file at a time: the menu says which, and changes it.
+                    Picker("Previewed file", selection: previewedFile) {
+                        ForEach(Array(fileNames.enumerated()), id: \.offset) { index, name in
+                            Text(verbatim: name).tag(index)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .fixedSize()
+                }
                 Spacer()
                 if isLoading {
                     ProgressView()
@@ -191,14 +304,20 @@ struct ExportPreviewPane: View {
 struct ExportOptionsPane: View {
     @Bindable var settings: ExportSettings
     let draftReminders: [String]
+    /// The choice between the selected pages and the whole project, when the panel has one to offer.
+    var scopeChoice: ExportScopeChoice?
+    /// A file each or one file for all, when several projects are exported.
+    var projectChoice: ProjectExportChoice?
     #if os(macOS)
-    let richText: RichText
+    let richTexts: [RichText]
     #endif
 
     var body: some View {
         #if os(iOS)
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                projectChoice
+                scopeChoice
                 DraftReminderNotice(reminders: draftReminders)
                 ExportOptionControls(settings: settings)
             }
@@ -212,6 +331,8 @@ struct ExportOptionsPane: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
+                    projectChoice
+                    scopeChoice
                     DraftReminderNotice(reminders: draftReminders)
                     ExportOptionControls(settings: settings)
                 }
@@ -219,10 +340,74 @@ struct ExportOptionsPane: View {
 
             Spacer(minLength: 0)
 
-            ExportActionButtons(richText: richText)
+            ExportActionButtons(richTexts: richTexts)
         }
         .padding()
         #endif
+    }
+}
+
+/// Which pages an export holds.
+enum ExportScope: Hashable {
+    /// Only the pages selected in the page list.
+    case selection
+    /// Every page of the project.
+    case project
+}
+
+/// **Pages**: the selected pages, or all of them. Shown at the top of the export options whenever pages are selected, so an export that leaves pages out always says so — and can be turned back into an export of the whole project on the spot.
+struct ExportScopeChoice: View {
+    @Binding var scope: ExportScope
+    let selectedPageCount: Int
+    let totalPageCount: Int
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Pages")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+
+            Picker("Pages", selection: $scope) {
+                Text("Selected (\(selectedPageCount))", comment: "Export panel: export only the selected pages; the number is how many").tag(ExportScope.selection)
+                Text("All (\(totalPageCount))", comment: "Export panel: export every page of the project; the number is how many").tag(ExportScope.project)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+        }
+    }
+}
+
+/// **Projects**: a file for each project, or all of them in one — and, for one file, the order they go in. Shown at the top of the export options when several projects are exported together.
+struct ProjectExportChoice: View {
+    @Binding var combines: Bool
+    @Binding var projects: [Document]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Projects")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+
+            Picker("Projects", selection: $combines) {
+                Text("\(projects.count) Files", comment: "Export panel: export each selected project as its own file; the number is how many").tag(false)
+                Text("One File", comment: "Export panel: export all selected projects together in a single file").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            if combines {
+                // The order the projects' texts follow one another in.
+                ProjectOrderList(projects: $projects)
+                    .frame(height: ProjectOrderList.height(forRows: min(projects.count, 5)))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.separator))
+
+                Text("Enable chapter headings to show when projects start.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 }
 
@@ -321,7 +506,7 @@ struct ExportOptionControls: View {
 #if os(macOS)
 /// Cancel and Share…. Separate so toggling an export option doesn't rebuild the buttons.
 struct ExportActionButtons: View {
-    let richText: RichText
+    let richTexts: [RichText]
 
     @Environment(\.dismiss) private var dismiss
 
@@ -335,7 +520,7 @@ struct ExportActionButtons: View {
             Spacer()
 
             // The one way out: the share sheet offers the apps, Save As…, and Copy.
-            ExportShareButton(richText: richText) {
+            ExportShareButton(richTexts: richTexts) {
                 Text("Share…")
             }
             .keyboardShortcut(.defaultAction)
@@ -401,7 +586,9 @@ private struct ExportPanelPreviewHelper: View {
 
         container.mainContext.insert(document)
 
-        return ExportPanelView(document: document)
+        // The English preview is an export of two selected pages; the other one is of the whole project.
+        let selected = locale == "en" ? document.unwrappedPages.filter { $0.pageNumber != 2 }.map(\.persistentModelID) : []
+        return ExportPanelView(document: document, selectedPageIDs: selected, startsWithSelection: true)
             .modelContainer(container)
             .environment(\.locale, Locale(identifier: locale))
     }

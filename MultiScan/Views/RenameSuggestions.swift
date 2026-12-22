@@ -4,6 +4,8 @@
 //
 //  The names the on-device model suggests while a project is being renamed on Home: small glass capsules beside the name field, one for each name as it arrives. Choosing one renames the project. (The Finder does the same with a menu under the file name.)
 //
+//  The same capsules serve a chapter's title being typed in the page list (`ChapterTitleField` in `ThumbnailSidebar.swift`; the overlay is on the sidebar's and the page grid's scroll views). There they go *above* the field (`RenameSuggestions.prefersAbove`) and are drawn in the list's smaller type, on two lines when a name is longer than the column is wide (`RenameSuggestionStyle.pageList`).
+//
 //  ## Who does what
 //  `DocumentCardName` asks the model (`ProjectTitleSuggester.titleSuggestions`) for as long as its text field is open, and publishes what it has — the names, where the field is, what to do with a choice — as a preference (`RenameSuggestionsKey`). The capsules themselves are drawn here, by `renameSuggestionsOverlay()` on the grid's scroll view.
 //
@@ -23,7 +25,18 @@ nonisolated struct RenameSuggestions {
     let field: Anchor<CGRect>
     /// The names, in the order the model gave them.
     let titles: [String]
+    /// Whether the capsules go above the field when there is room there (a chapter's title in the page list), rather than under it (a project's name on Home).
+    var prefersAbove = false
+    var style = RenameSuggestionStyle.card
     let choose: @MainActor (String) -> Void
+}
+
+/// How the capsules are drawn, to suit the field they belong to.
+nonisolated enum RenameSuggestionStyle: Sendable {
+    /// Beside a project's name on Home: one line each, a step below the headline being edited.
+    case card
+    /// Beside a chapter's title in the page list: the list's smaller type, and a second line for a name wider than the column.
+    case pageList
 }
 
 nonisolated struct RenameSuggestionsKey: PreferenceKey {
@@ -54,9 +67,9 @@ private struct RenameSuggestionsOverlay: View {
         GeometryReader { proxy in
             // Only there while there is something to show, so the capsules come into being beside the field (kept around, they would slide in from wherever they were last) and are gone the moment the rename ends.
             if let suggestions, !suggestions.titles.isEmpty {
-                RenameSuggestionPlacement(field: proxy[suggestions.field]) {
-                    RenameSuggestionChips(titles: suggestions.titles, choose: suggestions.choose)
-                    RenameSuggestionChips.fullColumnSizer
+                RenameSuggestionPlacement(field: proxy[suggestions.field], prefersAbove: suggestions.prefersAbove) {
+                    RenameSuggestionChips(titles: suggestions.titles, style: suggestions.style, choose: suggestions.choose)
+                    RenameSuggestionChips.fullColumnSizer(suggestions.style)
                 }
             }
         }
@@ -68,6 +81,7 @@ private struct RenameSuggestionsOverlay: View {
 /// The names as a column of glass capsules, each a button. A name that is new — the first included — animates in.
 struct RenameSuggestionChips: View {
     let titles: [String]
+    var style = RenameSuggestionStyle.card
     let choose: (String) -> Void
 
     /// What is on screen: `titles`, taken over inside an animation.
@@ -81,13 +95,13 @@ struct RenameSuggestionChips: View {
                     Button {
                         choose(title)
                     } label: {
-                        Self.label(title)
-                            .contentShape(.capsule)
+                        Self.label(title, style: style)
+                            .contentShape(Self.shape(for: style))
                     }
                     .buttonStyle(.plain)
-                    .glassEffect(.regular.interactive(), in: .capsule)
+                    .glassEffect(.regular.interactive(), in: Self.shape(for: style))
                     .glassEffectTransition(.materialize)
-                    .transition(.scale(scale: 0.8, anchor: .topLeading).combined(with: .opacity))
+                    .transition(.scale(scale: 0.8, anchor: style == .pageList ? .bottomLeading : .topLeading).combined(with: .opacity))
                 }
             }
         }
@@ -99,41 +113,61 @@ struct RenameSuggestionChips: View {
     private static let spacing: CGFloat = 6
 
     /// A capsule's contents; the glass takes its shape from this.
-    private static func label(_ title: String) -> some View {
+    private static func label(_ title: String, style: RenameSuggestionStyle) -> some View {
         Text(verbatim: title)
-            .font(font)
-            .lineLimit(1)
+            .font(font(for: style))
+            .lineLimit(style == .pageList ? 2 : 1)
+            .multilineTextAlignment(.leading)
             .truncationMode(.tail)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
+            .padding(.horizontal, style == .pageList ? 11 : 14)
+            .padding(.vertical, style == .pageList ? 6 : 8)
+    }
+
+    /// A capsule while the name is on one line. In the page list a name may take two, and the same corner then makes a rounded rectangle rather than a lozenge.
+    private static func shape(for style: RenameSuggestionStyle) -> AnyShape {
+        switch style {
+        case .card: AnyShape(.capsule)
+        case .pageList: AnyShape(.rect(cornerRadius: 15))
+        }
     }
 
     /// As tall as a full column of names, and never seen: what `RenameSuggestionPlacement` measures to know how much room the column may come to need while it still holds one name.
-    static var fullColumnSizer: some View {
+    static func fullColumnSizer(_ style: RenameSuggestionStyle = .card) -> some View {
         VStack(alignment: .leading, spacing: spacing) {
             ForEach(0..<ProjectTitleSuggester.maximumSuggestions, id: \.self) { _ in
-                label("M")
+                label("M", style: style)
             }
         }
         .hidden()
     }
 
-    /// A step below the name being edited (which is a headline).
-    private static var font: Font {
-        #if os(macOS)
-        .body
-        #else
-        .callout
-        #endif
+    /// A step below the name being edited (a headline on a project's card, a subheadline in the page list).
+    private static func font(for style: RenameSuggestionStyle) -> Font {
+        switch style {
+        case .card:
+            #if os(macOS)
+            .body
+            #else
+            .callout
+            #endif
+        case .pageList:
+            #if os(macOS)
+            .callout
+            #else
+            .subheadline
+            #endif
+        }
     }
 }
 
 // MARK: - Placement
 
-/// Fills the space it is given and places its first subview beside `field`: under it, or above it when there is no room underneath. A second subview, if there is one, is only measured — its height is the room to allow for (`RenameSuggestionChips.fullColumnSizer`).
+/// Fills the space it is given and places its first subview beside `field`: under it, or above it when there is no room underneath — or the other way around with `prefersAbove`. A second subview, if there is one, is only measured — its height is the room to allow for (`RenameSuggestionChips.fullColumnSizer`).
 struct RenameSuggestionPlacement: Layout {
     /// The name field, in this layout's coordinate space.
     let field: CGRect
+    /// Above the field when a full column fits there, under it otherwise.
+    var prefersAbove = false
 
     /// Between the field and the capsules.
     nonisolated static let gap: CGFloat = 6
@@ -153,7 +187,7 @@ struct RenameSuggestionPlacement: Layout {
         // The side is chosen for a full set of names: decided on the first one alone, the column could start under the field and have to jump above it when the third arrives.
         let sizer = subviews.dropFirst().first
         let full = sizer?.sizeThatFits(.unspecified)
-        let origin = Self.origin(for: size, reserving: full?.height, beside: field, in: bounds.size)
+        let origin = Self.origin(for: size, reserving: full?.height, beside: field, in: bounds.size, prefersAbove: prefersAbove)
         if let sizer, let full {
             sizer.place(at: bounds.origin, anchor: .topLeading, proposal: ProposedViewSize(full))
         }
@@ -165,12 +199,15 @@ struct RenameSuggestionPlacement: Layout {
     }
 
     /// Where something of `size` goes: under the field when `height` — the room it may come to need — fits between the field and the container's bottom edge, otherwise above the field when it fits there, otherwise under it after all (a container too small for either). Above, it sits on the field: it grows upward. Sideways it starts just before the field and is moved in from the trailing edge when it would cross it.
-    nonisolated static func origin(for size: CGSize, reserving height: CGFloat? = nil, beside field: CGRect, in container: CGSize) -> CGPoint {
+    ///
+    /// With `prefersAbove` the first choice is the other one: above the field when `height` fits there, under it when it doesn't.
+    nonisolated static func origin(for size: CGSize, reserving height: CGFloat? = nil, beside field: CGRect, in container: CGSize, prefersAbove: Bool = false) -> CGPoint {
         let needed = max(size.height, height ?? 0)
         let below = field.maxY + gap
         let fitsBelow = below + needed <= container.height - margin
         let fitsAbove = field.minY - gap - needed >= margin
-        let y = fitsBelow || !fitsAbove ? below : field.minY - gap - size.height
+        let goesBelow = prefersAbove ? !fitsAbove : (fitsBelow || !fitsAbove)
+        let y = goesBelow ? below : field.minY - gap - size.height
 
         let furthest = max(margin, container.width - margin - size.width)
         let x = min(max(field.minX - leadingOutset, margin), furthest)

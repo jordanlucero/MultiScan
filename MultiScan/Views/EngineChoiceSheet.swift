@@ -10,6 +10,8 @@
 //
 //  Closing the sheet — its close button, a swipe, Escape — is not an answer: an import goes on with what it would have used unasked (`ProjectImportPipeline.askForEngine`), and Recognize Text Again (`EngineRequest.allowsCancel`) doesn't happen. Only **Use Model** chooses.
 //
+//  **An import started with Option held gets more** (`EngineRequest.offersImportOptions` — the one state in which the sheet is about the import and not only the model): a **Smart Separate** switch that applies to this import alone, opening on what Settings says and leaving it as it is; and, last in the list, **Don’t Recognize Text** — the pages are imported without text (Apple Vision still reads each one's layout; `OCREngineConfiguration.skipsText`). That entry is never remembered: with it selected the checkbox is dimmed. The sheet is then called Import Options and its button Import. None of it is there when the question comes up by itself ("Always ask which model to use"), for a model that isn't responding, or for Recognize Text Again.
+//
 //  It is also how an import asks again when the model it was going to use isn't responding at all (`ProjectImportPipeline.respondingEngine`): the list is the other models, and last the one that didn't answer, "(try again)".
 //
 
@@ -23,6 +25,8 @@ struct EngineChoiceSheet: View {
     @State private var selection: OCREngineOption.ID
     /// "Remember until MultiScan quits". Opens checked when an answer is being remembered — the sheet is then up because the user asked for it (Option), and unchecking is how to stop remembering.
     @State private var remembers: Bool
+    /// Smart Separate for this import (`EngineRequest.offersImportOptions`). Opens on the setting; changing it here doesn't change the setting.
+    @State private var separates: Bool
     /// What the server has: as the request found it, then as the options section leaves it after loading or unloading a model.
     @State private var catalog: ModelServerCatalog?
 
@@ -40,12 +44,13 @@ struct EngineChoiceSheet: View {
         let preferred = remembered ?? request.preferredOption(kind: settings.effectiveKind, serverModelID: settings.serverModelID)
         _selection = State(initialValue: (preferred ?? request.options[0]).id)
         _remembers = State(initialValue: settings.rememberedEngineChoice != nil)
+        _separates = State(initialValue: settings.smartSeparateEnabled)
         _catalog = State(initialValue: request.catalog)
     }
 
-    /// The options, and last the model that didn't answer when the question is about one.
+    /// The options, and last the model that didn't answer when the question is about one — or "Don’t Recognize Text" when it is about an import started with Option held.
     private var listedOptions: [OCREngineOption] {
-        request.options + (request.unresponsive.map { [$0] } ?? [])
+        request.options + (request.unresponsive.map { [$0] } ?? []) + (request.withoutText.map { [$0] } ?? [])
     }
 
     private var selectedOption: OCREngineOption {
@@ -60,13 +65,9 @@ struct EngineChoiceSheet: View {
                         #if os(macOS)
                         .toggleStyle(.checkbox)
                         #endif
-                } footer: {
-                    #if os(macOS)
-                    // The one place that says how to be asked again without quitting.
-                    Text("MultiScan then uses this model without asking. To be asked again, hold Option while you start an import.")
-                    #endif
+                        // "Don’t Recognize Text" is never remembered.
+                        .disabled(selectedOption.configuration.skipsText)
                 }
-
                 Section {
                     Picker("Model", selection: $selection) {
                         ForEach(listedOptions) { option in
@@ -86,6 +87,20 @@ struct EngineChoiceSheet: View {
                     // A share-sheet import says which projects the model is for.
                     if let subject = request.subject {
                         Text(subject)
+                    } else if request.withoutText != nil {
+                        Text("“Don’t Recognize Text” imports the pages without text. Apple Vision still reads each page’s layout.", comment: "Model picker footer when an import was started with Option held")
+                    }
+                }
+
+                // An import started with Option held: Smart Separate, for this import alone.
+                if request.offersImportOptions {
+                    Section {
+                        Toggle("Smart Separate", isOn: $separates)
+                            #if os(macOS)
+                            .toggleStyle(.checkbox)
+                            #endif
+                    } footer: {
+                        Text("Separates and crops scans that contain several pages, for this import only.", comment: "Import options sheet: footer of the Smart Separate switch")
                     }
                 }
 
@@ -101,7 +116,7 @@ struct EngineChoiceSheet: View {
                 #endif
             }
             .formStyle(.grouped)
-            .navigationTitle("Choose a Model")
+            .navigationTitle(request.offersImportOptions ? "Import Options" : "Choose a Model")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
@@ -111,11 +126,13 @@ struct EngineChoiceSheet: View {
                     Button(role: .close) { pipeline.dismissEngineRequest() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Use Model") {
+                    Button(request.offersImportOptions ? "Import" : "Use Model") {
                         // The model that didn't answer, tried again: that very model, at the address it was asked at. Any other: as the settings stand now — the options above may have been changed since the list was made.
-                        let configuration = selectedOption.id == request.unresponsive?.id
+                        var configuration = selectedOption.id == request.unresponsive?.id
                             ? selectedOption.configuration
                             : settings.configuration(choosing: selectedOption)
+                        // This import's Smart Separate is the switch here, whatever Settings says.
+                        if request.offersImportOptions { configuration.smartSeparateEnabled = separates }
                         pipeline.answerEngineRequest(with: configuration, remembering: remembers)
                     }
                     .keyboardShortcut(.defaultAction)
@@ -136,9 +153,9 @@ struct EngineChoiceSheet: View {
     }
 
     #if os(macOS)
-    /// The compact sheet's height: the checkbox and its note, the list, and the bar of buttons.
+    /// The compact sheet's height: the checkbox and its note, the list, the bar of buttons — and, for an import's options, the list's footer and the Smart Separate section.
     private var compactHeight: CGFloat {
-        270 + CGFloat(listedOptions.count) * 37
+        270 + CGFloat(listedOptions.count) * 37 + (request.offersImportOptions ? 130 : 0)
     }
     #endif
 
@@ -198,4 +215,14 @@ extension ProjectImportPipeline.EngineRequest {
     base.kind = .appleIntelligence
     let intelligence = OCREngineOption(title: "Apple Intelligence", configuration: base)
     return EngineChoiceSheet(request: .init(options: [vision, intelligence]), showsRuntimeOptions: false)
+}
+
+#Preview("Import options — an import started with Option held") {
+    var base = OCREngineConfiguration.default
+    let vision = OCREngineOption(title: "Apple Vision", configuration: base)
+    base.kind = .appleIntelligence
+    let intelligence = OCREngineOption(title: "Apple Intelligence", configuration: base)
+    var request = ProjectImportPipeline.EngineRequest(options: [vision, intelligence])
+    request.withoutText = OCREngineSettings.shared.withoutTextOption()
+    return EngineChoiceSheet(request: request, showsRuntimeOptions: false)
 }

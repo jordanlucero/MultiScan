@@ -8,6 +8,8 @@
 //
 //  While the name is being edited, the on-device model's suggestions for it appear beside the field, one after another (`DocumentCardName`, `RenameSuggestions.swift`); choosing one renames the project.
 //
+//  **Selecting.** Home hands every card the selection (`HomeSelectionContext`, see `ProjectSelection.swift`): on the Mac a click selects the card — ⌘ and ⇧ build a selection, a double-click still opens — and on iOS a tap selects while Select mode is on. A selected card is tinted and its thumbnail outlined; in Select mode every card carries a selection circle. The context menu of a card that is part of a selection is the selection's menu.
+//
 //  The card is split into small views on purpose: each owns the state that changes it (hover, the rename field, import progress, the iCloud spinner), so a progress tick or a keystroke re-evaluates one small body rather than the card.
 //
 
@@ -23,6 +25,12 @@ struct DocumentCard: View {
     /// Called once the user has confirmed; the card owns the confirmation so it anchors to the card.
     let onDelete: () -> Void
     let onOptimize: () -> Void
+    /// Home's selection, where the card can be selected; `nil` where it stands alone (previews).
+    var home: HomeSelectionContext? = nil
+    /// One of the selected projects.
+    var isSelected = false
+    /// Select mode (iOS): the card carries a selection circle and a tap selects it.
+    var isSelecting = false
 
     @AppStorage(SchemaVersioning.iCloudSyncEnabledKey) private var iCloudSyncEnabled = false
 
@@ -64,7 +72,7 @@ struct DocumentCard: View {
     var body: some View {
         // Encompassing container
         VStack(spacing: 12) {
-            DocumentCardThumbnail(document: document, activity: activity)
+            DocumentCardThumbnail(document: document, activity: activity, isSelected: isSelected, showsSelectionMark: isSelecting)
 
             HStack(alignment: .top, spacing: 8) {
                 DocumentCardEmojiButton(
@@ -95,9 +103,19 @@ struct DocumentCard: View {
                 )
                 .padding(.vertical, 2)
             }
+            // In Select mode the whole card is one thing to tap: the emoji button, the name and the menu button stand back.
+            .allowsHitTesting(!isSelecting)
         }
         .frame(maxHeight: .infinity, alignment: .top)
         .contentShape(Rectangle())
+        // A selected card is tinted as a whole, a little past its edges (the grid's spacing leaves the room).
+        .background {
+            if isSelected {
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(Color.accentColor.opacity(0.14))
+                    .padding(-6)
+            }
+        }
         .onHover { hovering in
             isHovered = hovering
         }
@@ -106,23 +124,32 @@ struct DocumentCard: View {
         //
         // ⚠️ RENAME TAP-AWAY (iOS only — see `HomeRenameTracker`). The tracker is read here, inside the action, and deliberately not in `body`: starting or ending a rename then doesn't re-evaluate every card on Home.
         // Taps inside the name field itself don't arrive here: the field's own text interaction takes them (checked in the simulator), so placing the cursor doesn't end the rename. If a future SwiftUI changes that, this is the line that would start ending renames on every tap in the field.
+        // In Select mode the tap selects the card or deselects it. So does a tap with ⌘ or ⇧ held on a hardware keyboard, which turns the mode on (the keys are noted as the touch goes down — `ProjectGridTouchInteractions`).
         .onTapGesture {
             if let renameTracker, renameTracker.renamingProject != nil {
                 renameTracker.endRename()
+            } else if let home, isSelecting || !home.geometry.touchModifiers.isEmpty {
+                withAnimation(.snappy(duration: 0.2)) {
+                    home.choose(document, modifiers: home.geometry.touchModifiers)
+                }
             } else {
                 openProject()
             }
         }
         #else
-        // Mac: double-click opens (single click selects/focuses)
+        // Mac: a click selects, a double-click opens. The click is recognized alongside the double-click, not after it has been ruled out — waiting for that would make every selection lag by the double-click interval.
         .onTapGesture(count: 2) {
             openProject()
         }
+        .simultaneousGesture(TapGesture().onEnded {
+            home?.choose(document, modifiers: .current)
+        })
         #endif
         .contextMenu {
-            DocumentCardActions(
+            DocumentCardContextMenu(
                 document: document,
                 isProcessing: isProcessing,
+                home: home,
                 onRename: startEditing,
                 onExport: { showingExportPanel = true },
                 onOptimize: onOptimize,
@@ -131,6 +158,8 @@ struct DocumentCard: View {
         }
         .focusable()
         .focused($isCardFocused)
+        // A click gives the card the keyboard as well as selecting it; the selected look says both, and a focus ring around a tinted, outlined card was a third outline. (A card reached with Tab that isn't selected still shows its ring.)
+        .focusEffectDisabled(isSelected)
         .onKeyPress(.return) {
             // Let focused child elements handle their own activation
             guard !isMenuButtonFocused && !isNameFieldFocused && !isEmojiFieldFocused else { return .ignored }
@@ -165,7 +194,9 @@ struct DocumentCard: View {
         isEditingName = true
     }
 
-    /// Opens the project and donates the matching intent for predicition learning.
+    /// Opens the project and donates the matching intent, which is how Siri Suggestions and Spotlight learn the habit: the system donates only the intents it ran itself, never what is done in the app's own interface.
+    ///
+    /// Creating a project is not donated. A `CreateProjectIntent` carries the files it was given, and an import from the file picker has none to put there that could be used again.
     private func openProject() {
         onOpen()
         guard let uuid = document.uuid else { return }
@@ -219,11 +250,55 @@ struct DocumentCardActions: View {
     }
 }
 
+/// A card's context menu: the project's own actions — or, when the card is part of a selection, what can be done with the selected projects together.
+///
+/// A view of its own so that the selection is read when the menu opens, not for every card as it is drawn.
+struct DocumentCardContextMenu: View {
+    let document: Document
+    let isProcessing: Bool
+    let home: HomeSelectionContext?
+    let onRename: () -> Void
+    let onExport: () -> Void
+    let onOptimize: () -> Void
+    let onDelete: () -> Void
+
+    var body: some View {
+        if let home, home.showsSelectionMenu(for: document) {
+            ProjectSelectionMenuItems(documents: home.selectedDocuments, actions: home.actions)
+        } else {
+            DocumentCardActions(
+                document: document,
+                isProcessing: isProcessing,
+                onRename: onRename,
+                onExport: onExport,
+                onOptimize: onOptimize,
+                onDelete: onDelete
+            )
+            #if os(iOS)
+            // The way into Select mode from a project, as in Files.
+            if let home, !home.selection.isSelecting {
+                Section {
+                    Button {
+                        withAnimation { home.selection.begin(with: document.persistentModelID) }
+                    } label: {
+                        Label("Select", systemImage: "checkmark.circle")
+                    }
+                }
+            }
+            #endif
+        }
+    }
+}
+
 // MARK: - Thumbnail Section
 
 struct DocumentCardThumbnail: View {
     let document: Document
     let activity: ImportActivity?
+    /// Outlined in the accent color, like a selected page in the page lists.
+    var isSelected = false
+    /// Select mode (iOS): a selection circle in the corner.
+    var showsSelectionMark = false
 
     var body: some View {
         // Main thumbnail with 8.5:11 aspect ratio (US Letter)
@@ -243,6 +318,16 @@ struct DocumentCardThumbnail: View {
         }
         .aspectRatio(8.5/11, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(isSelected ? Color.accentColor : Color.clear, lineWidth: 3)
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if showsSelectionMark {
+                PageSelectionMark(isSelected: isSelected)
+                    .transition(.opacity)
+            }
+        }
         .animation(.easeInOut(duration: 0.6), value: activity == nil)
     }
 }
@@ -703,7 +788,9 @@ extension Character {
 /// Calls `action` when the user Force clicks the view it sits behind (the second, deeper stage of a press on a Force Touch trackpad).
 ///
 /// The one AppKit bridge in this file. SwiftUI has no pressure gesture, and an `NSView` placed *over* the name to receive `pressureChange(with:)` would also swallow the clicks the card needs. So the view stays out of hit-testing altogether and watches the app's pressure events with a local monitor instead, acting only on the ones that land inside its own bounds. Pressure events are a separate stream from mouse events, so clicks, double-clicks, and drags are untouched.
-private struct ForceClickDetector: NSViewRepresentable {
+///
+/// Also what starts the typing of a chapter's title in the page list (`ChapterDisclosureHeader`).
+struct ForceClickDetector: NSViewRepresentable {
     let action: () -> Void
 
     func makeNSView(context: Context) -> ForceClickView {
@@ -717,7 +804,7 @@ private struct ForceClickDetector: NSViewRepresentable {
     }
 }
 
-private final class ForceClickView: NSView {
+final class ForceClickView: NSView {
     var action: (() -> Void)?
 
     private var monitor: Any?
@@ -773,6 +860,8 @@ private struct DocumentCardPreviewHelper: View {
     let emoji: String
     /// Share of pages read while importing; `nil` shows a finished project.
     var importFraction: Double? = nil
+    var isSelected = false
+    var isSelecting = false
     let locale: String
 
     var body: some View {
@@ -803,7 +892,9 @@ private struct DocumentCardPreviewHelper: View {
             activity: activity,
             onOpen: {},
             onDelete: {},
-            onOptimize: {}
+            onOptimize: {},
+            isSelected: isSelected,
+            isSelecting: isSelecting
         )
         .modelContainer(container)
         .environment(\.locale, Locale(identifier: locale))
@@ -826,6 +917,20 @@ private struct DocumentCardPreviewHelper: View {
         emoji: "📄",
         locale: "es-419"
     )
+}
+
+/// A selected project beside one that isn't — as on the Mac, and with the selection circles of Select mode (iOS).
+#Preview("Selected") {
+    VStack(spacing: 0) {
+        HStack(spacing: 0) {
+            DocumentCardPreviewHelper(documentName: "Selected Project", emoji: "📄", isSelected: true, locale: "en")
+            DocumentCardPreviewHelper(documentName: "Another Project", emoji: "", locale: "en")
+        }
+        HStack(spacing: 0) {
+            DocumentCardPreviewHelper(documentName: "Selected Project", emoji: "📄", isSelected: true, isSelecting: true, locale: "en")
+            DocumentCardPreviewHelper(documentName: "Another Project", emoji: "", isSelecting: true, locale: "en")
+        }
+    }
 }
 
 /// The name field open on a project with text, so the on-device model's suggestions arrive beside it (where Apple Intelligence is available; otherwise it is just the field).

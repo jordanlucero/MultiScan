@@ -88,7 +88,7 @@ nonisolated enum PDFImportService {
             return RenderablePage(reference: reference, rotation: page.rotation)
         }
 
-        // Each in-flight page holds a full bitmap plus the HEIC encoder's working buffers, so concurrency is bounded by memory as well as cores — iOS kills the app outright (no crash report) when it exceeds its limit.
+        // Each in-flight page holds a full bitmap plus the HEIC encoder's working buffers, so concurrency is bounded by memory as well as cores — iOS kills the app outright when it exceeds its limit. That leaves no crash report; with lldb attached it shows as `EXC_RESOURCE`.
         let memoryBound = Int(ProcessInfo.processInfo.physicalMemory / (2 * 1024 * 1024 * 1024))
         let maxConcurrency = max(1, min(ProcessInfo.processInfo.activeProcessorCount, 6, memoryBound))
 

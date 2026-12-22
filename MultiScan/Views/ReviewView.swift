@@ -11,10 +11,12 @@
 //  The toolbar is declared once (`reviewToolbar`) and attached to the detail content in both layouts, and it is customizable — on the Mac in the window toolbar, on iPad in the center of the bar (see "Toolbar" below). Items whose presence depends on the size class use `.hidden(_:)`; page navigation carries `.visibilityPriority(.high)` so it outlasts the rest in a narrow window; only what genuinely differs per OS is split with `#if os`: where the tools go and which start out in the toolbar, the iOS overflow menu's own content, and the Mac inspector's section of the toolbar.
 //
 //  ## 2.0 sessions owned here
-//  - **Artwork capture** (`captureSession`): opened from the viewer's context menu (seeded at the pointer), the Edit menu, the toolbar's Capture Artwork tool (on iOS: the overflow menu), or an existing capture's "Recapture…". Presented as a sheet (regular) or full-screen cover (compact). On completion the reference attachment goes into the live editor (`PageTextController.insertCapture`) when the captured page is the current one, or into the page's stored text otherwise.
-//  - **Digest** (`showDigest`), **Page Numbering** (`showPageNumbering`), and the current page's **chapter editor** (`showChapterEditor`) — all reachable from the menu bar through `FocusedValues`. Digest's entry points are View ▸ Read in Digest in the menu bar (macOS and iPadOS) and the toolbar's Digest tool: a button in the iPad's bar with low visibility priority (the first thing to fold into the overflow menu when space runs out), an item of the iPhone's overflow menu, and on the Mac an optional button that starts out in the customization palette.
+//  - **What is drawn on top of the page** (`overlay`, a `ReviewOverlay` — see `ReviewOverlay.swift`): a mode of the viewer rather than a sheet over it. The view dims slightly, the overlay draws on the page and takes the pointer there, and the status bar at the top says what it expects. This view owns the one that is up, hands it to `ImageViewer`, and takes it down when another page comes on screen, on Cancel / Escape, or when the overlay says it is done. **Artwork capture** is the first (`ArtworkCaptureOverlay.swift`): started from the viewer's context menu (a rectangle around that spot), the Edit menu or the toolbar's Capture Artwork tool (which also end it), or an illustration's "Recapture…". On completion the reference attachment goes into the live editor (`PageTextController.insertCapture`) when the captured page is the one in it, or into the page's stored text otherwise. On iPhone the text sheet steps aside for an overlay, as it does for a sheet.
+//  - **The Line Guide** (`lineGuide`, `LineGuideOverlay.swift`) is an overlay too, but a way of looking at every page rather than something done to one, so it is kept beside `overlay`, not in it: it is on for as long as View ▸ Line Guide is (`showLineGuide`, a stored preference like the other View toggles), follows the page on screen and its editor (`followLineGuide`), is what the viewer shows whenever nothing else is up (`shownOverlay`), and leaves the iPhone's text sheet where it is — the sheet is what it follows. There the viewer is told where the sheet begins (`textSheet`), so that a line under it can be scrolled out.
+//  - **Digest** (`showDigest`) and **Page Numbering** (`showPageNumbering`) — reachable from the menu bar through `FocusedValues`. **A chapter's title is typed in the page list**, not in a dialog here: Mark Chapter Start / Edit Chapter Title (toolbar, Edit menu, page menus) call `NavigationState.beginTitlingChapter`, and this view only makes sure the list is on screen — it shows the thumbnail sidebar if it was hidden, and on iPhone opens the page grid. Digest's entry points are View ▸ Read in Digest in the menu bar (macOS and iPadOS) and the toolbar's Digest tool: a button in the iPad's bar with low visibility priority (the first thing to fold into the overflow menu when space runs out), an item of the iPhone's overflow menu, and on the Mac an optional button that starts out in the customization palette.
 //  - **A project that is still being imported** can be open here. `activity` is the import's live state (`ProjectImportPipeline.activity(for:)`); a new project opens on the **Import Status** view (`NavigationState.showsImportStatus`), which takes the viewer's place until a page is chosen. The import inserts pages and may separate scans while the project is on screen, so this view never assumes the page list is settled: it re-reads the page order whenever the activity's `structureVersion` moves (`NavigationState.pagesDidChange()`, which stays on the page that was showing), and a page that is waiting to be read has **no** text controller — one is made the moment the page has text.
 //  - **Smart Separate after import** (`smartSeparate`) and the page operations that rewrite text behind the editor — rejoining separated pages, reading a page again, restoring Apple Vision's text (`perform`; rejoining and restoring go through `pendingOperation` and a confirmation first). All of them are offered through one `PageActions` value (`pageActions`) handed to the sidebar, the page grid, the iOS overflow menu, and — via `FocusedValues.pageActions` — the menu bar.
+//  - **Several pages at once.** The page lists can select several pages (`NavigationState.selection`, `PageSelection.swift`), and everything here that acts on "the page" acts on `NavigationState.actionPages` — the selection when there is one, else the page on screen. The operations that rewrite text take a list of pages (`PageOperation`), run through it one page after another while the spinner at the top says which pages and how far along (`OperationProgress`, with Stop), and register **one** undo action for the lot. Deleting pages and rejoining separated pages can be undone too (`NavigationState.deletePages`, `registerStructureChanges`). The export panel opens on the selected pages when asked to (`exportPages`) and can always be switched back to the whole project.
 //  - **Recognize Text Again asks nothing about the text it replaces — it can be undone** (so can Restore Apple Vision Text): `perform` registers the replacement with the window's undo manager (`NavigationState.registerTextReplacement`) and gives the editor it rebuilds the same action as the start of its history (`PageTextController.historyOrigin`), so ⌘Z finds it wherever the focus is. What it *does* ask, with Settings ▸ OCR Engine ▸ Always ask which model to use on (or Option held), is which model (`ProjectImportPipeline.chooseEngine`) — and closing that sheet calls it off.
 //
 
@@ -75,12 +77,15 @@ struct ReviewView: View {
     @State private var additionsTail: Task<Void, Never>?
 
     // 2.0 sessions
-    @State private var captureSession: ArtworkCaptureSession?
-    @State private var showArtworkCapture = false   // menu-bar trigger; opens `captureSession` centered on the current page
+    /// What is drawn on top of the page, if the viewer is in such a mode — capturing artwork, so far. See `ReviewOverlay.swift`.
+    @State private var overlay: (any ReviewOverlay)?
+    /// The Line Guide, while it is on (`showLineGuide`) and a page is on screen. Shown whenever `overlay` is not (`shownOverlay`).
+    @State private var lineGuide: LineGuideSession?
+    /// Where the iPhone's text sheet is, for the viewer under it. Its own object, so that the sheet being dragged re-evaluates the viewer and not this view.
+    @State private var textSheet = TextSheetPlace()
+    @State private var showArtworkCapture = false   // menu-bar trigger; starts (or ends) capturing artwork on the current page
     @State private var showDigest = false
     @State private var showPageNumbering = false
-    @State private var showChapterEditor = false
-    @State private var chapterTitleDraft = ""
 
     /// Smart Separate after import (one page or the whole project).
     @State private var smartSeparate = SmartSeparateModel()
@@ -92,9 +97,15 @@ struct ReviewView: View {
     @State private var isPerformingOperation = false
     /// The separated page whose original (whole) scan is being shown.
     @State private var originalScanPage: Page?
-    /// Shown while a page operation runs.
-    @State private var busyMessage: String?
+    /// Shown while a page operation runs: what is being done, to which pages, and how far along.
+    @State private var operationProgress: OperationProgress?
+    /// The running page operation, so that Stop can end it after the page it is on.
+    @State private var operationTask: Task<Void, Never>?
     @State private var operationError: String?
+
+    /// The pages the export panel may be limited to — the selection it was opened for, or the one there happened to be — and whether it opens on them or on the whole project.
+    @State private var exportSelection: [PersistentIdentifier] = []
+    @State private var exportStartsWithSelection = false
 
     /// Page number to insert new pages after (nil = append to end). Set by the iOS insert menus.
     @State private var insertAfterPageNumber: Int?
@@ -110,6 +121,7 @@ struct ReviewView: View {
     @AppStorage(DefaultsKey.showThumbnails) private var showThumbnails = true
     @AppStorage(DefaultsKey.showTextPanel) private var showTextPanel = true
     @AppStorage(DefaultsKey.showSmartCleanup) private var showSmartCleanup = false
+    @AppStorage(DefaultsKey.showLineGuide) private var showLineGuide = false
 
     init(document: Document, onDismiss: @escaping () -> Void) {
         self.document = document
@@ -119,7 +131,7 @@ struct ReviewView: View {
 
     /// A confirmation dialog or alert declared on this view is up (or about to be).
     private var isShowingDialog: Bool {
-        pendingOperation != nil || operationError != nil || showChapterEditor || showDeletePageConfirmation
+        pendingOperation != nil || operationError != nil || showDeletePageConfirmation
             || menuRequests.printedNumberPage != nil || pipeline.engineRequest != nil
     }
 
@@ -165,7 +177,6 @@ struct ReviewView: View {
             .focusedSceneValue(\.showDeletePageConfirmation, $showDeletePageConfirmation)
             .focusedSceneValue(\.showArtworkCapture, $showArtworkCapture)
             .focusedSceneValue(\.showDigest, $showDigest)
-            .focusedSceneValue(\.showChapterEditor, $showChapterEditor)
             .focusedSceneValue(\.showPageNumbering, $showPageNumbering)
             .focusedSceneValue(\.pageActions, pageActions)
             #if os(iOS)
@@ -176,21 +187,11 @@ struct ReviewView: View {
     /// Sheets, dialogs, alerts, and the progress badge.
     private func presentations(_ content: some View) -> some View {
         content
-            .overlay(alignment: .top) {
-                if let busyMessage {
-                    HStack(spacing: 10) {
-                        ProgressView().controlSize(.small)
-                        Text(busyMessage)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .glassEffect()
-                    .padding(.top, 12)
-                    .transition(.opacity)
-                    .accessibilityElement(children: .combine)
-                }
-            }
-            .animation(.default, value: busyMessage)
+            #if os(macOS)
+            // The status bar, at the top of the window under its toolbar. (On iOS it is attached to the detail content instead — `detailContent` — where "the top" is under the navigation bar's buttons: up here it sat on them, on iPhone and iPad alike.)
+            .overlay(alignment: .top) { statusBar }
+            #endif
+            .animation(.default, value: operationProgress)
             .sheet(isPresented: Bindable(smartSeparate).isPresented, onDismiss: restoreTextSheet) {
                 SmartSeparateSheet(model: smartSeparate)
             }
@@ -213,8 +214,12 @@ struct ReviewView: View {
             } message: {
                 Text(operationError ?? "")
             }
-            .sheet(isPresented: $showExportPanel, onDismiss: restoreTextSheet) {
-                ExportPanelView(document: document)
+            .sheet(isPresented: $showExportPanel, onDismiss: {
+                exportSelection = []
+                exportStartsWithSelection = false
+                restoreTextSheet()
+            }) {
+                ExportPanelView(document: document, selectedPageIDs: exportSelection, startsWithSelection: exportStartsWithSelection)
             }
             // The system picker itself, straight from the command — no sheet of our own with a "Select Photos" button in front of it.
             .photoPagesPicker(isPresented: $showAddFromPhotos, selection: $selectedPhotos)
@@ -241,16 +246,6 @@ struct ReviewView: View {
             .modifier(DigestPresentation(isPresented: $showDigest, isCompact: isCompact, onDismiss: restoreTextSheet) {
                 DigestView(document: document)
             })
-            .modifier(CapturePresentation(session: $captureSession, isCompact: isCompact, onDismiss: restoreTextSheet) { session in
-                ArtworkCaptureView(
-                    session: session,
-                    onCancel: { captureSession = nil },
-                    onCapture: { capture, isNew in
-                        finishCapture(capture, isNew: isNew, session: session)
-                        captureSession = nil
-                    }
-                )
-            })
             .fileImporter(
                 isPresented: $showAddFromFiles,
                 allowedContentTypes: [.image, .pdf, .folder],
@@ -266,10 +261,8 @@ struct ReviewView: View {
     /// Confirmations and alerts for the current page, the share sheet, and the "which model?" question. Every one of them must also be counted in `isShowingDialog` (the iPhone text sheet steps aside for them).
     private func dialogs(_ content: some View) -> some View {
         content
-            .deletePageConfirmation(isPresented: $showDeletePageConfirmation, pageNumber: navigationState.currentPageNumber ?? 0) {
-                navigationState.deleteCurrentPage(modelContext: modelContext)
-            }
-            .chapterTitleEditor(isPresented: $showChapterEditor, page: navigationState.currentPage, draft: $chapterTitleDraft)
+            // Edit ▸ Delete Page… and the toolbar's Delete tool: the page on screen, or the selected pages.
+            .modifier(DeleteActionPagesDialog(isPresented: $showDeletePageConfirmation, navigationState: navigationState))
             .printedPageNumberEditor(page: Bindable(menuRequests).printedNumberPage, draft: Bindable(menuRequests).printedNumberDraft)
             .exportShareSheet(item: Bindable(menuRequests).shareItem)
             // "Which model?" for pages added here. The page grid asks for itself while it is up.
@@ -279,25 +272,42 @@ struct ReviewView: View {
     /// Session start/stop, the compact text sheet's choreography, and save protection.
     private func lifecycle(_ content: some View) -> some View {
         content
-            .onChange(of: showChapterEditor) { _, presenting in
-                if presenting { chapterTitleDraft = navigationState.currentPage?.sectionTitle ?? "" }
+            .onChange(of: navigationState.chapterBeingTitled) { _, chapter in
+                // A chapter's title is typed in the page list, so the list has to be on screen: the thumbnail sidebar, or on iPhone the page grid (for which the text sheet steps aside, as for any sheet).
+                guard chapter != nil else { return }
+                if isCompact {
+                    showPageGrid = true
+                } else if !showThumbnails {
+                    showThumbnails = true
+                }
             }
             .onChange(of: showArtworkCapture) { _, requested in
-                // Menu bar / keyboard: open the overlay centered on the current page.
+                // Menu bar / keyboard.
                 guard requested else { return }
                 showArtworkCapture = false
-                if let page = navigationState.currentPage { beginCapture(on: page, at: nil) }
+                toggleCapture()
+            }
+            .onChange(of: showLineGuide) {
+                // View ▸ Line Guide, the toolbar's tool — in this window or another.
+                followLineGuide()
             }
             .onAppear(perform: start)
             .onDisappear {
+                overlay = nil
+                lineGuide?.end()
+                lineGuide = nil
                 // Save any pending edits when the project closes
                 textController?.detach()
                 // The window's undo manager outlives this view and only holds its targets unowned: "Undo Move Page Up" chosen from Home would otherwise reach a navigation state that is gone.
                 navigationState.forgetUndo()
                 navigationState.pageTextWillBeSwapped = nil
                 navigationState.pageTextWasSwapped = nil
+                navigationState.pagesWereRewritten = nil
+                operationTask?.cancel()
             }
             .onChange(of: navigationState.currentPage) { _, page in
+                // An overlay is about one page: it goes when another comes on screen.
+                if let overlay, overlay.page !== page { endOverlay() }
                 loadTextController(for: page)
             }
 
@@ -314,7 +324,17 @@ struct ReviewView: View {
                 navigationState.undoManager = newValue
             }
             .onChange(of: showExportPanel) { _, showing in
-                if showing { showTextSheet = false }
+                if showing {
+                    showTextSheet = false
+                    // Opened from the menu bar, which only flips the flag: with pages selected, the panel offers them too.
+                    if !exportStartsWithSelection, exportSelection.isEmpty {
+                        exportSelection = navigationState.selectedPages.map(\.persistentModelID)
+                    }
+                }
+            }
+            .onChange(of: showThumbnails) { _, showing in
+                // The selection is the page list's: hidden with it, it ends.
+                if !showing { navigationState.selection.end() }
             }
             .onChange(of: showDigest) { _, showing in
                 if showing { textController?.saveNow(); showTextSheet = false }
@@ -331,15 +351,21 @@ struct ReviewView: View {
             .onChange(of: isShowingDialog) { _, showing in
                 // iPhone: the persistent text sheet holds this view's one presentation slot, so a dialog or alert declared here cannot appear while it is up (verified in the simulator — the confirmation simply never showed). It steps aside and comes back, like it does for the progress popover.
                 // Not while the page grid is up, though: the grid asks "which model?" itself, and the text sheet coming back when that is answered took the grid's place — the grid closed after every addition's question. The grid's own dismissal brings the text sheet back.
-                if isCompact { showTextSheet = !showing && !showPageGrid }
+                if isCompact { showTextSheet = !showing && !showPageGrid && overlay == nil }
             }
-            .onChange(of: captureSession == nil) { _, isNil in
-                if !isNil { showTextSheet = false }
+            .onChange(of: overlay == nil) { _, isNil in
+                // iPhone: the text sheet covers the lower part of the page, and an overlay is drawn on the page. It steps aside as it does for a sheet, and comes back with the overlay's end — unless something else has taken its place meanwhile (that one's own dismissal brings it back).
+                guard isCompact else { return }
+                if !isNil {
+                    showTextSheet = false
+                } else if !isPresentingInPlaceOfTextSheet {
+                    showTextSheet = true
+                }
             }
             #if os(iOS)
             .onChange(of: showProgress) { _, showing in
                 // The popover presents as a sheet on iPhone, where the text sheet must step aside.
-                if isCompact { showTextSheet = !showing }
+                if isCompact { showTextSheet = !showing && overlay == nil }
             }
             #endif
             // Save protection beyond the controller's debounce: backgrounding (iOS apps are rarely quit explicitly) and termination (catches a quit mid-debounce).
@@ -443,12 +469,36 @@ struct ReviewView: View {
         }
     }
 
+    /// The status bar: a page operation's progress, and under it what the overlay on the page expects next.
+    private var statusBar: some View {
+        VStack(spacing: 8) {
+            if let operationProgress {
+                ReviewStatusBar(status: operationProgress.status) { operationTask?.cancel() }
+                    .transition(.opacity)
+            }
+            if let shownOverlay {
+                OverlayStatusBar(overlay: shownOverlay) { endOverlay() }
+                    .transition(.opacity)
+            }
+        }
+        .padding(.top, 12)
+    }
+
+    /// What the viewer has on top of the page: the overlay that is up, or else the Line Guide while it is on.
+    private var shownOverlay: (any ReviewOverlay)? {
+        if let overlay { return overlay }
+        return lineGuide
+    }
+
     #if os(iOS)
     private var compactLayout: some View {
         NavigationStack {
             detailContent
                 .sheet(isPresented: $showTextSheet) {
                     textPanel(hideBottomPanels: true)
+                        // Where the sheet's top edge is in the window, for the viewer under it (the Line Guide scrolls a line out from under the sheet).
+                        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { textSheet.top = $0 }
+                        .onDisappear { textSheet.top = nil }
                         .presentationDetents([.height(120), .fraction(0.3), .medium, .large])
                         .presentationDragIndicator(.visible)
                         .presentationBackgroundInteraction(.enabled(upThrough: .large))
@@ -483,9 +533,9 @@ struct ReviewView: View {
             if navigationState.showsImportStatus, let activity {
                 ImportStatusView(document: document, activity: activity)
             } else {
-                ImageViewer(navigationState: navigationState, onCaptureArtwork: { point in
+                ImageViewer(navigationState: navigationState, overlay: shownOverlay, onCaptureArtwork: { point in
                     if let page = navigationState.currentPage { beginCapture(on: page, at: point) }
-                })
+                }, textSheet: isCompact && lineGuide != nil ? textSheet : nil)
             }
         }
             // Onscreen awareness: lets Siri/Apple Intelligence refer to "this page".
@@ -501,6 +551,8 @@ struct ReviewView: View {
         viewer
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
+            // The status bar, over the viewer and under the navigation bar's buttons.
+            .overlay(alignment: .top) { statusBar }
         #else
         viewer
             .navigationTitle(navigationTitle)
@@ -518,7 +570,7 @@ struct ReviewView: View {
             activity: activity,
             onApplyCleanup: applyCleanupOption,
             // A page that was never read: the same reading, with no text to replace (and so nothing to undo).
-            onRecognize: { page in perform(.recognizeAgain(page)) }
+            onRecognize: { page in perform(.recognizeAgain([page])) }
         )
     }
 
@@ -585,6 +637,7 @@ struct ReviewView: View {
         #endif
     }
 
+    /// Put together from groups partly because `@ToolbarContentBuilder` takes at most ten items per block.
     @ToolbarContentBuilder
     private var reviewToolbar: some CustomizableToolbarContent {
         navigationToolbarItems
@@ -685,8 +738,7 @@ struct ReviewView: View {
 
         ToolbarItem(id: ReviewToolbarID.export, placement: toolPlacement) {
             ExportProjectTextButton(showsEllipsis: toolTitlesShowEllipsis) {
-                textController?.saveNow()
-                showExportPanel = true
+                openExportPanel()
             }
             .help("Export Project Text")
         }
@@ -699,14 +751,14 @@ struct ReviewView: View {
 
         // The overflow menu already has rotation, under Adjust: these two are buttons only, never menu items of their own.
         ToolbarItem(id: ReviewToolbarID.rotateCounterclockwise, placement: toolPlacement) {
-            PageRotationButton(page: navigationState.currentPage, navigationState: navigationState, direction: .counterclockwise)
+            ActionPagesRotationButton(navigationState: navigationState, direction: .counterclockwise)
                 .help("Rotate Counterclockwise")
         }
         .reviewTool(showsByDefault: false, isInOverflowContent: true)
         .hidden(isCompact)
 
         ToolbarItem(id: ReviewToolbarID.rotateClockwise, placement: toolPlacement) {
-            PageRotationButton(page: navigationState.currentPage, navigationState: navigationState, direction: .clockwise)
+            ActionPagesRotationButton(navigationState: navigationState, direction: .clockwise)
                 .help("Rotate Clockwise")
         }
         .reviewTool(showsByDefault: false, isInOverflowContent: true)
@@ -715,15 +767,23 @@ struct ReviewView: View {
         ToolbarItem(id: ReviewToolbarID.captureArtwork, placement: toolPlacement) {
             CaptureArtworkButton(
                 page: navigationState.currentPage,
-                action: { if let page = navigationState.currentPage { beginCapture(on: page, at: nil) } },
+                action: toggleCapture,
                 showsEllipsis: toolTitlesShowEllipsis
             )
             .help("Capture Artwork")
         }
         .reviewTool(showsByDefault: false)
 
+        ToolbarItem(id: ReviewToolbarID.lineGuide, placement: toolPlacement) {
+            LineGuideToggle(isOn: $showLineGuide)
+                .help("Line Guide")
+        }
+        .reviewTool(showsByDefault: false)
+
         ToolbarItem(id: ReviewToolbarID.chapter, placement: toolPlacement) {
-            ChapterTitleButton(page: navigationState.currentPage, onEdit: { showChapterEditor = true }, showsEllipsis: toolTitlesShowEllipsis)
+            ChapterTitleButton(page: navigationState.currentPage, onEdit: {
+                if let page = navigationState.currentPage { navigationState.beginTitlingChapter(at: page) }
+            })
                 .help(navigationState.currentPage?.sectionTitle != nil ? "Edit Chapter Title" : "Mark Chapter Start")
         }
         .reviewTool(showsByDefault: false)
@@ -809,12 +869,9 @@ struct ReviewView: View {
     }
 
     private var deletePageButton: some View {
-        Button(role: .destructive) { showDeletePageConfirmation = true } label: {
-            Label(toolTitlesShowEllipsis ? "Delete Page…" : "Delete Page", systemImage: "trash")
+        ActionPagesDeleteButton(navigationState: navigationState, showsEllipsis: toolTitlesShowEllipsis) {
+            showDeletePageConfirmation = true
         }
-        // The same conditions as Edit ▸ Delete Page…: the last page stays, and the import owns the page structure while it runs.
-        .disabled(navigationState.currentPage == nil || document.totalPages <= 1 || navigationState.isStructureLocked)
-        .help("Delete Page")
     }
 
     #if os(macOS)
@@ -857,8 +914,8 @@ struct ReviewView: View {
                     Label("Share Page Text…", systemImage: "square.and.arrow.up")
                 }
                 .disabled(page.recognitionState == .pending)
-                PageScanMenu(page: page, actions: pageActions)
-                PageAdjustMenu(page: page, navigationState: navigationState)
+                PageScanMenu(pages: [page], actions: pageActions)
+                PageAdjustMenu(pages: [page], navigationState: navigationState)
                 RemoveChapterMarkButton(page: page)
             }
         }
@@ -933,6 +990,7 @@ struct ReviewView: View {
         textController?.detach()
         textController = page.flatMap { makeTextController(for: $0) }
         scheduleCleanupAnalysis()
+        followLineGuide()
     }
 
     /// Rebuilds the controller on the page's stored text after it was rewritten behind the editor's back (batch Smart Cleanup, a capture appended to stored text).
@@ -947,6 +1005,7 @@ struct ReviewView: View {
         }
         textController = navigationState.currentPage.flatMap { makeTextController(for: $0, after: replacement) }
         scheduleCleanupAnalysis()
+        followLineGuide()
     }
 
     /// The editing controller for `page` — or none while the page is waiting to be read: its text is about to be written by the import, and a controller holding the old (empty) text could save it back over the new.
@@ -975,6 +1034,28 @@ struct ReviewView: View {
             guard textController?.page === page else { return }
             reloadTextController(discardingEdits: true, after: replacement)
         }
+        // An undone rejoin (or its redo) rewrote pages wholesale: the editor showing one of them holds what the page no longer says.
+        navigationState.pagesWereRewritten = { pages in
+            guard let editing = textController?.page, pages.contains(where: { $0 === editing }) else { return }
+            reloadTextController(discardingEdits: true)
+        }
+    }
+
+    /// Opens the export panel on the whole project. With pages selected, the panel offers them as well.
+    private func openExportPanel() {
+        textController?.saveNow()
+        exportSelection = navigationState.selectedPages.map(\.persistentModelID)
+        exportStartsWithSelection = false
+        showExportPanel = true
+    }
+
+    /// Opens the export panel on `pages` only — "Export Selected Pages…". The panel can be switched to the whole project, for whoever didn't mean to leave the rest out.
+    private func exportPages(_ pages: [Page]) {
+        guard !pages.isEmpty else { return }
+        textController?.saveNow()
+        exportSelection = pages.map(\.persistentModelID)
+        exportStartsWithSelection = true
+        showExportPanel = true
     }
 
     private func saveNow() {
@@ -983,8 +1064,20 @@ struct ReviewView: View {
         try? modelContext.save()
     }
 
+    /// A sheet that took the text sheet's place has gone. An overlay on the page still keeps it away.
     private func restoreTextSheet() {
-        showTextSheet = true
+        showTextSheet = overlay == nil
+    }
+
+    /// iPhone: something that takes the text sheet's place is up — another sheet, a dialog, the progress popover.
+    private var isPresentingInPlaceOfTextSheet: Bool {
+        #if os(iOS)
+        let isShowingProgress = showProgress
+        #else
+        let isShowingProgress = false
+        #endif
+        return showPageGrid || showExportPanel || showDigest || showPageNumbering || smartSeparate.isPresented
+            || originalScanPage != nil || isShowingDialog || isShowingProgress
     }
 
     // MARK: - Page actions (menus, sidebar, grid, menu bar)
@@ -1003,10 +1096,11 @@ struct ReviewView: View {
             captureArtwork: { page in beginCapture(on: page, at: nil) },
             separate: { page in beginSeparation(.page(page.persistentModelID)) },
             separateProject: { beginSeparation(.project) },
-            rejoin: { page in pendingOperation = .rejoin(page) },
+            rejoin: { pages in pendingOperation = .rejoin(pages) },
             viewOriginalScan: { page in originalScanPage = page },
-            recognizeAgain: { page in perform(.recognizeAgain(page)) },
-            restoreVisionText: { page in pendingOperation = .restoreVisionText(page) },
+            recognizeAgain: { pages in perform(.recognizeAgain(pages)) },
+            restoreVisionText: { pages in pendingOperation = .restoreVisionText(pages) },
+            exportPages: { pages in exportPages(pages) },
             openPageNumbering: { showPageNumbering = true }
         )
     }
@@ -1032,76 +1126,202 @@ struct ReviewView: View {
         smartSeparate.begin(scope, in: document)
     }
 
-    /// Runs a page operation, showing progress and keeping the editor in step with the rewritten text.
+    /// Runs a page operation on its pages, one after another, showing which pages and how far along, and keeping the editor in step with the rewritten text. Whatever it replaced can be undone as one action.
     private func perform(_ operation: PageOperation) {
         // One at a time: a second reading of the same page started while the first is still out would write over it.
-        guard !isPerformingOperation else { return }
+        guard !isPerformingOperation, !operation.pages.isEmpty else { return }
         isPerformingOperation = true
-        // Option held as the command was chosen asks which model reads the page, whatever is remembered or set.
+        // Option held as the command was chosen asks which model reads the pages, whatever is remembered or set.
         let asksForModel = ModelQuestionKey.isHeldNow
         textController?.saveNow()
-        let page = operation.page
-        // The pages whose stored text this replaces: the page itself, and for a rejoin every page of its scan.
-        var rewritten: Set<PersistentIdentifier> = [page.persistentModelID]
-        if operation.isRejoin, let scan = page.sharedScan {
-            rewritten.formUnion(scan.unwrappedPages.map(\.persistentModelID))
-        }
-        Task {
+        operationTask = Task {
             defer {
-                busyMessage = nil
+                operationProgress = nil
                 isPerformingOperation = false
+                operationTask = nil
             }
-            do {
-                // What the page held, where the operation replaces its text with a reading — which is then something to undo.
-                var replaced: PageReading?
-                switch operation {
-                case .rejoin:
-                    busyMessage = operation.progressMessage
-                    try await PageSeparationService.rejoin(page, navigationState: navigationState, context: modelContext)
-                case .recognizeAgain:
-                    // Which model — asked for when Settings says to ask, or the user did. Closing the sheet calls the whole thing off; nothing has been read yet.
-                    guard let configuration = await pipeline.chooseEngine(asksForModel: asksForModel) else { return }
-                    // The page may have been deleted while the question was up.
-                    guard page.modelContext != nil, !page.isDeleted else { return }
-                    busyMessage = operation.progressMessage
-                    replaced = try await PageRecognitionService.recognizeAgain(page, configuration: configuration) {
+            switch operation {
+            case .rejoin(let pages):
+                await rejoin(pages, operation: operation)
+            case .recognizeAgain(let pages):
+                // Which model — asked for when Settings says to ask, or the user did. Closing the sheet calls the whole thing off; nothing has been read yet.
+                guard let configuration = await pipeline.chooseEngine(asksForModel: asksForModel) else { return }
+                // One client for all the pages: its circuit breaker is what stops a model that has gone away from costing a timeout per page.
+                let transcriber = ModelTranscriber.make(for: configuration)
+                await replaceText(of: pages, operation: operation) { page in
+                    try await PageRecognitionService.recognizeAgain(page, configuration: configuration, transcriber: transcriber) {
                         // What was typed while the page was being read belongs to the text an undo brings back.
                         if textController?.page === page { textController?.saveNow() }
                     }
-                case .restoreVisionText:
-                    busyMessage = operation.progressMessage
-                    replaced = try await PageRecognitionService.restoreVisionText(page)
                 }
+            case .restoreVisionText(let pages):
+                await replaceText(of: pages, operation: operation) { page in
+                    try await PageRecognitionService.restoreVisionText(page)
+                }
+            }
+        }
+    }
+
+    /// Replaces the text of `pages` with a reading of each (`read` returns what the page held), page by page. Stopping — or a page that fails — leaves the pages already done as they are; all of them come back with one Undo.
+    private func replaceText(of pages: [Page], operation: PageOperation, read: (Page) async throws -> PageReading) async {
+        // The pages may have been deleted while the model question was up.
+        let pages = pages.filter { $0.modelContext != nil && !$0.isDeleted }
+        guard !pages.isEmpty else { return }
+        let labels = document.pageLabels()
+        let title = operation.progressTitle(naming: labels.rangeDescription(ofPages: pages.map(\.pageNumber)), count: pages.count)
+        let isBatch = pages.count > 1
+
+        var replaced: [(page: Page, previous: PageReading)] = []
+        var failures: [String] = []
+        for (index, page) in pages.enumerated() {
+            guard !Task.isCancelled else { break }
+            // Deleted while an earlier page was being read.
+            guard page.modelContext != nil, !page.isDeleted else { continue }
+            operationProgress = OperationProgress(
+                title: title,
+                detail: isBatch ? String(localized: "\(labels[page.pageNumber].short) — \(index + 1) of \(pages.count)", comment: "Progress under “Processing pages 3–7…”: the page being read now, and its place among the pages to read") : nil,
+                canStop: isBatch
+            )
+            do {
+                let previous = try await read(page)
                 // A page that had never been read had no text to bring back.
-                var replacement: PageTextReplacement?
-                if let replaced, replaced.recognitionState != .pending, let actionName = operation.undoActionName {
-                    replacement = navigationState.registerTextReplacement(of: page, replacing: replaced, actionName: actionName)
+                if previous.recognitionState != .pending { replaced.append((page, previous)) }
+                // The editor showing this page holds its old text. For one page it starts over below, with the undo entry in its history; among several it can't wait for the last page — a keystroke would save the old text over the new.
+                if isBatch, textController?.page === page {
+                    reloadTextController(discardingEdits: true)
                 }
+            } catch {
+                // Stopped while this page was out.
+                if error is CancellationError || Task.isCancelled { break }
+                failures.append(error.localizedDescription)
+            }
+        }
+
+        var replacements: [PageTextReplacement] = []
+        if let actionName = operation.undoActionName {
+            replacements = navigationState.registerTextReplacements(replaced, actionName: actionName)
+        }
+        // The editor's history starts with the replacement of its page, so that undo finds it there too.
+        if let editing = textController?.page, replaced.contains(where: { $0.page === editing }) {
+            let replacement = replacements.first { $0.pageID == editing.persistentModelID }
+            // One page: the editor still holds the old text. Several: it was rebuilt when its page was read, and what was typed since is kept.
+            reloadTextController(discardingEdits: !isBatch, after: replacement)
+        } else if textController?.page !== navigationState.currentPage {
+            reloadTextController()
+        }
+
+        if !replaced.isEmpty {
+            AccessibilityNotification.Announcement(operation.completionAnnouncement(count: replaced.count)).post()
+        }
+        if let first = failures.first {
+            operationError = failures.count == 1 && !isBatch
+                ? first
+                : String(localized: "\(failures.count) of \(pages.count) pages couldn’t be read. \(first)", comment: "Alert after reading several pages again; the last placeholder is the first error's description")
+        }
+    }
+
+    /// Rejoins every separated scan one of `pages` shows part of. Undone as one action.
+    private func rejoin(_ pages: [Page], operation: PageOperation) async {
+        // One page per scan: rejoining takes the scan's other pages along.
+        var seenScans = Set<PersistentIdentifier>()
+        let representatives = pages.filter { page in
+            guard page.modelContext != nil, !page.isDeleted, let scan = page.sharedScan else { return false }
+            return seenScans.insert(scan.persistentModelID).inserted
+        }
+        guard !representatives.isEmpty else { return }
+        operationProgress = OperationProgress(title: operation.progressTitle(naming: "", count: representatives.count), detail: nil, canStop: false)
+
+        var changes: [PageStructureChange] = []
+        var failure: String?
+        for page in representatives {
+            guard page.modelContext != nil, !page.isDeleted, let scan = page.sharedScan else { continue }
+            // The pages whose stored text this replaces: every page of the scan.
+            let rewritten = Set(scan.unwrappedPages.map(\.persistentModelID))
+            do {
+                let rejoined = try await PageSeparationService.rejoin(page, navigationState: navigationState, context: modelContext)
+                changes.append(rejoined.change)
                 // Rejoining can change which page is current; either way the page on screen may be the one rewritten. The editor's own text is thrown away only when it is the old text of a rewritten page — a page that wasn't touched keeps what was typed meanwhile.
-                let editorPageID = textController?.page.persistentModelID
-                if let editorPageID, rewritten.contains(editorPageID) {
-                    reloadTextController(discardingEdits: true, after: replacement)
+                if let editorPageID = textController?.page.persistentModelID, rewritten.contains(editorPageID) {
+                    reloadTextController(discardingEdits: true)
                 } else if textController?.page !== navigationState.currentPage {
                     reloadTextController()
                 }
-                AccessibilityNotification.Announcement(operation.completionAnnouncement).post()
             } catch {
-                operationError = error.localizedDescription
+                failure = error.localizedDescription
+                break
             }
+        }
+        if let actionName = operation.undoActionName {
+            navigationState.registerStructureChanges(changes, actionName: actionName)
+        }
+        if !changes.isEmpty {
+            AccessibilityNotification.Announcement(operation.completionAnnouncement(count: changes.count)).post()
+        }
+        if let failure { operationError = failure }
+    }
+
+    // MARK: - Overlays on the page
+
+    /// Puts `overlay` on the page — in place of the one that was there, if one was.
+    private func present(_ overlay: any ReviewOverlay) {
+        withAnimation(.smooth(duration: 0.3)) { self.overlay = overlay }
+    }
+
+    /// Takes the overlay down. Given one, only if it is still the one that is up.
+    private func endOverlay(_ ended: (any ReviewOverlay)? = nil) {
+        guard let overlay, ended == nil || ended === overlay else { return }
+        withAnimation(.smooth(duration: 0.3)) { self.overlay = nil }
+    }
+
+    // MARK: - Line Guide
+
+    /// Keeps the Line Guide on the page that is on screen, with the editor it follows — starting it when it has been switched on, ending it when it has been switched off or there is no page (Import Status). Called whenever the page's editor is made anew, which is every time another page comes on screen.
+    private func followLineGuide() {
+        guard showLineGuide, let page = navigationState.currentPage else {
+            if let lineGuide {
+                lineGuide.end()
+                withAnimation(.smooth(duration: 0.3)) { self.lineGuide = nil }
+            }
+            return
+        }
+        if let lineGuide {
+            lineGuide.follow(page, controller: textController)
+        } else {
+            let session = LineGuideSession(page: page, controller: textController)
+            withAnimation(.smooth(duration: 0.3)) { lineGuide = session }
         }
     }
 
     // MARK: - Artwork capture
 
-    /// Opens the capture overlay for `page`, seeded at `point` (normalized, upper-left) or the page's center.
+    /// Starts capturing artwork on `page`: the overlay on the page (`ArtworkCaptureOverlay.swift`), with nothing selected — or with a rectangle around `point` (normalized, upper-left), or on the illustration being recaptured.
     private func beginCapture(on page: Page, at point: CGPoint?, recapturing capture: PageCapture? = nil) {
         textController?.saveNow()
-        captureSession = ArtworkCaptureSession(page: page, seedPoint: point, existingCapture: capture)
+        // The overlay is drawn on the page in the viewer, so that page has to be the one on screen (a page list's menu can ask for another).
+        if navigationState.currentPage !== page {
+            navigationState.goToPage(pageNumber: page.pageNumber)
+        }
+        let session = ArtworkCaptureSession(page: page, seedPoint: point, existingCapture: capture)
+        session.onCapture = { [weak session] capture, isNew in
+            guard let session else { return }
+            finishCapture(capture, isNew: isNew, on: session.page)
+            endOverlay(session)
+        }
+        session.onFailure = { operationError = $0 }
+        present(session)
+    }
+
+    /// Edit ▸ Capture Artwork…, ⌘⇧A and the toolbar's tool: starts capturing on the page on screen — or, when that is what the viewer is doing already, stops.
+    private func toggleCapture() {
+        if let session = overlay as? ArtworkCaptureSession, session.existingCapture == nil {
+            endOverlay()
+        } else if let page = navigationState.currentPage {
+            beginCapture(on: page, at: nil)
+        }
     }
 
     /// Puts the finished capture into the page text — through the live editor when it is the current page (undoable), or by appending to the stored text otherwise.
-    private func finishCapture(_ capture: PageCapture, isNew: Bool, session: ArtworkCaptureSession) {
-        let page = session.page
+    private func finishCapture(_ capture: PageCapture, isNew: Bool, on page: Page) {
         if let textController, textController.page === page {
             if isNew {
                 textController.insertCapture(capture)
@@ -1269,6 +1489,7 @@ private enum ReviewToolbarID {
     static let rotateCounterclockwise = "rotateCounterclockwise"
     static let rotateClockwise = "rotateClockwise"
     static let captureArtwork = "captureArtwork"
+    static let lineGuide = "lineGuide"
     static let chapter = "chapter"
     static let deletePage = "deletePage"
 }
@@ -1294,7 +1515,7 @@ private extension CustomizableToolbarContent {
     }
 }
 
-/// Whether a tool's title ends in an ellipsis when its command opens something to fill in (Export Project Text…, Delete Page…). As a menu item it does, and a menu item is what a tool is on iOS — in the overflow menu. A Mac toolbar label never does; it is what the customization palette and "Icon and Text" show.
+/// Whether a tool's title ends in an ellipsis when its command opens something to fill in (Export Project Text…, Delete Page…). As a menu item it does, and a menu item is what a tool is on iOS — in the overflow menu. A Mac toolbar label never does; it is what the customization palette and "Icon and Text" show. For the same reason the tools are plain `Label`s and nothing sets `.labelStyle(.iconOnly)`: the toolbar shows only the icon by itself, and the palette, the overflow menu and "Icon and Text" need the title.
 #if os(macOS)
 private let toolTitlesShowEllipsis = false
 #else
@@ -1303,66 +1524,178 @@ private let toolTitlesShowEllipsis = true
 
 // MARK: - Page operations
 
-/// A page operation that replaces or merges page text.
+/// A page operation that replaces or merges page text, and the pages it is for — one page, or the selection.
 private enum PageOperation {
-    case rejoin(Page)
-    case recognizeAgain(Page)
-    case restoreVisionText(Page)
+    case rejoin([Page])
+    case recognizeAgain([Page])
+    case restoreVisionText([Page])
 
-    var page: Page {
+    var pages: [Page] {
         switch self {
-        case .rejoin(let page), .recognizeAgain(let page), .restoreVisionText(let page): page
+        case .rejoin(let pages), .recognizeAgain(let pages), .restoreVisionText(let pages): pages
         }
     }
 
-    var isRejoin: Bool {
-        if case .rejoin = self { return true }
-        return false
-    }
-
-    /// What the user is asked before the operation runs. Reading a page again asks nothing: the text it replaces comes back with an undo.
+    /// What the user is asked before the operation runs. Reading pages again asks nothing: the text it replaces comes back with an undo.
     var confirmation: (title: String, message: String, confirmLabel: String)? {
         switch self {
-        case .rejoin(let page):
-            let numbers = ([page] + page.facingPages).map(\.pageNumber).sorted().map(String.init).joined(separator: String(localized: " and ", comment: "Joins two page numbers"))
+        case .rejoin(let pages):
+            let scans = Set(pages.compactMap { $0.sharedScan?.persistentModelID }).count
+            if scans <= 1, let page = pages.first {
+                let numbers = ([page] + page.facingPages).map(\.pageNumber).sorted().map(String.init).joined(separator: String(localized: " and ", comment: "Joins two page numbers"))
+                return (
+                    String(localized: "Rejoin Separated Pages?"),
+                    String(localized: "Pages \(numbers) become one page again, showing the whole scan. Their text is kept and joined in order."),
+                    String(localized: "Rejoin")
+                )
+            }
             return (
                 String(localized: "Rejoin Separated Pages?"),
-                String(localized: "Pages \(numbers) become one page again, showing the whole scan. Their text is kept and joined in order."),
+                String(localized: "\(scans) separated scans become one page each again, showing the whole scan. Their text is kept and joined in order.", comment: "Confirmation for rejoining several separated scans; the count is two or more"),
                 String(localized: "Rejoin")
             )
         case .recognizeAgain:
             return nil
-        case .restoreVisionText(let page):
+        case .restoreVisionText(let pages):
+            if pages.count == 1, let page = pages.first {
+                return (
+                    String(localized: "Restore Apple Vision Text on Page \(page.pageNumber)?"),
+                    String(localized: "The page's current text will be replaced with Apple Vision's reading of it. Illustrations stay on the page."),
+                    String(localized: "Restore")
+                )
+            }
             return (
-                String(localized: "Restore Apple Vision Text on Page \(page.pageNumber)?"),
-                String(localized: "The page's current text will be replaced with Apple Vision's reading of it. Illustrations stay on the page."),
+                String(localized: "Restore Apple Vision Text on \(pages.count) Pages?", comment: "Confirmation title; the count is two or more"),
+                String(localized: "The current text of these pages will be replaced with Apple Vision's reading of them. Illustrations stay on their pages."),
                 String(localized: "Restore")
             )
         }
     }
 
-    /// The command's name for Undo and Redo, where the operation can be undone (`NavigationState.registerTextReplacement`).
+    /// The command's name for Undo and Redo (`NavigationState.registerTextReplacements`, `registerStructureChanges`).
     var undoActionName: String? {
         switch self {
-        case .rejoin: nil
+        case .rejoin: String(localized: "Rejoin Separated Pages", comment: "Undo action name, as in “Undo Rejoin Separated Pages”")
         case .recognizeAgain: String(localized: "Recognize Text Again", comment: "Undo action name, as in “Undo Recognize Text Again”")
         case .restoreVisionText: String(localized: "Restore Apple Vision Text", comment: "Undo action name, as in “Undo Restore Apple Vision Text”")
         }
     }
 
-    var progressMessage: String {
+    /// What the spinner says while the operation runs. Reading says which pages — `pageNames` is their numbers as a list ("10", "3–7 and 12").
+    func progressTitle(naming pageNames: String, count: Int) -> String {
         switch self {
-        case .rejoin: String(localized: "Rejoining pages…")
-        case .recognizeAgain: String(localized: "Processing page…")
-        case .restoreVisionText: String(localized: "Restoring text…")
+        case .rejoin:
+            String(localized: "Rejoining pages…")
+        case .recognizeAgain:
+            count == 1
+                ? String(localized: "Processing page \(pageNames)…", comment: "Progress while one page's text is recognized again; the placeholder is the page's number, e.g. “Processing page 10…”")
+                : String(localized: "Processing pages \(pageNames)…", comment: "Progress while several pages' text is recognized again; the placeholder lists their numbers, e.g. “Processing pages 3–7 and 12…”")
+        case .restoreVisionText:
+            count == 1
+                ? String(localized: "Restoring text on page \(pageNames)…", comment: "Progress while one page's Apple Vision text is put back; the placeholder is the page's number")
+                : String(localized: "Restoring text on pages \(pageNames)…", comment: "Progress while several pages' Apple Vision text is put back; the placeholder lists their numbers")
         }
     }
 
-    var completionAnnouncement: String {
+    func completionAnnouncement(count: Int) -> String {
         switch self {
         case .rejoin: String(localized: "Pages rejoined.")
-        case .recognizeAgain: String(localized: "Page text recognized again.")
-        case .restoreVisionText: String(localized: "Apple Vision text restored.")
+        case .recognizeAgain: count == 1 ? String(localized: "Page text recognized again.") : String(localized: "Text of \(count) pages recognized again.")
+        case .restoreVisionText: count == 1 ? String(localized: "Apple Vision text restored.") : String(localized: "Apple Vision text restored on \(count) pages.")
+        }
+    }
+}
+
+/// What the status bar at the top of the review view shows while a page operation runs.
+private struct OperationProgress: Equatable {
+    /// What is being done, and to which pages: "Processing pages 3–7 and 12…".
+    var title: String
+    /// Where a run through several pages stands: "Page 5 — 3 of 6".
+    var detail: String?
+    /// Whether the run can be ended early (after the page it is on).
+    var canStop = false
+}
+
+extension OperationProgress {
+    /// The same, as the status bar shows it.
+    var status: ReviewStatus {
+        ReviewStatus(
+            title: title,
+            detail: detail,
+            showsActivity: true,
+            action: canStop
+                ? ReviewStatus.Action(
+                    title: String(localized: "Stop"),
+                    hint: String(localized: "Stops after the page being read now. Pages already read keep their new text.")
+                )
+                : nil
+        )
+    }
+}
+
+/// The status bar's line for the overlay on the page. A view of its own so that it — and not the whole review view — is what follows the overlay as it changes (a selection being dragged changes it many times a second).
+private struct OverlayStatusBar: View {
+    let overlay: any ReviewOverlay
+    let onCancel: () -> Void
+
+    var body: some View {
+        let status = overlay.status
+        ZStack {
+            // An overlay with nothing to say has no bar.
+            if let status {
+                ReviewStatusBar(status: status, onAction: onCancel)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.default, value: status)
+    }
+}
+
+// MARK: - Controls for the pages a command acts on
+
+// The toolbar's page tools and the Delete Page… confirmation act on `NavigationState.actionPages`: the selected pages, or the page on screen. Each is a view of its own so that it — and not the whole review view — is what a change of selection re-evaluates.
+
+private struct ActionPagesRotationButton: View {
+    let navigationState: NavigationState
+    let direction: PageRotationButton.Direction
+
+    var body: some View {
+        PageRotationButton(pages: navigationState.actionPages, navigationState: navigationState, direction: direction)
+    }
+}
+
+private struct ActionPagesDeleteButton: View {
+    let navigationState: NavigationState
+    let showsEllipsis: Bool
+    let action: () -> Void
+
+    var body: some View {
+        let pages = navigationState.actionPages
+        let isSeveral = pages.count > 1
+        Button(role: .destructive, action: action) {
+            if isSeveral {
+                Label(showsEllipsis ? "Delete Pages…" : "Delete Pages", systemImage: "trash")
+            } else {
+                Label(showsEllipsis ? "Delete Page…" : "Delete Page", systemImage: "trash")
+            }
+        }
+        // The same conditions as Edit ▸ Delete Page…: a project keeps a page, and the import owns the page structure while it runs.
+        .disabled(pages.isEmpty || pages.count >= navigationState.totalPageCount || navigationState.isStructureLocked)
+        .help(isSeveral ? "Delete Pages" : "Delete Page")
+    }
+}
+
+private struct DeleteActionPagesDialog: ViewModifier {
+    @Binding var isPresented: Bool
+    let navigationState: NavigationState
+
+    @Environment(\.modelContext) private var modelContext
+
+    func body(content: Content) -> some View {
+        // Captured for the button's action — the pages asked about when the dialog was drawn.
+        let pages = navigationState.actionPages
+        content.deletePagesConfirmation(isPresented: $isPresented, pages: pages) {
+            navigationState.deletePages(pages, modelContext: modelContext)
         }
     }
 }
@@ -1370,12 +1703,12 @@ private enum PageOperation {
 extension PageActions {
     /// The same actions, each run after `delay` — for a sheet that has to dismiss itself before the review view can present what the action leads to. Insert actions are left out: the sheet presents its own pickers.
     func deferred(by delay: Duration) -> PageActions {
-        func later(_ action: ((Page) -> Void)?) -> ((Page) -> Void)? {
+        func later<Subject>(_ action: ((Subject) -> Void)?) -> ((Subject) -> Void)? {
             guard let action else { return nil }
-            return { page in
+            return { subject in
                 Task { @MainActor in
                     try? await Task.sleep(for: delay)
-                    action(page)
+                    action(subject)
                 }
             }
         }
@@ -1386,6 +1719,7 @@ extension PageActions {
         result.viewOriginalScan = later(viewOriginalScan)
         result.recognizeAgain = later(recognizeAgain)
         result.restoreVisionText = later(restoreVisionText)
+        result.exportPages = later(exportPages)
         if let openPageNumbering {
             result.openPageNumbering = {
                 Task { @MainActor in
@@ -1418,28 +1752,6 @@ private struct DigestPresentation<Digest: View>: ViewModifier {
         }
         #else
         content.sheet(isPresented: $isPresented, onDismiss: onDismiss, content: digest)
-        #endif
-    }
-}
-
-/// Artwork capture: full-screen on iPhone (the crop gesture wants the whole screen), a sheet elsewhere.
-private struct CapturePresentation<Overlay: View>: ViewModifier {
-    @Binding var session: ArtworkCaptureSession?
-    let isCompact: Bool
-    let onDismiss: () -> Void
-    @ViewBuilder let makeOverlay: (ArtworkCaptureSession) -> Overlay
-
-    func body(content: Content) -> some View {
-        #if os(iOS)
-        if isCompact {
-            content.fullScreenCover(item: $session, onDismiss: onDismiss, content: makeOverlay)
-        } else {
-            content.sheet(item: $session, onDismiss: onDismiss) { session in
-                makeOverlay(session).presentationSizing(.page)
-            }
-        }
-        #else
-        content.sheet(item: $session, onDismiss: onDismiss, content: makeOverlay)
         #endif
     }
 }

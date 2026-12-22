@@ -13,7 +13,6 @@
 //  4. In `EngineRuntimeOptions.swift`: the toggle and the `PagePictureTilesRow` marked the same way.
 //  5. In `AppleIntelligencePlaygrounds.swift`: the "Page pictures" tab, and the lines marked in "System model" and "Read a page".
 //  6. In `AppleIntelligenceTests`: `aPageOfOrdinaryPrintIsSentInPreparedPictures`, the names checked at the end of `aPageIsReadFromThePictureAlone`, and `plansPictures` in the options tests.
-//  7. The passages in CLAUDE.md ("The Quality engine") that describe it.
 //  Nothing else knows about it. `PageTranscribing.transcribe(…layout:)` stays: the answer-length check and the hybrid read Vision's transcript from the layout.
 //
 //  ## Why this exists: the scan as imported is the worst picture to send

@@ -49,7 +49,7 @@ enum SchemaValidationService {
 
     /// Records the current schema version after successful container load.
     ///
-    /// **Raises the stored version only, never lowers it.** This is the gate that's meant to survive database corruption, so it must not erase evidence that the store has seen a newer app.
+    /// **Raises the stored version only, never lowers it.** This is the gate that's meant to survive database corruption, so it must not erase evidence that the store has seen a newer app. It used to write its own version unconditionally: a build at 2 overwrote a stored 3, so "Update Required" appeared exactly once, and the next launch let the older build write over the newer data.
     static func recordSuccessfulLoad() {
         let defaults = UserDefaults.standard
         let stored = defaults.integer(forKey: SchemaVersioning.userDefaultsKey)
@@ -327,7 +327,7 @@ enum SchemaValidationService {
 
     /// Resolves the exact document an issue was reported against.
     ///
-    /// Deliberately by identifier, not by name
+    /// Deliberately by identifier, not by name: names aren't unique (with sync on, two devices both creating "Untitled" is routine), and the lookup by name this replaced could rewrite the page count or renumber the pages of a healthy project that shared a damaged one's name.
     ///
     /// A fetch, not `context.model(for:)`: the validation pass lets the interface run between projects, so the project an issue names can have been deleted by the time it is repaired — and `model(for:)` hands back an object for an identifier whether or not its row still exists.
     private static func findDocument(id: PersistentIdentifier, context: ModelContext) -> Document? {

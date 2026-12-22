@@ -12,7 +12,7 @@
 //  - artwork captures stay with the half they were cut from, their rectangles re-expressed in that half, and their inline references are appended to the new text so nothing is orphaned.
 //
 //  ## Rejoining
-//  `rejoin(_:navigationState:context:)` puts the scan back on one page. Nothing is recognized again: the pages' texts are joined in order, so every edit survives. The stored Vision layout is dropped (it described a half) and is regenerated the next time something needs it.
+//  `rejoin(_:navigationState:context:)` puts the scan back on one page. Nothing is recognized again: the pages' texts are joined in order, so every edit survives. The stored Vision layout is dropped (it described a half) and is regenerated the next time something needs it. **A rejoin can be undone**: it returns a record of the halves as they were (`PageStructureRecord`), and Undo puts both pages back exactly — their own texts, review marks, illustrations, and the scan they share.
 //
 //  ## Coordinates
 //  The cut is found on the image *as displayed* (EXIF + the user's rotation), because a spread the user turned upright by hand has to be read upright. It is stored on the upright image (before rotation), where `Page.imageCrop` lives. `NormalizedGeometry` converts.
@@ -131,7 +131,7 @@ enum PageSeparationService {
         configuration: OCREngineConfiguration = OCREngineSettings.shared.configuration,
         transcriber: (any PageTranscribing)? = nil
     ) async throws -> Page {
-        // The structure of a project that is importing belongs to the import (it numbers pages from a count it keeps across suspensions, and a page it is reading must stay the page it sent off).
+        // Checked here and not only in the menus, because a menu item is disabled only as of the moment it is drawn. The structure of a project that is importing belongs to the import (it numbers pages from a count it keeps across suspensions, and a page it is reading must stay the page it sent off).
         guard !ProjectImportPipeline.shared.isImporting(document) else { throw PageSeparationError.projectImporting }
         guard let page = document.unwrappedPages.first(where: { $0.persistentModelID == candidate.pageID }), canSeparate(page) else {
             throw PageSeparationError.pageUnavailable
@@ -259,28 +259,46 @@ enum PageSeparationService {
 
     // MARK: - Rejoining
 
-    /// Puts a separated scan back on one page: the first page of the pair survives (at its place in the project) with the whole image and the pages' texts joined in order; the other page is removed. Returns the surviving page.
+    /// What a rejoin leaves: the page that now shows the whole scan, and what undoing it takes (`NavigationState.registerStructureChange`).
+    struct Rejoined {
+        let survivor: Page
+        let change: PageStructureChange
+    }
+
+    /// Puts a separated scan back on one page: the first page of the pair survives (at its place in the project) with the whole image and the pages' texts joined in order; the other page is removed.
+    ///
+    /// The result carries what undoing the rejoin needs; registering that with the undo manager is the caller's to do — one rejoin by itself, or several as one action.
     @discardableResult
-    static func rejoin(_ page: Page, navigationState: NavigationState, context: ModelContext) async throws -> Page {
+    static func rejoin(_ page: Page, navigationState: NavigationState, context: ModelContext) async throws -> Rejoined {
         guard let scan = page.sharedScan, let document = page.document else { throw PageSeparationError.pageUnavailable }
         // Removing the other half is a structural change, which a project that is importing refuses — and a rejoin that went ahead anyway left that half in place without its scan.
         guard !ProjectImportPipeline.shared.isImporting(document) else { throw PageSeparationError.projectImporting }
         guard let imageData = scan.imageData else { throw PageSeparationError.imageUnavailable }
 
-        // The only wait. Everything below reads the models as they are afterwards and changes them in one turn.
+        // The only wait. Everything after it reads the models as they are then and changes them in one turn.
         let thumbnailData = await thumbnail(of: imageData)
         guard document.modelContext != nil, !document.isDeleted,
               page.modelContext != nil, !page.isDeleted,
               scan.modelContext != nil, !scan.isDeleted, page.sharedScan === scan else {
             throw PageSeparationError.pageUnavailable
         }
+        return try rejoin(page, thumbnailData: thumbnailData, navigationState: navigationState, context: context)
+    }
+
+    /// The rejoin itself, in one turn, given the whole scan's thumbnail — which is what lets Redo perform it again without a wait (`thumbnailData` is then the one made the first time).
+    static func rejoin(_ page: Page, thumbnailData: Data?, navigationState: NavigationState, context: ModelContext) throws -> Rejoined {
+        guard let scan = page.sharedScan, let document = page.document else { throw PageSeparationError.pageUnavailable }
         guard !ProjectImportPipeline.shared.isImporting(document) else { throw PageSeparationError.projectImporting }
+        guard let imageData = scan.imageData else { throw PageSeparationError.imageUnavailable }
 
         let halves = scan.unwrappedPages.sorted {
             $0.splitPosition != $1.splitPosition ? $0.splitPosition < $1.splitPosition : $0.pageNumber < $1.pageNumber
         }
         guard let survivor = halves.first else { throw PageSeparationError.pageUnavailable }
         let others = Array(halves.dropFirst())
+
+        // The halves as they are, and their scan: what Undo puts back.
+        var record = PageArchiveService.record(of: halves, in: document)
 
         // For the storage figure (taken after the wait above, so nothing else moves it in between): what the halves and their scan account for now.
         let storageBefore = document.cachedStorageBytes
@@ -370,7 +388,10 @@ enum PageSeparationService {
         // If the viewer was on a page that just went away, show the rejoined page.
         let stillThere = document.unwrappedPages.contains { $0.persistentModelID == currentID }
         navigationState.reselectPage(withID: stillThere ? currentID : survivorID)
-        return survivor
+
+        PageArchiveService.finish(&record, in: document)
+        let redo = PageStructureChange.Redo.rejoin(page: survivor.uuid ?? UUID(), thumbnailData: survivor.thumbnailData, joined: nil)
+        return Rejoined(survivor: survivor, change: PageStructureChange(record: record, redo: redo))
     }
 
     @concurrent
@@ -390,13 +411,21 @@ enum PageRecognitionService {
     /// - Parameter willReplaceText: called right before the new text is written, in the same main-actor turn — for the editor to save what was typed while the page was being read, so that it is part of what is returned (and comes back with an undo).
     /// - Returns: the page's text and reading state as they were until now.
     @discardableResult
+    /// - Parameter transcriber: the model client to read with. A caller reading several pages passes **one** for all of them, for the reason given at `PageSeparationService.separate`: the circuit breaker lives in the client.
     static func recognizeAgain(
         _ page: Page,
         configuration: OCREngineConfiguration = OCREngineSettings.shared.configuration,
+        transcriber: (any PageTranscribing)? = nil,
         willReplaceText: (() -> Void)? = nil
     ) async throws -> PageReading {
         guard let source = page.imageSource else { throw PageSeparationError.imageUnavailable }
-        let recognized = try await read(source: source, rotation: page.rotation, fileName: page.originalFileName ?? page.title, configuration: configuration)
+        let recognized = try await read(
+            source: source,
+            rotation: page.rotation,
+            fileName: page.originalFileName ?? page.title,
+            configuration: configuration,
+            transcriber: transcriber ?? ModelTranscriber.make(for: configuration)
+        )
         guard page.modelContext != nil, !page.isDeleted else { throw PageSeparationError.pageUnavailable }
         willReplaceText?()
         return commit(recognized, to: page)
@@ -492,11 +521,11 @@ enum PageRecognitionService {
     }
 
     @concurrent
-    private nonisolated static func read(source: PageImageSource, rotation: Int, fileName: String, configuration: OCREngineConfiguration) async throws -> RecognizedPage {
+    private nonisolated static func read(source: PageImageSource, rotation: Int, fileName: String, configuration: OCREngineConfiguration, transcriber: (any PageTranscribing)?) async throws -> RecognizedPage {
         guard let image = PlatformImage.recognitionImage(from: source, userRotation: rotation) else {
             throw PageSeparationError.imageUnavailable
         }
-        return try await OCRService.recognize(image, rotation: rotation, fileName: fileName, configuration: configuration, transcriber: ModelTranscriber.make(for: configuration))
+        return try await OCRService.recognize(image, rotation: rotation, fileName: fileName, configuration: configuration, transcriber: transcriber)
     }
 
     /// - Returns: what the page held before.

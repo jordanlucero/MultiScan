@@ -81,6 +81,9 @@ nonisolated enum OCREngineKind: String, CaseIterable, Codable, Sendable {
     /// What `Page.ocrEngine` says on a page Apple Intelligence wrote.
     static let appleIntelligenceProvenance = "appleintelligence"
 
+    /// What `Page.ocrEngine` says on a page that was imported without text (`OCREngineConfiguration.skipsText`). Not "vision…", so Restore Apple Vision Text is offered for it: Vision's transcript is on the page all the same.
+    static let noTextProvenance = "none"
+
     /// A stored `Page.ocrEngine` as a person should see it ("Recognized by …"): the engine's name where the identifier is one of ours, Apple Vision with the reason where a model's text wasn't used, and the identifier itself for a model that has only that.
     static func displayName(forProvenance provenance: String) -> String {
         if provenance == appleIntelligenceProvenance { return String(localized: OCREngineKind.appleIntelligence.label) }
@@ -123,6 +126,11 @@ nonisolated struct OCREngineConfiguration: Equatable, Sendable {
 
     /// Smart Separate: split a scan that shows two physical pages into two project pages, using Vision's layout.
     var smartSeparateEnabled: Bool
+
+    /// **An import's "Don’t Recognize Text"**: the pages get no text. Apple Vision still reads every page — its layout and transcript are stored and Smart Separate applies, so the app knows about such a page what it knows about any other — but nothing is written as the page's text, and the page ends `empty` ("No Text") with `OCREngineKind.noTextProvenance` in `Page.ocrEngine`. `kind` is `.vision` in such a configuration.
+    ///
+    /// Only ever the answer to the question an import asks when it was started with Option held (`OCREngineSettings.withoutTextOption`): it isn't an engine, isn't in Settings, is never remembered, and is not offered for Recognize Text Again.
+    var skipsText = false
 
     /// Core AI: the exported model resource folder (the `.aimodel` plus tokenizer), chosen in the debug settings. `nil` → Vision fallback.
     var coreAIModelURL: URL?
@@ -244,7 +252,7 @@ final class OCREngineSettings {
 
     /// The model chosen in the "which model?" sheet with **Remember until MultiScan quits** checked. Until the app is quit it is used wherever a model is needed — imports, pages added to a project, shared items, Recognize Text Again — without asking, whether or not `asksEachImport` is on (the question can also be asked for by holding Option).
     ///
-    /// **In memory only, on purpose**: quitting MultiScan is how it is forgotten, which is the one way that works on an iPhone (no Option key to hold). Also forgotten when the sheet is answered with the box unchecked, and when the engine or `asksEachImport` is changed in Settings.
+    /// **In memory only, on purpose**: quitting MultiScan is how it is forgotten, which is the one way that works on an iPhone (no Option key to hold). Nothing in the interface shows that a choice is being remembered, by request. Also forgotten when the sheet is answered with the box unchecked, and when the engine or `asksEachImport` is changed in Settings.
     private(set) var rememberedEngineChoice: OCREngineConfiguration? = nil
 
     /// Stored as a bookmark-free path string; the folder lives in the app's own container (Application Support/Models) so no security scope is needed.
@@ -496,7 +504,16 @@ final class OCREngineSettings {
         var chosen = configuration
         chosen.kind = option.configuration.kind
         chosen.serverModelID = option.configuration.serverModelID
+        chosen.skipsText = option.configuration.skipsText
         return chosen
+    }
+
+    /// "Don’t Recognize Text": the entry at the end of the model list when an import asks its question because Option was held (`ProjectImportPipeline.EngineRequest.withoutText`) — see `OCREngineConfiguration.skipsText`. Not one of `engineOptions()`: nothing else offers it.
+    func withoutTextOption() -> OCREngineOption {
+        var base = configuration
+        base.kind = .vision
+        base.skipsText = true
+        return OCREngineOption(title: String(localized: "Don’t Recognize Text", comment: "Model picker, last entry, when an import was started with Option held: import the pages without any text"), configuration: base)
     }
 }
 
@@ -517,7 +534,7 @@ nonisolated struct OCREngineOption: Identifiable, Sendable, Equatable {
 extension OCREngineConfiguration {
     /// Whether the two name the same model: the same engine and, for a model server, the same model at the same address. Runtime options don't count.
     func isSameModel(as other: OCREngineConfiguration) -> Bool {
-        guard kind == other.kind else { return false }
+        guard kind == other.kind, skipsText == other.skipsText else { return false }
         switch kind {
         case .modelServer:
             return serverModelID == other.serverModelID
@@ -531,7 +548,11 @@ extension OCREngineConfiguration {
 
     /// What to call the engine while it is working ("Using Apple Vision", "Using qwen3-vl").
     var engineDisplayName: String {
-        switch kind {
+        // Reading layouts is all Apple Vision does for an import without text.
+        if skipsText {
+            return String(localized: "\(String(localized: OCREngineKind.vision.label)) (layout only)", comment: "Import status: the pages are imported without text; placeholder is Apple Vision")
+        }
+        return switch kind {
         case .vision, .appleIntelligence: String(localized: kind.label)
         case .coreAI: coreAIModelURL?.lastPathComponent ?? String(localized: OCREngineKind.coreAI.label)
         case .modelServer: serverModelID.isEmpty ? String(localized: OCREngineKind.modelServer.label) : serverModelID

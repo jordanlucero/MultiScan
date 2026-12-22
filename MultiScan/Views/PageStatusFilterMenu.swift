@@ -2,7 +2,12 @@
 //  PageStatusFilterMenu.swift
 //  MultiScan
 //
-//  The one status-filter control (All / Reviewed / Not Reviewed), used beside the search field in the thumbnail sidebar (macOS, iPad) and in the compact page grid's bottom bar (iPhone).
+//  The one page-filter control, used beside the search field in the thumbnail sidebar (macOS, iPad) and in the compact page grid's bottom bar (iPhone). (The name is from when review status was all it filtered by.)
+//
+//  ## What it filters by
+//  - **Review status** (All / Reviewed / Not Reviewed): a radio group in the menu.
+//  - **Chapters**: "Filter by Chapter…" opens `ChapterFilterPanel` — a popover hanging from this control (a sheet on iPhone) that lists the project's chapters with checkboxes. A menu closes with every choice, which is no way to check five chapters. The item is there for a project that has chapters and a `navigationState` to keep the choice in (`NavigationState.chapterFilter`); while the list is narrowed to chapters the item says which, and "Show All Chapters" takes the narrowing away.
+//  The two combine, with each other and with the search field: "not reviewed, in chapters 2 and 3, mentioning 'harbor'". The control shows itself active when either is. Both are the open project's (`NavigationState.activeStatusFilter`, `chapterFilter`); neither is stored.
 //
 //  ## Two looks, one menu
 //  - **`.toolbarItem`** (the page grid's bottom bar): a bar button like any other. "A filter is applied" is the platform's convention there (Mail, Files, Photos) — the filled symbol variant in the accent color. No background of its own; the bar supplies the chrome.
@@ -31,58 +36,93 @@ struct PageStatusFilterMenu: View {
         case searchField
     }
 
-    /// Raw `PageFilterOption` value — `@AppStorage(DefaultsKey.filterOption)` at the call site, so every surface shows the same filter.
-    @Binding var filterOptionString: String
+    /// The open project's status filter — `NavigationState.activeStatusFilter` at the call site, so every surface shows the same one.
+    @Binding var filterOption: PageFilterOption
     let visiblePageCount: Int
     let totalPageCount: Int
     var style: Style = .toolbarItem
     /// Whether the search-field capsule spells its state out (ON / OFF). `nil` — what every caller but a preview passes — follows the Differentiate Without Color setting.
     var showsStateLabel: Bool?
+    /// The open project's navigation state, which holds the chapter filter. `nil` (previews of the control alone): the menu filters by status only.
+    var navigationState: NavigationState?
 
+    @State private var showsChapterFilter = false
     @FocusState private var isFocused: Bool
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
 
-    private var filterOption: PageFilterOption {
-        PageFilterOption(rawValue: filterOptionString) ?? .all
-    }
-
-    private var isFilterActive: Bool {
-        filterOption != .all
-    }
-
     var body: some View {
+        // Worked out once per update: it walks the project's pages.
+        let chapters = navigationState?.chapterFilterSummary ?? ChapterFilterSummary()
+        let isFilterActive = filterOption != .all || chapters.isNarrowing
+        let description = filterDescription(chapters: chapters)
+
         Group {
             switch style {
-            case .toolbarItem: toolbarItemMenu
-            case .searchField: searchFieldMenu
+            case .toolbarItem: toolbarItemMenu(chapters: chapters, isFilterActive: isFilterActive)
+            case .searchField: searchFieldMenu(chapters: chapters, isFilterActive: isFilterActive)
             }
         }
-        .accessibilityLabel("Filter by status")
+        .popover(isPresented: $showsChapterFilter) {
+            if let navigationState {
+                ChapterFilterPanel(navigationState: navigationState)
+            }
+        }
+        .accessibilityLabel("Filter pages")
         .accessibilityValue(isFilterActive
-            ? "\(String(localized: filterOption.label)), \(visiblePageCount) of \(totalPageCount) pages visible"
+            ? "\(description), \(visiblePageCount) of \(totalPageCount) pages visible"
             : "All \(totalPageCount) pages")
-        .help(isFilterActive ? "Filtering: \(String(localized: filterOption.label))" : "Filter pages")
+        .help(isFilterActive ? "Filtering: \(description)" : "Filter pages")
     }
 
-    /// The choices: a radio group in the menu.
-    private var options: some View {
-        Picker(selection: $filterOptionString) {
+    /// What the list is filtered by, for VoiceOver and the tooltip: "Not Reviewed", "The River Bank", "Not Reviewed, 3 chapters".
+    private func filterDescription(chapters: ChapterFilterSummary) -> String {
+        var parts: [String] = []
+        if filterOption != .all { parts.append(String(localized: filterOption.label)) }
+        if let chapters = chapters.description { parts.append(chapters) }
+        return parts.formatted(.list(type: .and, width: .narrow))
+    }
+
+    /// The menu's items: the status radio group, then the way to the chapters.
+    @ViewBuilder
+    private func options(chapters: ChapterFilterSummary) -> some View {
+        Picker(selection: $filterOption) {
             ForEach(PageFilterOption.allCases, id: \.self) { option in
-                Text(option.label).tag(option.rawValue)
+                Text(option.label).tag(option)
             }
         } label: {
             Text("Filter by status")
         }
         .pickerStyle(.inline)
+
+        if let navigationState {
+            Section {
+                Button {
+                    showsChapterFilter = true
+                } label: {
+                    Text("Filter by Chapter…")
+                    // While the list is narrowed, which chapters it is narrowed to.
+                    if let shown = chapters.description {
+                        Text(shown)
+                    }
+                }
+                .disabled(!chapters.hasChapters)
+
+                if chapters.isNarrowing {
+                    Button("Show All Chapters") {
+                        navigationState.clearChapterFilter()
+                    }
+                }
+            }
+        }
     }
 
     // MARK: Toolbar item
 
-    private var toolbarItemMenu: some View {
+    private func toolbarItemMenu(chapters: ChapterFilterSummary, isFilterActive: Bool) -> some View {
         Menu {
-            options
+            options(chapters: chapters)
         } label: {
-            Label("Filter by status", systemImage: "line.3.horizontal.decrease.circle")
+            Label("Filter pages", systemImage: "line.3.horizontal.decrease.circle")
                 .labelStyle(.iconOnly)
                 .symbolVariant(isFilterActive ? .fill : .none)
                 .symbolRenderingMode(.hierarchical)
@@ -97,9 +137,9 @@ struct PageStatusFilterMenu: View {
 
     // MARK: Search field accessory
 
-    private var searchFieldMenu: some View {
+    private func searchFieldMenu(chapters: ChapterFilterSummary, isFilterActive: Bool) -> some View {
         Menu {
-            options
+            options(chapters: chapters)
         } label: {
             FilterCapsule(
                 isFilterActive: isFilterActive,
@@ -124,7 +164,7 @@ struct PageStatusFilterMenu: View {
         // As wide as its label, as tall as the field: the capsule follows a field that a large text size makes taller.
         .fixedSize(horizontal: true, vertical: false)
         .accessibilityShowsLargeContentViewer {
-            Label("Filter by status", systemImage: "line.3.horizontal.decrease")
+            Label("Filter pages", systemImage: "line.3.horizontal.decrease")
         }
         #endif
     }
@@ -215,27 +255,27 @@ private struct FilterCapsule: View {
 }
 
 #Preview("Inactive") {
-    @Previewable @State var filter = PageFilterOption.all.rawValue
-    PageStatusFilterMenu(filterOptionString: $filter, visiblePageCount: 12, totalPageCount: 12)
+    @Previewable @State var filter = PageFilterOption.all
+    PageStatusFilterMenu(filterOption: $filter, visiblePageCount: 12, totalPageCount: 12)
         .padding()
 }
 
 #Preview("Active") {
-    @Previewable @State var filter = PageFilterOption.notDone.rawValue
-    PageStatusFilterMenu(filterOptionString: $filter, visiblePageCount: 4, totalPageCount: 12)
+    @Previewable @State var filter = PageFilterOption.notDone
+    PageStatusFilterMenu(filterOption: $filter, visiblePageCount: 4, totalPageCount: 12)
         .padding()
 }
 
 #Preview("Search field") {
-    @Previewable @State var filter = PageFilterOption.all.rawValue
-    @Previewable @State var activeFilter = PageFilterOption.notDone.rawValue
+    @Previewable @State var filter = PageFilterOption.all
+    @Previewable @State var activeFilter = PageFilterOption.notDone
     @Previewable @State var searchText = ""
     VStack(spacing: 0) {
-        ThumbnailFilterBar(filterOptionString: $filter, searchText: $searchText, visiblePageCount: 12, totalPageCount: 12)
-        ThumbnailFilterBar(filterOptionString: $activeFilter, searchText: $searchText, visiblePageCount: 4, totalPageCount: 12)
+        ThumbnailFilterBar(filterOption: $filter, searchText: $searchText, visiblePageCount: 12, totalPageCount: 12)
+        ThumbnailFilterBar(filterOption: $activeFilter, searchText: $searchText, visiblePageCount: 4, totalPageCount: 12)
         // As with Differentiate Without Color on.
-        ThumbnailFilterBar(filterOptionString: $filter, searchText: $searchText, visiblePageCount: 12, totalPageCount: 12, showsFilterStateLabel: true)
-        ThumbnailFilterBar(filterOptionString: $activeFilter, searchText: $searchText, visiblePageCount: 4, totalPageCount: 12, showsFilterStateLabel: true)
+        ThumbnailFilterBar(filterOption: $filter, searchText: $searchText, visiblePageCount: 12, totalPageCount: 12, showsFilterStateLabel: true)
+        ThumbnailFilterBar(filterOption: $activeFilter, searchText: $searchText, visiblePageCount: 4, totalPageCount: 12, showsFilterStateLabel: true)
     }
     .frame(width: 220)
     .padding(.vertical)

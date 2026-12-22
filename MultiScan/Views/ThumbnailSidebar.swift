@@ -10,6 +10,13 @@
 //  - **A cell does no work beyond showing its page.** Its inputs are values the list resolved once (label, selection, whether the page has draft illustrations); its thumbnail is decoded off the main actor and cached (`PageThumbnailImage`); its context menu is a view whose body runs only when the menu opens, and the dialogs the menu leads to are declared once for the list (`pageMenuDialogs`).
 //  - **What changes often is read where it is shown.** The spinner beside a page's label reads the import's activity itself (`PageReadingIndicator`), so a page being read re-evaluates a few indicators, not the list.
 //
+//  ## Selecting several pages
+//  The selection is `NavigationState.selection` (`PageSelection.swift` says how it is made on each platform: ⌘- and ⇧-click on the Mac, a Select mode on iOS). The list only shows it and passes clicks on: selected pages are tinted, in Select mode every page carries a selection circle and the list pins a bar with what can be done (`PageSelectionBar`), and a selected page's context menu is the selection's menu.
+//  **Dragging a selected page drags the selection** — as one stack with a count, drawn by the system. That is `dragContainer` + `dragContainerSelection` on the reorder container: the reorder container by itself moves the one page under the pointer (checked on macOS 27; with the two modifiers `ReorderDifference.sources` holds every selected page). On iOS a page that is being dragged also takes on others that are tapped meanwhile, which is the system's doing and needs nothing here.
+//
+//  ## Chapter headers
+//  A chapter's header (`ChapterSectionHeader`, shared with the iPhone page grid) is its title with the platform's disclosure control and, at its trailing end, how the chapter's review stands (`ChapterReviewBadge`). **A chapter is named in place**: Mark Chapter Start — from a page's menu, the toolbar, or Edit ▸ Mark Chapter Start — marks the page as "Chapter N" at once and turns the header's title into a text field (`NavigationState.beginTitlingChapter`, `ChapterTitleField`); there is no alert. While the field is open the on-device model's names for the chapter arrive above it, one capsule each (`ChapterTitleSuggester`, drawn by `renameSuggestionsOverlay()` on the scroll view — the same capsules as beside a project's name on Home). On the Mac a Force click on a title starts editing it.
+//
 
 import SwiftUI
 import SwiftData
@@ -30,17 +37,17 @@ struct ThumbnailSidebar: View {
     /// What the page context menu can ask the review view to do (insert pages, capture artwork, separate / rejoin, read the text again).
     var actions = PageActions()
 
-    @AppStorage(DefaultsKey.filterOption) private var filterOptionString = "all"
     @State private var searchText = ""
     @State private var textFilterAnnounceTask: Task<Void, Never>?
 
-    /// What the page context menus of this list have asked for (delete confirmation, chapter and printed-number alerts, share).
+    /// What the page context menus of this list have asked for (delete confirmation, printed-number alert, share).
     @State private var menuRequests = PageMenuRequests()
 
     private let pipeline = ProjectImportPipeline.shared
 
+    /// The project's status filter. Kept in `NavigationState`, like the chapter filter: it is this project's, not the app's.
     private var filterOption: PageFilterOption {
-        PageFilterOption(rawValue: filterOptionString) ?? .all
+        navigationState.activeStatusFilter
     }
 
     private var isFilterActive: Bool {
@@ -48,7 +55,7 @@ struct ThumbnailSidebar: View {
     }
 
     private var isAnyFilterActive: Bool {
-        isFilterActive || !searchText.isEmpty
+        isFilterActive || !searchText.isEmpty || navigationState.isChapterFilterActive
     }
 
     /// Total number of pages in the document
@@ -62,6 +69,10 @@ struct ThumbnailSidebar: View {
 
         if isFilterActive {
             parts.append(String(localized: "status: \(String(localized: filterOption.label))", comment: "Part of a VoiceOver filter announcement"))
+        }
+
+        if let chapters = navigationState.chapterFilterSummary.description {
+            parts.append(String(localized: "chapter: \(chapters)", comment: "Part of a VoiceOver filter announcement; the argument is a chapter's title, or \"3 chapters\""))
         }
 
         if !searchText.isEmpty {
@@ -92,7 +103,7 @@ struct ThumbnailSidebar: View {
     var filteredPages: [Page] {
         // Reference pageOrderVersion to trigger re-computation when page order changes
         _ = navigationState.pageOrderVersion
-        return PageFilter.apply(to: document.unwrappedPages, option: filterOption, searchText: searchText)
+        return PageFilter.apply(to: document.unwrappedPages, option: filterOption, chapters: navigationState.chapterFilter, searchText: searchText)
     }
 
     var body: some View {
@@ -113,7 +124,42 @@ struct ThumbnailSidebar: View {
                     menuRequests: menuRequests
                 )
             }
+            // The names suggested for a chapter title being typed (`ChapterTitleField`), above the list so the next rows don't cover them.
+            .renameSuggestionsOverlay()
             .pageMenuDialogs(menuRequests, navigationState: navigationState)
+            // A selected page the list stops showing (a filter, a search, a deletion) stops being selected.
+            .onChange(of: pages.map(\.persistentModelID)) { _, visible in
+                navigationState.pruneSelection(toVisible: Set(visible))
+            }
+            // A selection nobody can see must not be what a command acts on.
+            .onDisappear { navigationState.selection.end() }
+            #if os(iOS)
+            // Select mode's own bar, for as long as the mode is on.
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if navigationState.selection.isSelecting {
+                    PageSelectionBar(document: document, navigationState: navigationState, actions: actions, requests: menuRequests)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .animation(.default, value: navigationState.selection.isSelecting)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    PageSelectModeButton(navigationState: navigationState)
+                }
+            }
+            #endif
+            .onChange(of: navigationState.chapterBeingTitled, initial: true) { _, chapter in
+                guard let chapter else { return }
+                // A chapter whose first page the filter hides has no header here to type into: it keeps the name it was marked with.
+                guard pages.contains(where: { $0.persistentModelID == chapter }) else {
+                    navigationState.endTitlingChapter()
+                    return
+                }
+                // The header sits right above the chapter's first page. (Not when the typing began on the header itself: it is in view.)
+                if navigationState.revealsChapterBeingTitled {
+                    withAnimation { proxy.scrollTo(chapter, anchor: .center) }
+                }
+            }
             .onChange(of: navigationState.currentPageNumber) { _, newValue in
                 // The selection must never sit inside a folded chapter.
                 navigationState.revealCurrentPage()
@@ -135,10 +181,11 @@ struct ThumbnailSidebar: View {
             .animation(.default, value: isAddingPages)
             .safeAreaInset(edge: searchBarEdge, spacing: 0) {
                 ThumbnailFilterBar(
-                    filterOptionString: $filterOptionString,
+                    filterOption: Bindable(navigationState).activeStatusFilter,
                     searchText: $searchText,
                     visiblePageCount: pages.count,
-                    totalPageCount: totalPageCount
+                    totalPageCount: totalPageCount,
+                    navigationState: navigationState
                 )
             }
             // Import Status: pinned above the list for as long as the project is being imported into. Declared last, so it is the outermost inset — above the filter bar where that is at the top too (iOS).
@@ -154,11 +201,12 @@ struct ThumbnailSidebar: View {
                 }
             }
             .animation(.default, value: activity == nil)
-            .onChange(of: filterOptionString) { _, _ in
-                // Announce immediately when status filter changes
+            // The status and chapter filters live in NavigationState (the menu, the menu bar and the panel write them there); only the announcement is left to do.
+            .onChange(of: navigationState.activeStatusFilter) { _, _ in
                 announceFilterChange()
-                // Sync to NavigationState for filtered navigation
-                navigationState.activeStatusFilter = filterOption
+            }
+            .onChange(of: navigationState.chapterFilter) { _, _ in
+                announceFilterChange()
             }
             .onChange(of: searchText) { _, newValue in
                 // Sync to NavigationState immediately for filtered navigation
@@ -176,8 +224,7 @@ struct ThumbnailSidebar: View {
                 }
             }
             .onAppear {
-                // Initial sync of filter state to NavigationState
-                navigationState.activeStatusFilter = filterOption
+                // Initial sync of the search text to NavigationState
                 navigationState.activeSearchText = searchText
             }
         }
@@ -186,15 +233,21 @@ struct ThumbnailSidebar: View {
 
 // MARK: - Chapter header
 
-/// A chapter's header in the sidebar and the page grid: the title with a disclosure control that folds the chapter's pages away.
+/// A chapter's header in the sidebar and the page grid: the title with a disclosure control that folds the chapter's pages away, and how its review stands.
 ///
 /// It is a `DisclosureGroup` used for its *label only* — the pages are not its content. They stay direct children of the enclosing lazy stack/grid `Section`, where they are created lazily and take part in drag reordering; putting them inside the disclosure group would make the whole chapter one eagerly-built child. What the group contributes is the platform's own disclosure control, its expand/collapse accessibility, and keyboard behavior.
 ///
+/// **While the title is being typed** (`isEditing`) the title's text is kept for its place and hidden, and `field` is laid over exactly that place — from *outside* the group's label (`ChapterTitleBoundsKey`). On iOS the label is one button that folds the chapter; a text field inside it would never get its own taps.
+///
 /// Scrolls with the list (not pinned): a header that floats over the thumbnails is what this replaced.
-struct ChapterDisclosureHeader: View {
+struct ChapterDisclosureHeader<Field: View>: View {
     let title: String
-    let pageCount: Int
+    let progress: ChapterReviewProgress
     @Binding var isExpanded: Bool
+    var isEditing = false
+    /// Starts typing the title. On the Mac a Force click on the title does it; `nil` where the title can't be edited.
+    var onBeginEditing: (() -> Void)?
+    @ViewBuilder var field: Field
 
     var body: some View {
         DisclosureGroup(isExpanded: $isExpanded) {
@@ -202,26 +255,301 @@ struct ChapterDisclosureHeader: View {
         } label: {
             HStack(spacing: 6) {
                 Text(title)
-                    .font(.subheadline.weight(.semibold))
+                    .font(ChapterHeaderMetrics.titleFont)
                     .foregroundStyle(.primary)
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
-                Spacer(minLength: 4)
-                if !isExpanded {
-                    // What is folded away, so a collapsed chapter still says how big it is.
-                    Text("\(pageCount)", comment: "Number of pages in a collapsed chapter")
-                        .font(.caption)
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                        .accessibilityLabel(pageCount == 1 ? "1 page" : "\(pageCount) pages")
-                }
+                    // The whole width up to the badge: where the field goes while the title is typed, and what a Force click may land on.
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .opacity(isEditing ? 0 : 1)
+                    .accessibilityHidden(isEditing)
+                    .anchorPreference(key: ChapterTitleBoundsKey.self, value: .bounds) { isEditing ? $0 : nil }
+                #if os(macOS)
+                    .background {
+                        if !isEditing, let onBeginEditing {
+                            ForceClickDetector(action: onBeginEditing)
+                        }
+                    }
+                #endif
+                ChapterReviewBadge(progress: progress)
             }
             .contentShape(Rectangle())
         }
         // On iOS a disclosure group's label takes the accent tint, which makes a chapter title read like a link.
         .tint(.primary)
         .accessibilityAddTraits(.isHeader)
+        .overlayPreferenceValue(ChapterTitleBoundsKey.self) { bounds in
+            GeometryReader { proxy in
+                if let bounds {
+                    let frame = proxy[bounds]
+                    field
+                        .frame(width: frame.width, height: frame.height, alignment: .leading)
+                        .offset(x: frame.minX, y: frame.minY)
+                }
+            }
+        }
         .padding(.top, 6)
+    }
+}
+
+extension ChapterDisclosureHeader where Field == EmptyView {
+    /// A header whose title can't be edited.
+    init(title: String, progress: ChapterReviewProgress, isExpanded: Binding<Bool>) {
+        self.init(title: title, progress: progress, isExpanded: isExpanded, field: { EmptyView() })
+    }
+}
+
+/// Where a chapter header's title is, while it is being typed: the text field is laid over it.
+private nonisolated struct ChapterTitleBoundsKey: PreferenceKey {
+    static var defaultValue: Anchor<CGRect>? { nil }
+
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        value = value ?? nextValue()
+    }
+}
+
+nonisolated enum ChapterHeaderMetrics {
+    /// The title, and the field it turns into.
+    static let titleFont = Font.subheadline.weight(.semibold)
+
+    /// The badge's symbols. A size up from the title: the count has to be read inside its circle.
+    static var badgeFont: Font {
+        #if os(macOS)
+        .title3
+        #else
+        .body
+        #endif
+    }
+}
+
+/// A chapter's header as both page lists show it (thumbnail sidebar, iPhone page grid): the disclosure header, wired to the fold state and to the typing of its title, both of which `NavigationState` keeps for the two lists alike.
+struct ChapterSectionHeader: View {
+    let section: ChapterSection
+    /// The chapter's review progress over all of its pages (`ChapterSections.reviewProgress`), not over what a filter shows of them.
+    let progress: ChapterReviewProgress
+    let navigationState: NavigationState
+
+    var body: some View {
+        if let title = section.title, let page = section.pages.first {
+            ChapterDisclosureHeader(
+                title: title,
+                progress: progress,
+                isExpanded: Binding(
+                    get: { !navigationState.isChapterCollapsed(section.id) },
+                    set: { navigationState.setChapter(section.id, collapsed: !$0) }
+                ),
+                // Read here, so a title being typed re-evaluates the headers on screen and not the list.
+                isEditing: navigationState.chapterBeingTitled == section.id,
+                onBeginEditing: { navigationState.beginTitlingChapter(at: page, reveal: false) }
+            ) {
+                ChapterTitleField(page: page, navigationState: navigationState)
+            }
+        }
+    }
+}
+
+// MARK: - Chapter review badge
+
+/// How a chapter's review stands, at the trailing end of its header: a checkmark in a circle when every page has been reviewed, otherwise the number of pages still to review in a filled circle of the same size, in the same place — a badge, but in the header's own secondary color rather than red.
+///
+/// Both are SF Symbols (`checkmark.circle`, `7.circle.fill`), which is what makes the circles identical. The symbols stop at 50; a larger count is drawn here as a capsule of the circle's height with the number knocked out of it, the way the symbols' numbers are.
+struct ChapterReviewBadge: View {
+    let progress: ChapterReviewProgress
+
+    /// The height of a circle symbol's frame, measured from one that isn't shown.
+    @State private var symbolHeight: CGFloat = 18
+
+    /// How much of a circle symbol's frame the circle itself takes (measured: a 15 pt circle in an 18 pt frame, centered).
+    nonisolated static let circleShare: CGFloat = 5.0 / 6.0
+
+    /// The largest count SF Symbols has a numbered circle for.
+    nonisolated static let largestSymbolCount = 50
+
+    var body: some View {
+        ZStack(alignment: .trailing) {
+            // Always there, so every badge takes the same room and the larger counts know how tall a circle is.
+            Image(systemName: "circle.fill")
+                .hidden()
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { symbolHeight = $0 }
+
+            if progress.isFullyReviewed {
+                Image(systemName: "checkmark.circle")
+            } else if progress.unreviewedCount <= Self.largestSymbolCount {
+                Image(systemName: "\(progress.unreviewedCount).circle.fill")
+            } else {
+                let diameter = symbolHeight * Self.circleShare
+                Text(verbatim: "\(progress.unreviewedCount)")
+                    .font(.system(size: diameter * 0.6, weight: .bold, design: .rounded))
+                    // Opaque, so that it takes all of the capsule away where it is drawn.
+                    .foregroundStyle(.black)
+                    .blendMode(.destinationOut)
+                    .padding(.horizontal, diameter * 0.3)
+                    .frame(minWidth: diameter)
+                    .frame(height: diameter)
+                    .background(.foreground, in: Capsule())
+                    .compositingGroup()
+                    // Its trailing edge where a circle's is: the symbols sit inside their frames.
+                    .padding(.trailing, (symbolHeight - diameter) / 2)
+            }
+        }
+        .font(ChapterHeaderMetrics.badgeFont)
+        .foregroundStyle(.secondary)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Self.description(of: progress))
+        .accessibilityValue(progress.pageCount == 1 ? "1 page" : "\(progress.pageCount) pages")
+        #if os(macOS)
+        .help(Self.description(of: progress))
+        #endif
+    }
+
+    static func description(of progress: ChapterReviewProgress) -> String {
+        if progress.isFullyReviewed {
+            String(localized: "All pages reviewed", comment: "Chapter header badge: every page of the chapter is marked as reviewed")
+        } else if progress.unreviewedCount == 1 {
+            String(localized: "1 page not reviewed", comment: "Chapter header badge")
+        } else {
+            String(localized: "\(progress.unreviewedCount) pages not reviewed", comment: "Chapter header badge")
+        }
+    }
+}
+
+// MARK: - Chapter title field
+
+/// A stand-in for the model's chapter names, so a preview can show them arriving without asking the model. A value with an identity rather than a bare closure in the environment: closures can't be compared, and SwiftUI would take every update for a change.
+struct ChapterSuggestionSource: Equatable {
+    private let id = UUID()
+    let names: @MainActor () -> AsyncStream<String>
+
+    init(names: @escaping @MainActor () -> AsyncStream<String>) {
+        self.names = names
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
+}
+
+extension EnvironmentValues {
+    /// Where a chapter's suggested names come from instead of the model. Nothing in the app sets it; previews do.
+    @Entry var chapterSuggestionSource: ChapterSuggestionSource?
+}
+
+/// A chapter's title while it is being typed, in the header's place (`NavigationState.chapterBeingTitled` names this chapter for as long as the field exists).
+///
+/// Return, focus leaving the field, going to another page, and the field going away (scrolled out of the lazy list, the list closed) all keep what was typed; Escape doesn't. An empty field keeps the title the chapter had — for a new chapter, the "Chapter N" it was marked with.
+///
+/// While the field is open the on-device model is asked for names (`ChapterTitleSuggester`), each offered above the field as it arrives. The field only gathers them and says where it is; the capsules are drawn by the list's `renameSuggestionsOverlay()`.
+struct ChapterTitleField: View {
+    /// The page that opens the chapter.
+    let page: Page
+    let navigationState: NavigationState
+
+    /// Where the names come from, for previews; `nil` — everywhere else — asks the model.
+    @Environment(\.chapterSuggestionSource) private var suggestionSource
+
+    @State private var draft = ""
+    #if os(iOS)
+    /// iOS only: the whole title has been selected for the start of the typing (see `body`).
+    @State private var hasSelectedTitle = false
+    #endif
+    /// The model's names for this chapter, in the order they arrived.
+    @State private var suggestions: [String] = []
+    /// Escape: what was typed is not kept.
+    @State private var isCancelled = false
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        TextField("Chapter title", text: $draft)
+            .textFieldStyle(.plain)
+            .font(ChapterHeaderMetrics.titleFont)
+            .focused($isFocused)
+            .onSubmit { finish() }
+            // Focus leaving the field ends the typing and keeps the title, as for a project's name on Home.
+            .onChange(of: isFocused) { _, focused in
+                if !focused { finish() }
+            }
+            // On iOS a tap on a page doesn't move focus; going to another page ends the typing there too.
+            .onChange(of: navigationState.currentPageNumber) { finish() }
+        #if os(macOS)
+            .onExitCommand { cancel() }
+        #else
+            // A hardware keyboard on iPad/iPhone.
+            .onKeyPress(.escape) {
+                cancel()
+                return .handled
+            }
+        #endif
+            .onAppear {
+                draft = page.sectionTitle ?? ""
+                // Delay to ensure the field is mounted before focusing
+                Task {
+                    try? await Task.sleep(for: .milliseconds(100))
+                    isFocused = true
+                }
+            }
+        #if os(iOS)
+            // The whole title is selected when the typing begins, so that typing replaces "Chapter 3" (the Mac's field does that by itself; an iOS field starts with the insertion point at the end). Done on the text field, once it is really editing: a `TextSelection` binding set when the focus is asked for was replaced by that insertion point whenever the field took a moment to become first responder — every time the page grid was still on its way up (seen in the simulator).
+            .onReceive(NotificationCenter.default.publisher(for: UITextField.textDidBeginEditingNotification)) { notification in
+                guard !hasSelectedTitle, let textField = notification.object as? UITextField, textField.text == draft else { return }
+                hasSelectedTitle = true
+                Task {
+                    textField.selectedTextRange = textField.textRange(from: textField.beginningOfDocument, to: textField.endOfDocument)
+                }
+            }
+        #endif
+            .onDisappear {
+                // However the field went: scrolled out of the lazy list, its list closed, the typing ended from elsewhere.
+                if !isCancelled { commit() }
+                if navigationState.chapterBeingTitled == page.persistentModelID {
+                    navigationState.endTitlingChapter()
+                }
+            }
+            // Lives as long as the field does: ending the typing, by any route, stops the model.
+            .task { await gatherSuggestions() }
+            .anchorPreference(key: RenameSuggestionsKey.self, value: .bounds) { field in
+                guard isFocused, !suggestions.isEmpty else { return nil }
+                return RenameSuggestions(field: field, titles: suggestions, prefersAbove: true, style: .pageList, choose: choose)
+            }
+            .accessibilityLabel("Chapter title")
+    }
+
+    /// Asks for names when the typing begins. Where there is nobody to ask — the setting is off, Apple Intelligence isn't available, the page hasn't been read yet — this simply does nothing.
+    private func gatherSuggestions() async {
+        suggestions = []
+        let names: AsyncStream<String>
+        if let suggestionSource {
+            names = suggestionSource.names()
+        } else {
+            guard ChapterTitleSuggester.isEnabled(), ProjectTitleSuggester.isModelAvailable,
+                  let evidence = ChapterTitleSuggester.evidence(forChapterStartingAt: page) else { return }
+            names = ChapterTitleSuggester.titleSuggestions(from: evidence)
+        }
+        for await title in names {
+            suggestions.append(title)
+            // The model tends to hand over its names in one burst; a beat between them lets each arrive on its own.
+            try? await Task.sleep(for: .milliseconds(140))
+        }
+    }
+
+    /// A suggestion was chosen: it is the title, as if it had been typed and confirmed.
+    private func choose(_ title: String) {
+        draft = title
+        finish()
+    }
+
+    private func finish() {
+        commit()
+        navigationState.endTitlingChapter()
+    }
+
+    private func cancel() {
+        isCancelled = true
+        navigationState.endTitlingChapter()
+    }
+
+    /// Writes the title if there is one to write. Safe to call twice (the second finds nothing changed), and after the page stopped opening a chapter or left the project (nothing is written — and a deleted page is never read).
+    private func commit() {
+        guard navigationState.selectedDocument?.unwrappedPages.contains(where: { $0.persistentModelID == page.persistentModelID }) == true,
+              page.sectionTitle?.isEmpty == false else { return }
+        navigationState.setChapterTitle(draft, for: page)
     }
 }
 
@@ -230,7 +558,7 @@ struct ChapterDisclosureHeader: View {
 /// The scrolling thumbnail column, in chapter sections. Takes an already-filtered page array so the filter doesn't re-run here, and keeps the reorder plumbing out of the sidebar's own body.
 ///
 /// ## Reordering
-/// The documented shape for a sectioned reorderable list: every section's `ForEach` is `.reorderable(collectionID:)` with the section's identity, inside one `.reorderContainer(for:in:isEnabled:move:)`. A drop therefore says which *chapter* it landed in as well as which page it landed before, and `NavigationState.applyReorder` moves the pages into that chapter (see `ChapterSections` for why chapters are containers). A folded chapter contributes no rows, so dragging past it is a short trip; drop on either side of its header to put a page before or after the chapter.
+/// The documented shape for a sectioned reorderable list: every section's `ForEach` is `.reorderable(collectionID:)` with the section's identity, inside one `.reorderContainer(for:in:isEnabled:move:)`. (The plain `.reorderable()` for a single collection can't tell "the end of this chapter" from "the top of the next".) A drop therefore says which *chapter* it landed in as well as which page it landed before, and `NavigationState.applyReorder` moves the pages into that chapter (see `ChapterSections` for why chapters are containers). A folded chapter contributes no rows, so dragging past it is a short trip; drop on either side of its header to put a page before or after the chapter.
 struct ThumbnailPageList: View {
     let pages: [Page]
     let document: Document
@@ -248,9 +576,14 @@ struct ThumbnailPageList: View {
         let currentPageNumber = navigationState.currentPageNumber
         let sections = ChapterSections.sections(for: pages)
         let collapsed = navigationState.collapsedChapters
+        // Read once for the list, like the current page: a cell is told whether it is selected.
+        let selectedIDs = navigationState.selection.ids
+        let isSelecting = navigationState.selection.isSelecting
         // One resolution of the numbering plan for the whole list (see `Document.pageLabels`).
         let labels = document.pageLabels()
         let pagesWithDrafts = Set(draftCaptures.compactMap { $0.page?.persistentModelID })
+        // Counted over the whole project: a filter must not make a chapter look reviewed.
+        let reviewProgress = ChapterSections.reviewProgress(for: document.sortedPages)
 
         LazyVStack(spacing: 10) {
             ForEach(sections) { section in
@@ -262,9 +595,12 @@ struct ThumbnailPageList: View {
                                 isSelected: currentPageNumber == page.pageNumber,
                                 label: labels[page.pageNumber],
                                 hasDraftCaptures: pagesWithDrafts.contains(page.persistentModelID),
-                                activity: activity
+                                activity: activity,
+                                isInSelection: selectedIDs.contains(page.persistentModelID),
+                                showsSelectionMark: isSelecting
                             ) {
-                                navigationState.goToPage(pageNumber: page.pageNumber)
+                                // Shows the page — or, with ⌘ or ⇧ held (the Mac) or in Select mode (iOS), selects it.
+                                navigationState.choosePage(page, modifiers: .current)
                             }
                             .pageContextMenu(for: page, in: document, navigationState: navigationState, actions: actions, requests: menuRequests)
                             .id(page.persistentModelID)  // Use stable model ID for animation
@@ -272,14 +608,11 @@ struct ThumbnailPageList: View {
                         .reorderable(collectionID: section.id)
                     }
                 } header: {
-                    if let title = section.title {
-                        ChapterDisclosureHeader(
-                            title: title,
-                            pageCount: section.pages.count,
-                            isExpanded: Binding(
-                                get: { !navigationState.isChapterCollapsed(section.id) },
-                                set: { navigationState.setChapter(section.id, collapsed: !$0) }
-                            )
+                    if section.title != nil {
+                        ChapterSectionHeader(
+                            section: section,
+                            progress: reviewProgress[section.id] ?? ChapterReviewProgress(),
+                            navigationState: navigationState
                         )
                     }
                 }
@@ -296,19 +629,35 @@ struct ThumbnailPageList: View {
             }
             navigationState.applyReorder(of: difference.sources, toChapter: difference.destination.collectionID, before: targetID)
         }
+        .pageSelectionDrag(navigationState: navigationState, isEnabled: isReorderEnabled)
+    }
+}
+
+extension View {
+    /// Makes a drag that starts on a selected page carry every selected page — for a list whose pages are `reorderable` (apply it right after `reorderContainer`). The system then shows the pages as one stack with a count, and the reorder container's `move` is handed all of them.
+    ///
+    /// The payload (`PageDragItem`) is private to the list; with reordering off there is nothing to drag.
+    func pageSelectionDrag(navigationState: NavigationState, isEnabled: Bool) -> some View {
+        dragContainer(for: PageDragItem.self) { (ids: [PersistentIdentifier]) in
+            isEnabled ? ids.map(PageDragItem.init(id:)) : []
+        }
+        // In page order: that is the order they arrive in, whichever was selected first.
+        .dragContainerSelection(navigationState.selectedPages.map(\.persistentModelID))
     }
 }
 
 // MARK: - Filter Bar
 
-/// Status filter + text search. Its inputs are just the filter state and the two counts, so page navigation and reordering don't rebuild its localized strings.
+/// Status and chapter filter + text search. Its inputs are just the filter state and the two counts, so page navigation and reordering don't rebuild its localized strings. (The chapter filter is read from `navigationState` by the menu itself.)
 struct ThumbnailFilterBar: View {
-    @Binding var filterOptionString: String
+    @Binding var filterOption: PageFilterOption
     @Binding var searchText: String
     let visiblePageCount: Int
     let totalPageCount: Int
     /// See `PageStatusFilterMenu.showsStateLabel`: `nil` follows the accessibility setting; previews say.
     var showsFilterStateLabel: Bool?
+    /// Where the chapter filter is kept; `nil` in previews of the bar alone.
+    var navigationState: NavigationState?
 
     @FocusState private var isSearchFieldFocused: Bool
 
@@ -316,11 +665,12 @@ struct ThumbnailFilterBar: View {
         // The menu's label carries the field's leading and vertical insets (they are part of its hit target), so the stack adds no spacing or padding there.
         HStack(spacing: 0) {
             PageStatusFilterMenu(
-                filterOptionString: $filterOptionString,
+                filterOption: $filterOption,
                 visiblePageCount: visiblePageCount,
                 totalPageCount: totalPageCount,
                 style: .searchField,
-                showsStateLabel: showsFilterStateLabel
+                showsStateLabel: showsFilterStateLabel,
+                navigationState: navigationState
             )
 
             TextField("Search project", text: $searchText)
@@ -463,11 +813,16 @@ struct PageThumbnailImage: View {
 /// One page thumbnail with its label. The context menu is attached by the list (`pageContextMenu`).
 struct ThumbnailView: View {
     let page: Page
+    /// The page on screen.
     let isSelected: Bool
     let label: PageDisplayLabel
     /// Whether the page has illustrations still flagged as drafts — resolved by the list in one query.
     var hasDraftCaptures = false
     var activity: ImportActivity?
+    /// One of the pages selected for a command to act on (`NavigationState.selection`): tinted, so it reads as selected beside the page on screen, which is only outlined.
+    var isInSelection = false
+    /// Select mode (iOS): every page carries a selection circle, and a tap selects.
+    var showsSelectionMark = false
     let action: () -> Void
 
     var body: some View {
@@ -475,10 +830,10 @@ struct ThumbnailView: View {
             Button(action: action) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 8)
-                        .fill(Color.gray.opacity(0.1))
+                        .fill(isInSelection ? AnyShapeStyle(Color.accentColor.opacity(0.22)) : AnyShapeStyle(Color.gray.opacity(0.1)))
                         .overlay(
                             RoundedRectangle(cornerRadius: 8)
-                                .stroke(isSelected ? Color.accentColor : Color.clear, lineWidth: 3)
+                                .stroke(isSelected || isInSelection ? Color.accentColor : Color.clear, lineWidth: 3)
                         )
 
                     PageThumbnailImage(page: page)
@@ -516,16 +871,24 @@ struct ThumbnailView: View {
                     }
                 }
                 .aspectRatio(8.5/11, contentMode: .fit)
+                .overlay(alignment: .bottomTrailing) {
+                    if showsSelectionMark {
+                        PageSelectionMark(isSelected: isInSelection)
+                            .transition(.opacity)
+                    }
+                }
             }
             .buttonStyle(.plain)
             .accessibilityLabel(label.short)
             .accessibilityValue(page.isDone
                 ? String(localized: "Reviewed", comment: "Accessibility value for reviewed page")
                 : String(localized: "Not reviewed", comment: "Accessibility value for unreviewed page"))
-            .accessibilityAddTraits(isSelected ? .isSelected : [])
-            .accessibilityHint(String(localized: "Opens this page", comment: "Accessibility hint for page thumbnail button"))
+            .accessibilityAddTraits(isSelected || isInSelection ? .isSelected : [])
+            .accessibilityHint(showsSelectionMark
+                ? String(localized: "Selects this page", comment: "Accessibility hint for a page thumbnail while selecting pages")
+                : String(localized: "Opens this page", comment: "Accessibility hint for page thumbnail button"))
 
-            PageLabelText(page: page, isSelected: isSelected, label: label, activity: activity)
+            PageLabelText(page: page, isSelected: isSelected || isInSelection, label: label, activity: activity)
         }
     }
 }
@@ -584,6 +947,79 @@ struct ThumbnailView: View {
     return ThumbnailSidebar(document: document, navigationState: navigationState, isAddingPages: true)
         .modelContainer(container)
         .frame(width: 220, height: 420)
+}
+
+/// A chapter being named in place: Mark Chapter Start on the third page made it "Chapter 2" and turned its header into a text field; names arrive above it one at a time (here from a stand-in for the model).
+#Preview("Naming a chapter") {
+    let container = previewContainer()
+    let document = Document(name: "The Wind in the Willows", totalPages: 4)
+    container.mainContext.insert(document)
+    let pages = (1...4).map { Page(pageNumber: $0, text: "Page \($0)", imageData: nil, originalFileName: "page\($0).jpg") }
+    for page in pages { page.document = document }
+    document.pages = pages
+    pages[0].sectionTitle = "The River Bank"
+    pages[0].isDone = true
+    pages[1].isDone = true
+    try? container.mainContext.save()
+
+    let navigationState = NavigationState()
+    navigationState.setupNavigation(for: document)
+    navigationState.beginTitlingChapter(at: pages[2])
+
+    return ThumbnailSidebar(document: document, navigationState: navigationState)
+        .environment(\.chapterSuggestionSource, ChapterSuggestionSource {
+            AsyncStream { continuation in
+                Task {
+                    for name in ["The Open Road", "Chapter II: The Open Road", "A Journey by Caravan"] {
+                        try? await Task.sleep(for: .milliseconds(600))
+                        continuation.yield(name)
+                    }
+                    continuation.finish()
+                }
+            }
+        })
+        .modelContainer(container)
+        .frame(width: 220, height: 760)
+}
+
+/// Several pages selected: tinted on the Mac (⌘- and ⇧-click); on iOS in Select mode, with the selection circles and the bar under the list.
+#Preview("Selecting pages") {
+    let container = previewContainer()
+    let document = Document(name: "Sample Document", totalPages: 5)
+    container.mainContext.insert(document)
+    let pages = (1...5).map { Page(pageNumber: $0, text: "Page \($0)", imageData: nil, originalFileName: "page\($0).jpg") }
+    for page in pages { page.document = document }
+    document.pages = pages
+    pages[3].isDone = true
+    try? container.mainContext.save()
+
+    let navigationState = NavigationState()
+    navigationState.setupNavigation(for: document)
+    #if os(iOS)
+    navigationState.selection.begin()
+    #endif
+    navigationState.selectPages([pages[0], pages[1], pages[3]].map(\.persistentModelID))
+
+    return NavigationStack {
+        ThumbnailSidebar(document: document, navigationState: navigationState, actions: PageActions(recognizeAgain: { _ in }, exportPages: { _ in }))
+    }
+    .modelContainer(container)
+    .frame(width: 220, height: 760)
+}
+
+/// The badge at the end of a chapter's header: reviewed, counts the symbols have, and the counts drawn here.
+#Preview("Chapter review badges") {
+    VStack(alignment: .leading, spacing: 4) {
+        ForEach([0, 1, 7, 12, 50, 51, 128, 1204], id: \.self) { count in
+            ChapterDisclosureHeader(
+                title: count == 0 ? "Reviewed" : "\(count) to review",
+                progress: ChapterReviewProgress(pageCount: max(count, 3), unreviewedCount: count),
+                isExpanded: .constant(count % 2 == 0)
+            )
+        }
+    }
+    .padding()
+    .frame(width: 220)
 }
 
 /// A project that is still importing: Import Status pinned on top (selected), the first page read, the second being read, the rest queued.

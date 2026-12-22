@@ -165,10 +165,11 @@ nonisolated enum ProjectTitleSuggester {
 
     // MARK: Requests
 
-    /// The two things this file asks the model for.
+    /// The things asked of the model with a `Request`: the two of this file, and the names for a chapter (`ChapterTitleSuggester.swift`), which is asked the same way.
     enum Feature: String, CaseIterable, Sendable {
         case automaticTitle
         case renameSuggestions
+        case chapterSuggestions
 
         /// Where a Debug build keeps its edited request.
         var defaultsKey: String { "titleSuggesterDebugRequest." + rawValue }
@@ -193,6 +194,8 @@ nonisolated enum ProjectTitleSuggester {
                 Request(instructions: titleSessionInstructions, closingInstruction: titleInstruction.trimmingCharacters(in: .whitespacesAndNewlines))
             case .renameSuggestions:
                 Request(instructions: suggestionsSessionInstructions, closingInstruction: suggestionsInstruction.trimmingCharacters(in: .whitespacesAndNewlines))
+            case .chapterSuggestions:
+                Request(instructions: ChapterTitleSuggester.sessionInstructions, closingInstruction: ChapterTitleSuggester.closingInstruction)
             }
         }
 
@@ -412,7 +415,7 @@ nonisolated enum ProjectTitleSuggester {
         }
     }
 
-    /// Whether Settings ▸ Automatically title projects is on (it is until someone turns it off). It governs the automatic title of a new import and the suggestions while renaming alike.
+    /// Whether Settings ▸ Automatically title projects is on (it is until someone turns it off). It governs the automatic title of a new import and the suggestions while renaming alike. (The names suggested for a chapter have a setting of their own: `ChapterTitleSuggester.isEnabled`.)
     static func isEnabled(in defaults: UserDefaults = .standard) -> Bool {
         defaults.object(forKey: DefaultsKey.autoTitleProjects) == nil || defaults.bool(forKey: DefaultsKey.autoTitleProjects)
     }
@@ -460,10 +463,15 @@ nonisolated enum ProjectTitleSuggester {
     ///
     /// A longer answer only ever adds to the end of this list, which is what lets the names be handed over one by one as they are finished.
     static func suggestions(in titles: [String], isComplete: Bool, excluding currentName: String) -> [String] {
+        suggestions(in: titles, isComplete: isComplete, excluding: [currentName])
+    }
+
+    /// The same, with several names that must not be offered (a chapter is never offered its project's name, or another chapter's).
+    static func suggestions(in titles: [String], isComplete: Bool, excluding names: [String]) -> [String] {
         func key(_ name: String) -> String {
             name.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
         }
-        var seen: Set<String> = [key(cleanTitle(currentName))]
+        var seen = Set(names.map { key(cleanTitle($0)) })
         var result: [String] = []
         for raw in isComplete ? titles : Array(titles.dropLast()) {
             let title = cleanTitle(raw)
@@ -481,32 +489,56 @@ nonisolated enum ProjectTitleSuggester {
 
     /// The same, for evidence that still has to be gathered: `evidence` is asked for *after* the session has been made and the model told to load, so the gathering is the model's head start. This is the form to call when a name field opens.
     static func titleSuggestions(excluding currentName: String, request: Request = .current(for: .renameSuggestions), evidence: @escaping @Sendable () async -> Evidence?) -> AsyncStream<String> {
+        #if canImport(FoundationModels)
+        nameSuggestions(generating: TitleCandidates.self, names: { $0.titles }, excluding: [currentName], request: request) {
+            guard let evidence = await evidence() else { return nil }
+            let dossier = await completedDossier(from: evidence)
+            guard !dossier.isEmpty else { return nil }
+            return prompt(for: dossier, instruction: "\n" + request.closingInstruction)
+        }
+        #else
+        AsyncStream { $0.finish() }
+        #endif
+    }
+
+    #if canImport(FoundationModels)
+    /// Up to three names, each delivered as soon as the model has finished writing it — the stream behind every "names beside a field being typed in" (a project's on Home, a chapter's in the page list). `Candidates` is the answer's type and `names` reads the list out of a partial answer; `prompt` is asked for *after* the session has been made and the model told to load, and answers `nil` when there is nothing to go on. Dropping the stream stops the model.
+    static func nameSuggestions<Candidates: Generable>(
+        generating type: Candidates.Type,
+        names: @escaping @Sendable (Candidates.PartiallyGenerated) -> [String]?,
+        excluding excluded: [String],
+        request: Request,
+        prompt: @escaping @Sendable () async -> String?
+    ) -> AsyncStream<String> {
         AsyncStream { continuation in
             let task = Task(priority: .userInitiated) {
-                await generateSuggestions(excluding: currentName, request: request, evidence: evidence) { continuation.yield($0) }
+                await generateNames(generating: type, names: names, excluding: excluded, request: request, prompt: prompt) { continuation.yield($0) }
                 continuation.finish()
             }
             continuation.onTermination = { _ in task.cancel() }
         }
     }
 
-    /// The work behind `titleSuggestions`, on the cooperative pool like every other use of the model here.
+    /// The work behind `nameSuggestions`, on the cooperative pool like every other use of the model here.
     @concurrent
-    private static func generateSuggestions(excluding currentName: String, request: Request, evidence: @escaping @Sendable () async -> Evidence?, deliver: @escaping @Sendable (String) -> Void) async {
-        #if canImport(FoundationModels)
+    private static func generateNames<Candidates: Generable>(
+        generating type: Candidates.Type,
+        names: @escaping @Sendable (Candidates.PartiallyGenerated) -> [String]?,
+        excluding excluded: [String],
+        request: Request,
+        prompt: @escaping @Sendable () async -> String?,
+        deliver: @escaping @Sendable (String) -> Void
+    ) async {
         guard isModelAvailable else { return }
         do {
             try await ModelTranscriber.withTimeout(suggestionsDeadline) {
-                // The session first: the model loads while the evidence is gathered and the dossier finished.
+                // The session first: the model loads while the evidence is gathered and the prompt made.
                 let (model, session) = warmedSession(for: request)
-                guard let evidence = await evidence() else { return }
-                let dossier = await completedDossier(from: evidence)
-                guard !dossier.isEmpty else { return }
+                guard let promptText = await prompt() else { return }
                 try Task.checkCancellation()
 
-                let promptText = prompt(for: dossier, instruction: "\n" + request.closingInstruction)
                 let stream = session.streamResponse(
-                    generating: TitleCandidates.self,
+                    generating: Candidates.self,
                     options: request.options.generationOptions,
                     contextOptions: request.options.contextOptions(for: model, includesSchemaInPrompt: request.includesSchemaInPrompt)
                 ) {
@@ -517,12 +549,12 @@ nonisolated enum ProjectTitleSuggester {
                 var answer: [String] = []
                 var delivered = 0
                 func deliverFinished(isComplete: Bool) {
-                    let finished = suggestions(in: answer, isComplete: isComplete, excluding: currentName)
+                    let finished = suggestions(in: answer, isComplete: isComplete, excluding: excluded)
                     for title in finished.dropFirst(delivered) { deliver(title) }
                     delivered = max(delivered, finished.count)
                 }
                 for try await snapshot in stream {
-                    answer = snapshot.content.titles ?? answer
+                    answer = names(snapshot.content) ?? answer
                     deliverFinished(isComplete: false)
                 }
                 deliverFinished(isComplete: true)
@@ -530,6 +562,6 @@ nonisolated enum ProjectTitleSuggester {
         } catch {
             logger.info("No more name suggestions: \(error.localizedDescription, privacy: .public)")
         }
-        #endif
     }
+    #endif
 }

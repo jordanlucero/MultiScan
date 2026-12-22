@@ -28,7 +28,7 @@ enum AppModelContainer {
 
     /// Xcode's canvas — previews and `#Playground`s (the Apple Intelligence playgrounds) — runs this app's own executable as its host, so `App.main()` and `MultiScanApp.init` run there too. Before this check the host opened the user's real library, with CloudKit mirroring when sync is on, beside the MultiScan that may be running at the same time, and kept it open for as long as the canvas was up.
     ///
-    /// The host has the Debug build's bundle identifier and path, and it shows up as a running app with no window and a menu bar without File or Edit. Opening one of its menus crashed inside AppKit, building the menu's window (macOS 27.3; the crash report names `PreviewShellMac` and has `libPlaygrounds.dylib` loaded). That is Xcode's process and nothing here can prevent it. This check only keeps the host away from the user's data.
+    /// The host has the Debug build's bundle identifier and path, and it shows up as a running app with no window and a menu bar without File or Edit. Opening one of its menus crashed inside AppKit, building the menu's window (macOS 27.3; the crash report names `PreviewShellMac` and has `libPlaygrounds.dylib` loaded). That is Xcode's process and nothing here can prevent it. This check only keeps the host away from the user's data. Opening MultiScan from the Dock or Spotlight while the canvas is up brings this process forward instead of starting the app, which is how its menus come to be clicked: close the canvas, or run from Xcode (⌘R), which starts an instance of its own.
     nonisolated static let isRunningInCanvas = ProcessInfo.processInfo.environment["XCODE_RUNNING_FOR_PREVIEWS"] != nil
         || ProcessInfo.processInfo.environment["XCODE_RUNNING_FOR_PLAYGROUNDS"] != nil
 

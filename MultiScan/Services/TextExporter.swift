@@ -39,6 +39,8 @@ nonisolated struct TextExportResult: @unchecked Sendable {
     let draftReminders: [String]
     /// Project name, for the share payload's suggested filename.
     let documentName: String
+    /// How many pages the text holds.
+    var pageCount: Int = 0
 
     static let empty = TextExportResult(attributedText: NSAttributedString(), rtfData: nil, rtfdData: nil, plainText: "", draftReminders: [], documentName: "")
 
@@ -80,15 +82,107 @@ nonisolated enum TextExporter {
 
     // MARK: - Export
 
-    /// Builds the combined export result for a project. Runs on the caller's actor up to the snapshot, then decodes and combines on the cooperative pool.
-    static func export(_ document: Document, options: ExportOptions) async -> TextExportResult {
-        let snapshots = snapshots(for: document, options: options)
+    /// Builds the combined export result for a project — or, with `pageIDs`, for those of its pages only (a selection). Runs on the caller's actor up to the snapshot, then decodes and combines on the cooperative pool.
+    ///
+    /// An export of some pages is named after the project and the pages ("Field Notes — pages 3–7"), and its separators still say where each page is in the whole project ("Page 4 of 180").
+    static func export(_ document: Document, options: ExportOptions, only pageIDs: Set<PersistentIdentifier>? = nil) async -> TextExportResult {
+        let snapshots = snapshots(for: document, options: options, only: pageIDs)
         guard !snapshots.isEmpty else { return .empty }
-        return await buildResult(from: snapshots, options: options, documentName: document.name)
+        var name = document.name
+        if pageIDs != nil {
+            let listed = document.pageLabels().rangeDescription(ofPages: snapshots.map(\.pageNumber))
+            name = snapshots.count == 1
+                ? String(localized: "\(document.name) — page \(listed)", comment: "Name of an export of one page: the project's name and the page's number")
+                : String(localized: "\(document.name) — pages \(listed)", comment: "Name of an export of some pages: the project's name and the pages' numbers, e.g. “Field Notes — pages 3–7”")
+        }
+        return await buildResult(from: snapshots, options: options, documentName: name)
+    }
+
+    // MARK: - Several projects
+
+    /// One project's export inputs: its name and its pages.
+    struct ProjectInput: Sendable {
+        let name: String
+        let snapshots: [PageSnapshot]
+    }
+
+    /// Exports several projects with the same options — a selection on Home.
+    ///
+    /// - `combined`: **one** result holding every project's text in the order given, each under its name as a heading (when chapter headings are on — off, the projects simply follow one another).
+    /// - otherwise: one result per project, in the order given. Two projects of the same name get different file names ("Notes", "Notes 2").
+    ///
+    /// Projects without any text to export are left out. Everything is read from the models before the first wait, so a project deleted while the texts are put together is never looked at again.
+    static func export(_ documents: [Document], options: ExportOptions, combined: Bool) async -> [TextExportResult] {
+        let inputs = documents
+            .map { ProjectInput(name: $0.name, snapshots: snapshots(for: $0, options: options)) }
+            .filter { !$0.snapshots.isEmpty }
+        return await buildResults(from: inputs, options: options, combined: combined)
+    }
+
+    @concurrent
+    static func buildResults(from inputs: [ProjectInput], options: ExportOptions, combined: Bool) async -> [TextExportResult] {
+        guard !inputs.isEmpty else { return [] }
+        guard combined else {
+            let names = uniqueNames(inputs.map(\.name))
+            var results: [TextExportResult] = []
+            for (input, name) in zip(inputs, names) {
+                guard let built = combinedText(from: input.snapshots, options: options) else { return [] }
+                results.append(result(from: built, pageCount: input.snapshots.count, documentName: name))
+            }
+            return results
+        }
+
+        let baseFont = PageTextStyle.storageFont
+        let all = Built()
+        for input in inputs {
+            guard let built = combinedText(from: input.snapshots, options: options) else { return [] }
+            // Each project starts a paragraph of its own.
+            if all.text.length > 0 {
+                all.text.append(NSAttributedString(string: all.text.string.hasSuffix("\n") ? "\n" : "\n\n", attributes: [.font: baseFont]))
+            }
+            if options.includeChapterHeadings, !input.name.isEmpty {
+                all.text.append(NSAttributedString(string: input.name + "\n", attributes: [.font: PageTextStyle.headingFont(level: 1, base: baseFont)]))
+            }
+            all.text.append(built.text)
+            // A reminder names a page; in a text of several projects it has to say whose.
+            all.draftReminders.append(contentsOf: built.draftReminders.map { "\(input.name) — \($0)" })
+            all.hasImages = all.hasImages || built.hasImages
+        }
+        let pageCount = inputs.reduce(0) { $0 + $1.snapshots.count }
+        return [result(from: all, pageCount: pageCount, documentName: combinedName(of: inputs.map(\.name)))]
+    }
+
+    /// What a text of several projects is called: "Ledger and Receipts", "Ledger and 3 more".
+    static func combinedName(of names: [String]) -> String {
+        guard let first = names.first else { return "" }
+        switch names.count {
+        case 1: return first
+        case 2: return names.formatted(.list(type: .and))
+        default: return String(localized: "\(first) and \(names.count - 1) more", comment: "Name of an export that holds several projects: the first project's name and how many others")
+        }
+    }
+
+    /// File names that differ from one another, whatever the case: the second "Notes" is "Notes 2".
+    static func uniqueNames(_ names: [String]) -> [String] {
+        var taken = Set<String>()
+        return names.map { name in
+            var candidate = name
+            var suffix = 2
+            while !taken.insert(candidate.lowercased()).inserted {
+                candidate = "\(name) \(suffix)"
+                suffix += 1
+            }
+            return candidate
+        }
     }
 
     /// Per-page inputs, from the export cache when it is fresh (one read) and from the pages otherwise (N reads). Chapter/printed-number/capture metadata always comes from the models (stored columns; capture images read only when requested).
-    static func snapshots(for document: Document, options: ExportOptions = .simple(separatePages: false)) -> [PageSnapshot] {
+    /// - Parameter pageIDs: when given, only these pages (still in page order).
+    static func snapshots(for document: Document, options: ExportOptions = .simple(separatePages: false), only pageIDs: Set<PersistentIdentifier>? = nil) -> [PageSnapshot] {
+        // By page number from here on: that is what a cache entry knows of its page.
+        let wanted = pageIDs.map { ids in Set(document.unwrappedPages.lazy.filter { ids.contains($0.persistentModelID) }.map(\.pageNumber)) }
+        func isWanted(_ pageNumber: Int) -> Bool { wanted?.contains(pageNumber) ?? true }
+
         let pages = document.sortedPages
         let pagesByNumber = Dictionary(pages.map { ($0.pageNumber, $0) }, uniquingKeysWith: { first, _ in first })
         // The numbering plan is resolved once for the whole export. (Asking each page for its own label resolves the plan — and sorts the project's pages — once per page.)
@@ -118,6 +212,7 @@ nonisolated enum TextExporter {
            let cache = TextExportCacheService.decodeCache(from: data),
            TextExportCacheService.isFresh(cache, against: TextExportCacheService.fingerprints(of: document)) {
             return cache.pages
+                .filter { isWanted($0.pageNumber) }
                 .sorted { $0.pageNumber < $1.pageNumber }
                 .map {
                     decorate(PageSnapshot(
@@ -130,7 +225,7 @@ nonisolated enum TextExporter {
                 }
         }
         // Fallback path: raw Data only — decode happens off-main.
-        return pages.map {
+        return pages.filter { isWanted($0.pageNumber) }.map {
             decorate(PageSnapshot(
                 pageNumber: $0.pageNumber,
                 fileName: $0.originalFileName,
@@ -157,7 +252,35 @@ nonisolated enum TextExporter {
 
     @concurrent
     static func buildResult(from snapshots: [PageSnapshot], options: ExportOptions, documentName: String = "") async -> TextExportResult {
-        let combined = NSMutableAttributedString()
+        guard let built = combinedText(from: snapshots, options: options) else { return .empty }
+        return result(from: built, pageCount: snapshots.count, documentName: documentName)
+    }
+
+    /// A text as it is being put together. A class only so that it can be built up in place; it never leaves the task that made it.
+    private nonisolated final class Built {
+        let text = NSMutableAttributedString()
+        var draftReminders: [String] = []
+        var hasImages = false
+    }
+
+    /// Encodes a finished text for sharing.
+    private static func result(from built: Built, pageCount: Int, documentName: String) -> TextExportResult {
+        let attributedText = NSAttributedString(attributedString: built.text)
+        return TextExportResult(
+            attributedText: attributedText,
+            rtfData: RichTextArchiver.rtfData(from: attributedText),
+            rtfdData: built.hasImages ? RichTextArchiver.rtfdData(from: attributedText) : nil,
+            plainText: InlineAttachments.searchablePlainText(of: attributedText),
+            draftReminders: built.draftReminders,
+            documentName: documentName,
+            pageCount: pageCount
+        )
+    }
+
+    /// One project's pages as one text: separators, chapter headings, the pages, and the list of illustrations to rescan. `nil` when the task was cancelled on the way.
+    private static func combinedText(from snapshots: [PageSnapshot], options: ExportOptions) -> Built? {
+        let built = Built()
+        let combined = built.text
         let baseFont = PageTextStyle.storageFont
         let separatorAttributes: [NSAttributedString.Key: Any] = [.font: baseFont]
         let totalPages = snapshots.count
@@ -166,7 +289,7 @@ nonisolated enum TextExporter {
 
         for (index, snapshot) in snapshots.enumerated() {
             if index > 0 && index % 50 == 0 && Task.isCancelled {
-                return .empty
+                return nil
             }
 
             let decoded = RichTextArchiver.attributedString(from: snapshot.textData)
@@ -215,15 +338,9 @@ nonisolated enum TextExporter {
             }
         }
 
-        let attributedText = NSAttributedString(attributedString: combined)
-        return TextExportResult(
-            attributedText: attributedText,
-            rtfData: RichTextArchiver.rtfData(from: attributedText),
-            rtfdData: hasImages ? RichTextArchiver.rtfdData(from: attributedText) : nil,
-            plainText: InlineAttachments.searchablePlainText(of: attributedText),
-            draftReminders: draftReminders,
-            documentName: documentName
-        )
+        built.draftReminders = draftReminders
+        built.hasImages = hasImages
+        return built
     }
 
     /// Swaps MultiScan's reference attachments for export-friendly content: real images (or notes) for captures, tab-separated text for tables.

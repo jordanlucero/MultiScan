@@ -10,9 +10,9 @@ import SwiftUI
 struct MultiScanCommands: Commands {
     @AppStorage(DefaultsKey.showStatisticsPane) private var showStatisticsPane = false
     @AppStorage(DefaultsKey.showSmartCleanup) private var showSmartCleanup = false
+    @AppStorage(DefaultsKey.showLineGuide) private var showLineGuide = false
     @AppStorage(DefaultsKey.showThumbnails) private var showThumbnails = true
     @AppStorage(DefaultsKey.showTextPanel) private var showTextPanel = true
-    @AppStorage(DefaultsKey.filterOption) private var filterOption = PageFilterOption.all.rawValue
     @AppStorage(DefaultsKey.viewerShowsHDR) private var viewerShowsHDR = true
 
     @FocusedValue(\.navigationState) private var navigationState
@@ -25,13 +25,16 @@ struct MultiScanCommands: Commands {
     @FocusedBinding(\.showDeletePageConfirmation) private var showDeletePageConfirmation
     @FocusedBinding(\.showArtworkCapture) private var showArtworkCapture
     @FocusedBinding(\.showDigest) private var showDigest
-    @FocusedBinding(\.showChapterEditor) private var showChapterEditor
     @FocusedBinding(\.showPageNumbering) private var showPageNumbering
     @FocusedBinding(\.showProgress) private var showProgress
     @FocusedValue(\.pageActions) private var pageActions
+    /// Home's selection of projects, while Home is the window in front (`HomeSelectionCommands`).
+    @FocusedValue(\.homeSelection) private var home
 
     private var document: Document? { navigationState?.selectedDocument }
     private var currentPage: Page? { navigationState?.currentPage }
+    /// What a page command acts on: the pages selected in the page list, or the page on screen (`NavigationState.actionPages`).
+    private var actionPages: [Page] { navigationState?.actionPages ?? [] }
 
     var body: some Commands {
         fileCommands
@@ -73,12 +76,36 @@ struct MultiScanCommands: Commands {
 
             Divider()
 
-            Button("Export Project Text…", systemImage: "square.and.arrow.up") {
-                textController?.saveNow()
-                showExportPanel = true
+            // In a project: its text. On Home: the text of the selected projects (one file each, or one for all — the panel asks).
+            Button {
+                if let home, document == nil {
+                    home.export()
+                } else {
+                    textController?.saveNow()
+                    showExportPanel = true
+                }
+            } label: {
+                if document == nil, let count = home?.selectedCount, count > 1 {
+                    Label("Export Text of \(count) Projects…", systemImage: "square.and.arrow.up")
+                } else {
+                    Label("Export Project Text…", systemImage: "square.and.arrow.up")
+                }
             }
             .keyboardShortcut("C", modifiers: [.command, .option])
-            .disabled(document == nil)
+            .disabled(document == nil && (home?.selectedCount ?? 0) == 0)
+
+            // Only the pages selected in the page list. (The panel can be switched back to the whole project.)
+            Button("Export Selected Pages…") {
+                textController?.saveNow()
+                pageActions?.exportPages?(navigationState?.selectedPages ?? [])
+            }
+            .disabled(pageActions?.exportPages == nil || (navigationState?.selection.count ?? 0) < 2)
+
+            // Home: the selected projects become one (the sheet sets the order).
+            Button("Combine Projects…", systemImage: "arrow.triangle.merge") {
+                home?.combine()
+            }
+            .disabled((home?.selectedCount ?? 0) < 2)
 
             Divider()
 
@@ -108,57 +135,119 @@ struct MultiScanCommands: Commands {
 
             Divider()
 
-            Button(currentPage?.isDone == true ? "Mark Page as Not Reviewed" : "Mark Page as Reviewed",
-                   systemImage: currentPage?.isDone == true ? "x.circle" : "checkmark.circle") {
-                navigationState?.toggleCurrentPageDone()
+            let pages = actionPages
+            let isSeveral = pages.count > 1
+            let allReviewed = !pages.isEmpty && pages.allSatisfy(\.isDone)
+
+            Button(reviewTitle(allReviewed: allReviewed, isSeveral: isSeveral),
+                   systemImage: allReviewed ? "x.circle" : "checkmark.circle") {
+                navigationState?.toggleReviewed(pages)
             }
             .keyboardShortcut("D", modifiers: [.command])
-            .disabled(currentPage == nil)
+            .disabled(pages.isEmpty)
 
-            Button(currentPage?.sectionTitle == nil ? "Mark Chapter Start…" : "Edit Chapter Title…", systemImage: "bookmark") {
-                showChapterEditor = true
+            // No ellipsis: the chapter is marked at once and its title is typed in the page list, which the review view brings on screen (`NavigationState.beginTitlingChapter`).
+            Button(currentPage?.sectionTitle == nil ? "Mark Chapter Start" : "Edit Chapter Title", systemImage: "bookmark") {
+                if let currentPage { navigationState?.beginTitlingChapter(at: currentPage) }
             }
             .keyboardShortcut("B", modifiers: [.command, .option])
-            .disabled(currentPage == nil || showChapterEditor == nil)
+            .disabled(currentPage == nil)
 
             Divider()
 
             // Things done *to the page's content* live here rather than under Image, which is display options for the picture only.
-            // Opens the capture overlay centered on the page; right-click on the viewer seeds it at the pointer instead.
+            // Starts capturing artwork on the page (or, while that is what the viewer is doing, stops); right-click on the viewer starts it with a rectangle at the pointer instead.
             CaptureArtworkButton(page: showArtworkCapture == nil ? nil : currentPage, action: { showArtworkCapture = true }, showsKeyboardShortcut: true)
 
-            // Smart Separate for the current page, as its own submenu: separate / rejoin, and look at the original scan. (The project-wide command is File ▸ Smart Separate Pages….)
+            // Smart Separate for the page — or, with several pages selected, rejoining the separated ones among them — as its own submenu: separate / rejoin, and look at the original scan. (The project-wide command is File ▸ Smart Separate Pages….)
             // With no project in front, the items stay in the menus, disabled (placeholder actions, no page).
-            let scanPage = pageActions == nil ? nil : currentPage
+            let scanPages = pageActions == nil ? [] : pages
             let scanActions = pageActions ?? PageActions(separate: { _ in }, viewOriginalScan: { _ in }, recognizeAgain: { _ in })
             Menu("Smart Separate", systemImage: "rectangle.split.2x1") {
-                SmartSeparateMenuItems(page: scanPage, actions: scanActions)
+                SmartSeparateMenuItems(pages: scanPages, actions: scanActions)
             }
 
-            PageRecognitionMenuItems(page: scanPage, actions: scanActions)
+            PageRecognitionMenuItems(pages: scanPages, actions: scanActions)
 
             Divider()
 
-            Button("Move Page Up", systemImage: "arrow.up") {
-                navigationState?.moveCurrentPageUp()
+            Button(isSeveral ? "Move Pages Up" : "Move Page Up", systemImage: "arrow.up") {
+                navigationState?.movePages(pages, by: -1)
             }
             .keyboardShortcut(.upArrow, modifiers: [.command, .option])
-            .disabled(navigationState?.canMoveCurrentPageUp != true)
+            .disabled(navigationState?.canMovePages(pages, by: -1) != true)
 
-            Button("Move Page Down") {
-                navigationState?.moveCurrentPageDown()
+            Button(isSeveral ? "Move Pages Down" : "Move Page Down") {
+                navigationState?.movePages(pages, by: 1)
             }
             .keyboardShortcut(.downArrow, modifiers: [.command, .option])
-            .disabled(navigationState?.canMoveCurrentPageDown != true)
+            .disabled(navigationState?.canMovePages(pages, by: 1) != true)
 
             Divider()
 
-            Button("Delete Page…", systemImage: "trash", role: .destructive) {
-                showDeletePageConfirmation = true
+            // The page list's selection (⌘A is the text editor's). On the Mac pages are also selected with ⌘- and ⇧-click; on iPad, Select All turns Select mode on.
+            // On Home the same two commands are about its projects.
+            if let home, document == nil {
+                Button("Select All Projects") {
+                    home.selectAll()
+                }
+                .keyboardShortcut("A", modifiers: [.command, .option])
+                .disabled(home.projectCount == 0)
+
+                if home.selectedCount > 0 {
+                    Button("Deselect All Projects") {
+                        home.deselectAll()
+                    }
+                }
+
+                Divider()
+
+                Button(home.selectedCount > 1 ? "Delete Projects…" : "Delete Project…", systemImage: "trash", role: .destructive) {
+                    home.delete()
+                }
+                .keyboardShortcut(.delete, modifiers: [.command])
+                .disabled(home.selectedCount == 0)
+            } else {
+                Button("Select All Pages") {
+                    selectAllPages()
+                }
+                .keyboardShortcut("A", modifiers: [.command, .option])
+                .disabled(document == nil)
+
+                if navigationState?.selection.isEmpty == false {
+                    Button("Deselect All Pages") {
+                        navigationState?.deselectAllPages()
+                    }
+                }
+
+                Divider()
+
+                Button(isSeveral ? "Delete Pages…" : "Delete Page…", systemImage: "trash", role: .destructive) {
+                    showDeletePageConfirmation = true
+                }
+                .keyboardShortcut(.delete, modifiers: [.command])
+                .disabled(pages.isEmpty || pages.count >= (document?.unwrappedPages.count ?? 0) || showDeletePageConfirmation == nil || navigationState?.isStructureLocked == true)
             }
-            .keyboardShortcut(.delete, modifiers: [.command])
-            .disabled(currentPage == nil || (document?.totalPages ?? 0) <= 1 || showDeletePageConfirmation == nil || navigationState?.isStructureLocked == true)
         }
+    }
+
+    private func reviewTitle(allReviewed: Bool, isSeveral: Bool) -> LocalizedStringKey {
+        switch (allReviewed, isSeveral) {
+        case (true, false): "Mark Page as Not Reviewed"
+        case (false, false): "Mark Page as Reviewed"
+        case (true, true): "Mark Pages as Not Reviewed"
+        case (false, true): "Mark Pages as Reviewed"
+        }
+    }
+
+    /// Selects every page the page list shows. On iOS a selection lives in Select mode, so that is turned on first; the list has to be showing either way.
+    private func selectAllPages() {
+        guard let navigationState else { return }
+        showThumbnails = true
+        #if os(iOS)
+        navigationState.selection.begin()
+        #endif
+        navigationState.selectAllPages()
     }
 
     // MARK: - Format
@@ -196,11 +285,11 @@ struct MultiScanCommands: Commands {
     /// Display options for the page image only: rotation, the two adjustments, HDR. Anything that changes the page's content or structure (capturing artwork, separating / rejoining a scan, reading the text again) is under Edit.
     private var imageCommands: some Commands {
         CommandMenu("Image") {
-            PageRotationButtons(page: currentPage, navigationState: navigationState, showsKeyboardShortcuts: true)
+            PageRotationButtons(pages: actionPages, navigationState: navigationState, showsKeyboardShortcuts: true)
 
             Divider()
 
-            PageAdjustmentToggles(page: currentPage)
+            PageAdjustmentToggles(pages: actionPages, navigationState: navigationState)
 
             Divider()
 
@@ -239,6 +328,10 @@ struct MultiScanCommands: Commands {
 
             Divider()
 
+            // On the page itself: the line the editor is at, left bright on the dimmed scan.
+            LineGuideToggle(isOn: $showLineGuide)
+                .disabled(navigationState == nil)
+
             Button("Read in Digest", systemImage: "book.pages") {
                 textController?.saveNow()
                 showDigest = true
@@ -249,11 +342,12 @@ struct MultiScanCommands: Commands {
             Divider()
 
             Menu("Filter By Status", systemImage: "line.3.horizontal.decrease.circle") {
-                // Labels are menu-specific; the stored values come from PageFilterOption
+                // Labels are menu-specific. The filter is the focused project's (`NavigationState.activeStatusFilter`).
                 Toggle("All Pages", isOn: filterBinding(for: .all))
                 Toggle("Reviewed Only", isOn: filterBinding(for: .done))
                 Toggle("Not Reviewed Only", isOn: filterBinding(for: .notDone))
             }
+            .disabled(navigationState == nil)
 
             Divider()
 
@@ -297,11 +391,11 @@ struct MultiScanCommands: Commands {
         }
     }
 
-    /// Radio-style binding for the View ▸ Filter By Status menu: selecting an option stores it, deselecting is a no-op (one option is always active).
+    /// Radio-style binding for the View ▸ Filter By Status menu: selecting an option sets the focused project's filter, deselecting is a no-op (one option is always active). With no project in front nothing is checked and the menu is disabled.
     private func filterBinding(for option: PageFilterOption) -> Binding<Bool> {
         Binding(
-            get: { filterOption == option.rawValue },
-            set: { if $0 { filterOption = option.rawValue } }
+            get: { navigationState?.activeStatusFilter == option },
+            set: { if $0 { navigationState?.activeStatusFilter = option } }
         )
     }
 }

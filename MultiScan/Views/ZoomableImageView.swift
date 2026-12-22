@@ -4,6 +4,13 @@
 // tracks sidebar/inspector/window resizes synchronously, frame by frame. Zoom commands
 // flow through ImageZoomController (menu bar reaches it via FocusedValues) — no
 // NotificationCenter, no cross-window leakage.
+//
+// Whatever the review view draws on top of the page (ReviewOverlay.swift) is told
+// here where the picture is (ViewerViewport) and what the pointer does over it
+// (ViewerPointerResponder) — the lines marked "Overlay" in the two scroll views — and
+// scrolls a part of the picture into view when the overlay asks (ViewerScrolling).
+// An overlay can also have the picture shown turned in space (PictureWarp); that is
+// PictureWarpPresenter and the lines marked "Perspective".
 
 import SwiftUI
 import SwiftData
@@ -62,6 +69,7 @@ final class ImageZoomController {
     func zoomOut() { target?.zoomOut() }
     func zoomToFit() { target?.zoomToFit() }
 
+    /// Called by the scroll view as it zooms. The level goes to this controller and never through a SwiftUI `Binding`: writing a binding from inside the scroll view re-entered `updateNSView` and reset the zoom.
     func reportZoomLevel(_ level: CGFloat) {
         if abs(level - zoomLevel) > 0.0001 {
             zoomLevel = level
@@ -87,6 +95,15 @@ struct ZoomableImageView: View {
     /// Right-click (macOS) / long-press (iOS) on the image offers "Capture Artwork Here…"; the point is normalized (0…1, upper-left origin) within the displayed image, so the capture overlay can open a rectangle around it. `nil` disables the menu.
     var onCaptureArtwork: ((CGPoint) -> Void)? = nil
 
+    /// Overlay: told where the picture is on screen, for whatever is drawn over it.
+    var viewport: ViewerViewport? = nil
+    /// Overlay: told what the pointer does over the picture while an overlay is up. `nil` leaves the viewer as it is without one.
+    var pointerResponder: (any ViewerPointerResponder)? = nil
+    /// Perspective: how the picture is turned in space while an overlay asks for it. A change made in an animation — the overlay ending, most of all — is animated here too.
+    var warp: PictureWarp = .identity
+    /// Overlay (iOS): how much of the viewer's bottom something that is no part of its safe area covers — the iPhone's text sheet. The picture is not fitted above it (it is fitted as always), but it can be scrolled up out from under it, and that part is not counted as free. 0 leaves the viewer as it is.
+    var obscuredBottom: CGFloat = 0
+
     @Environment(\.layoutDirection) private var layoutDirection
 
     private var leftInset: CGFloat {
@@ -110,7 +127,11 @@ struct ZoomableImageView: View {
                 bottom: safeAreaInsets.bottom,
                 right: rightInset
             ),
-            onCaptureArtwork: onCaptureArtwork
+            onCaptureArtwork: onCaptureArtwork,
+            viewport: viewport,
+            pointerResponder: pointerResponder,
+            warp: warp,
+            obscuredBottom: obscuredBottom
         )
         #else
         MacZoomableImageView(
@@ -124,7 +145,10 @@ struct ZoomableImageView: View {
                 bottom: safeAreaInsets.bottom,
                 right: rightInset
             ),
-            onCaptureArtwork: onCaptureArtwork
+            onCaptureArtwork: onCaptureArtwork,
+            viewport: viewport,
+            pointerResponder: pointerResponder,
+            warp: warp
         )
         #endif
     }
@@ -323,6 +347,135 @@ final class PageTurnAnimator {
     }
 }
 
+// MARK: - Perspective
+
+/// Shows the picture turned in space (`PictureWarp`) for as long as an overlay asks for it — and turns it back, in one motion, when the overlay goes.
+///
+/// Like the rotation animation, this exists only as a layer animation, and the scroll views' own state is never touched: zooming and scrolling go on as always under a picture that is turned. The animation is **additive and held**. Additive, because the layer's own transform is not ours: it is nothing on the Mac and the zoom on iOS, where `UIScrollView` zooms through its view's transform — and an additive transform animation is the animation's transform applied first, in the layer's own coordinates, and the layer's own after it (measured on macOS 27.4: a translation by 10 on a layer scaled by 2 moved it by 20, and followed the scale when that changed). So the picture stays turned while it is pinched. Held, because nothing is ever written to the layer.
+///
+/// A change that comes with an animation is shown as the path the rulers would take (`PictureWarp.interpolated`), in exact steps: blended by Core Animation, a perspective goes through shapes that are none of the ones in between.
+///
+/// Taking the feature out is this class, `warp` in the wrappers, and the lines marked "Perspective" in the two scroll views.
+final class PictureWarpPresenter {
+    static let duration: CFTimeInterval = 0.45
+    private static let animationKey = "pictureWarp"
+    private static let keyframeCount = 30
+
+    /// What the picture is shown as — or is on its way to.
+    private(set) var warp = PictureWarp.identity
+    /// A change under way: where it started, and when (in the layer's time).
+    private var flight: (start: PictureWarp, beginTime: CFTimeInterval)?
+    /// Tells the end of the current animation from the end of one it replaced.
+    private var generation = 0
+
+    /// What is on screen this instant: partway, while a change is being animated.
+    func current(on layer: CALayer) -> PictureWarp {
+        guard let flight else { return warp }
+        let progress = (layer.convertTime(CACurrentMediaTime(), from: nil) - flight.beginTime) / Self.duration
+        return progress >= 1 ? warp : flight.start.interpolated(to: warp, progress: Self.eased(progress))
+    }
+
+    func show(_ warp: PictureWarp, on layer: CALayer, yRunsUp: Bool, animated: Bool) {
+        guard warp != self.warp else { return }
+        // From wherever the picture is, so that one change takes over from another without a jump.
+        let start = current(on: layer)
+        self.warp = warp
+        generation += 1
+        guard animated, start != warp else {
+            flight = nil
+            hold(on: layer, yRunsUp: yRunsUp)
+            return
+        }
+        flight = (start, layer.convertTime(CACurrentMediaTime(), from: nil))
+
+        let animation = CAKeyframeAnimation(keyPath: "transform")
+        animation.values = (0...Self.keyframeCount).map { index in
+            let step = start.interpolated(to: warp, progress: Self.eased(Double(index) / Double(Self.keyframeCount)))
+            return NSValue(caTransform3D: Self.transform(for: step, on: layer, yRunsUp: yRunsUp))
+        }
+        animation.calculationMode = .linear
+        animation.duration = Self.duration
+        configure(animation)
+
+        let generation = generation
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak self, weak layer] in
+            guard let self, self.generation == generation else { return }
+            self.flight = nil
+            // Back to a picture that isn't turned: nothing is left on the layer.
+            if self.warp.isIdentity { layer?.removeAnimation(forKey: Self.animationKey) }
+        }
+        layer.add(animation, forKey: Self.animationKey)
+        CATransaction.commit()
+    }
+
+    /// The layer's bounds changed — another bitmap is on screen: the same warp is another transform.
+    func refresh(on layer: CALayer, yRunsUp: Bool) {
+        flight = nil
+        generation += 1
+        hold(on: layer, yRunsUp: yRunsUp)
+    }
+
+    private func hold(on layer: CALayer, yRunsUp: Bool) {
+        guard !warp.isIdentity else {
+            layer.removeAnimation(forKey: Self.animationKey)
+            return
+        }
+        let value = NSValue(caTransform3D: Self.transform(for: warp, on: layer, yRunsUp: yRunsUp))
+        let animation = CABasicAnimation(keyPath: "transform")
+        animation.fromValue = value
+        animation.toValue = value
+        configure(animation)
+        layer.add(animation, forKey: Self.animationKey)
+    }
+
+    private func configure(_ animation: CAAnimation) {
+        (animation as? CAPropertyAnimation)?.isAdditive = true
+        animation.fillMode = .forwards
+        animation.isRemovedOnCompletion = false
+    }
+
+    private static func transform(for warp: PictureWarp, on layer: CALayer, yRunsUp: Bool) -> CATransform3D {
+        let size = layer.bounds.size
+        return warp.layerTransform(
+            size: size,
+            anchor: CGPoint(x: layer.anchorPoint.x * size.width, y: layer.anchorPoint.y * size.height),
+            yRunsUp: yRunsUp
+        )
+    }
+
+    /// Ease in and out.
+    private static func eased(_ progress: Double) -> Double {
+        let t = min(max(progress, 0), 1)
+        return t * t * (3 - 2 * t)
+    }
+}
+
+// MARK: - Overlay: scrolling into view
+
+/// The arithmetic of bringing a part of the picture into view, the same on both platforms (and tested on its own): one axis at a time.
+nonisolated enum ViewerReveal {
+    /// Where something that was out of view above or below is put: its middle this far down the free part of the viewer — a little above the middle, so that what comes after it on the page is in view too.
+    static let restingHeight: CGFloat = 0.4
+
+    /// How far to scroll along one axis so that `target` is inside `visible`: nothing when it is already; otherwise as far as puts its middle at `resting` (0…1) of the way along `visible` — or, when it is longer than `visible`, at its beginning.
+    static func shift(of target: ClosedRange<CGFloat>, into visible: ClosedRange<CGFloat>, resting: CGFloat) -> CGFloat {
+        if target.lowerBound >= visible.lowerBound, target.upperBound <= visible.upperBound { return 0 }
+        let visibleLength = visible.upperBound - visible.lowerBound
+        let targetLength = target.upperBound - target.lowerBound
+        guard targetLength <= visibleLength else {
+            // Too long to show whole: from its beginning. (The caller narrows what it asks for to the part that matters.)
+            return target.lowerBound - visible.lowerBound
+        }
+        let middle = (target.lowerBound + target.upperBound) / 2
+        var shift = middle - (visible.lowerBound + visibleLength * resting)
+        // Not past the point where it is whole in view.
+        shift = min(shift, target.lowerBound - visible.lowerBound)
+        shift = max(shift, target.upperBound - visible.upperBound)
+        return shift
+    }
+}
+
 // MARK: - macOS Implementation
 
 #if os(macOS)
@@ -335,23 +488,32 @@ private struct MacZoomableImageView: NSViewRepresentable {
     let displaysHDR: Bool
     let insets: NSEdgeInsets
     let onCaptureArtwork: ((CGPoint) -> Void)?
+    let viewport: ViewerViewport?
+    let pointerResponder: (any ViewerPointerResponder)?
+    let warp: PictureWarp
 
     func makeNSView(context: Context) -> MacZoomableScrollView {
         let view = MacZoomableScrollView()
-        apply(to: view)
+        apply(to: view, animated: false)
         return view
     }
 
     func updateNSView(_ view: MacZoomableScrollView, context: Context) {
-        apply(to: view)
+        // Perspective: a change made in an animation is one here, unless motion is to be reduced.
+        apply(to: view, animated: context.transaction.animation != nil && !context.environment.accessibilityReduceMotion)
     }
 
-    private func apply(to view: MacZoomableScrollView) {
+    private func apply(to view: MacZoomableScrollView, animated: Bool) {
         view.zoomController = controller
         controller.target = view
         view.displaysHDR = displaysHDR
         view.baseInsets = insets
         view.onCaptureArtwork = onCaptureArtwork
+        // Overlay.
+        view.viewport = viewport
+        view.pointerResponder = pointerResponder
+        // Perspective.
+        view.showWarp(warp, animated: animated)
         // Rotation animation: first where the page is headed, then the bitmap — which may be the one the picture is turning toward.
         view.turnImage(toward: turningToward)
         view.setImage(image.cgImage, contentID: image.contentID)
@@ -361,18 +523,40 @@ private struct MacZoomableImageView: NSViewRepresentable {
 /// NSScrollView subclass owning all zoom/fit behavior. Fit maintenance runs
 /// synchronously in `setFrameSize`/`layout`, so the image tracks animated
 /// sidebar/inspector resizes without notification races.
-final class MacZoomableScrollView: NSScrollView, ImageZoomTarget {
+final class MacZoomableScrollView: NSScrollView, ImageZoomTarget, ViewerScrolling {
     weak var zoomController: ImageZoomController?
 
     /// "Capture Artwork Here…" from the right-click menu; receives the normalized, upper-left-origin point.
     var onCaptureArtwork: ((CGPoint) -> Void)?
     private var pendingCapturePoint: CGPoint?
 
+    /// Overlay: where the picture is, reported as it moves (`reportViewport`) — and through which an overlay asks for a part of it to be scrolled into view.
+    weak var viewport: ViewerViewport? {
+        didSet {
+            guard viewport !== oldValue else { return }
+            if oldValue?.scroller === self { oldValue?.scroller = nil }
+            viewport?.scroller = self
+            reportViewport()
+        }
+    }
+    /// Overlay: who hears about the pointer. While there is someone, a mouse drag is theirs — and, as far as they claim them (`pointerClaims`), a click, with double-click-to-zoom standing back, and the context menu.
+    weak var pointerResponder: (any ViewerPointerResponder)? {
+        didSet { if pointerResponder !== oldValue { pointerResponderDidChange() } }
+    }
+    private var pointerTrackingArea: NSTrackingArea?
+    private var doubleClickRecognizer: NSClickGestureRecognizer?
+    private var overlayClickRecognizer: NSClickGestureRecognizer?
+    private var overlayDragRecognizer: OverlayDragRecognizer?
+    /// A zoom command is animating: what is drawn over the picture is told to arrive with it.
+    private var isAnimatingZoom = false
+
     private let imageView = NSImageView()
     private var lastCGImage: CGImage?
     private var currentContentID: ProcessedPageImage.ContentID?
     /// Rotation animation.
     private let turn = PageTurnAnimator()
+    /// Perspective.
+    private let warpPresenter = PictureWarpPresenter()
 
     /// Fit state: a reset is pending until the next valid layout pass.
     private var pendingFitReset = false
@@ -437,6 +621,17 @@ final class MacZoomableScrollView: NSScrollView, ImageZoomTarget {
         let doubleClick = NSClickGestureRecognizer(target: self, action: #selector(handleDoubleClick(_:)))
         doubleClick.numberOfClicksRequired = 2
         imageView.addGestureRecognizer(doubleClick)
+        doubleClickRecognizer = doubleClick
+
+        // Overlay: a click and a mouse drag anywhere in the viewer (on the clip view, so that the scrollers keep theirs). Off until an overlay wants the pointer.
+        let overlayClick = NSClickGestureRecognizer(target: self, action: #selector(handleOverlayClick(_:)))
+        overlayClick.isEnabled = false
+        clipView.addGestureRecognizer(overlayClick)
+        overlayClickRecognizer = overlayClick
+        let overlayDrag = OverlayDragRecognizer(target: self, action: #selector(handleOverlayDrag(_:)))
+        overlayDrag.isEnabled = false
+        clipView.addGestureRecognizer(overlayDrag)
+        overlayDragRecognizer = overlayDrag
     }
 
     @available(*, unavailable)
@@ -471,9 +666,24 @@ final class MacZoomableScrollView: NSScrollView, ImageZoomTarget {
         turn.reset() // Rotation animation: the new bitmap is where the turned one was held.
         imageView.image = nsImage
         imageView.setFrameSize(size)
+        refreshWarp() // Perspective: another size of picture.
         pendingFitReset = true
         needsLayout = true
         fitToViewportIfNeeded() // fit immediately if we already have a viewport — no flash
+        reportViewport()
+    }
+
+    // MARK: Perspective (see PictureWarpPresenter)
+
+    /// The picture's layer counts y from the bottom, as AppKit does, unless the view is flipped.
+    func showWarp(_ warp: PictureWarp, animated: Bool) {
+        guard let layer = imageView.layer else { return }
+        warpPresenter.show(warp, on: layer, yRunsUp: !imageView.isFlipped, animated: animated)
+    }
+
+    private func refreshWarp() {
+        guard let layer = imageView.layer else { return }
+        warpPresenter.refresh(on: layer, yRunsUp: !imageView.isFlipped)
     }
 
     // MARK: Rotation animation (see PageTurnAnimator)
@@ -509,6 +719,7 @@ final class MacZoomableScrollView: NSScrollView, ImageZoomTarget {
     override func layout() {
         super.layout()
         fitToViewportIfNeeded()
+        reportViewport()
     }
 
     private var viewportSize: CGSize {
@@ -563,12 +774,17 @@ final class MacZoomableScrollView: NSScrollView, ImageZoomTarget {
 
     private func animateMagnification(to target: CGFloat, centeredAt point: NSPoint) {
         let clamped = min(max(target, minMagnification), maxMagnification)
+        // Overlay: the geometry reported from inside this group is where the picture is going, not where it is.
+        isAnimatingZoom = true
+        defer { isAnimatingZoom = false }
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.25
+            context.duration = Self.zoomAnimationDuration
             context.allowsImplicitAnimation = true
             self.setMagnification(clamped, centeredAt: point)
         }
     }
+
+    private static let zoomAnimationDuration: TimeInterval = 0.25
 
     /// Center of the visible area (bounds minus insets) in clip view coordinates.
     private func visibleCenterInContentView() -> NSPoint {
@@ -607,24 +823,36 @@ final class MacZoomableScrollView: NSScrollView, ImageZoomTarget {
 
     // MARK: Context menu (artwork capture)
 
-    /// Right-click on the page: offer to capture artwork at that spot. The image view's frame equals the bitmap's pixel size (`imageScaling = .scaleNone`), so a point in its coordinates divided by its size *is* the normalized position — only the y axis needs flipping (AppKit is bottom-up).
+    /// Right-click on the page: offer to capture artwork at that spot — and whatever the overlay that is up has for that spot (`pointerMenuItems`), above it. The image view's frame equals the bitmap's pixel size (`imageScaling = .scaleNone`), so a point in its coordinates divided by its size *is* the normalized position — only the y axis needs flipping (AppKit is bottom-up).
     override func rightMouseDown(with event: NSEvent) {
-        guard onCaptureArtwork != nil, imageView.image != nil, imageView.bounds.width > 0, imageView.bounds.height > 0 else {
+        guard imageView.image != nil, imageView.bounds.width > 0, imageView.bounds.height > 0 else {
             super.rightMouseDown(with: event)
             return
         }
         let point = imageView.convert(event.locationInWindow, from: nil)
-        let normalized = CGPoint(
-            x: min(max(point.x / imageView.bounds.width, 0), 1),
-            y: min(max(1 - point.y / imageView.bounds.height, 0), 1)
-        )
-        // The menu action fires asynchronously; it reads the point from here.
-        pendingCapturePoint = normalized
+        // Overlay: its own items for this place, and whether the viewer's are still offered beside them (an overlay that is a mode of the page claims the menu; the page is busy).
+        let overlayItems = pointerLocation(atImagePoint: point).flatMap { pointerResponder?.pointerMenuItems(at: $0) } ?? []
+        let offersCapture = onCaptureArtwork != nil && pointerResponder?.pointerClaims.contains(.contextMenu) != true
+        guard !overlayItems.isEmpty || offersCapture else {
+            super.rightMouseDown(with: event)
+            return
+        }
 
         let menu = NSMenu()
-        let capture = NSMenuItem(title: String(localized: "Capture Artwork Here…"), action: #selector(captureArtworkHere), keyEquivalent: "")
-        capture.target = self
-        menu.addItem(capture)
+        for item in overlayItems {
+            menu.addItem(ViewerMenuAction.menuItem(for: item))
+        }
+        if offersCapture {
+            if !overlayItems.isEmpty { menu.addItem(.separator()) }
+            // The menu action fires asynchronously; it reads the point from here.
+            pendingCapturePoint = CGPoint(
+                x: min(max(point.x / imageView.bounds.width, 0), 1),
+                y: min(max(1 - point.y / imageView.bounds.height, 0), 1)
+            )
+            let capture = NSMenuItem(title: String(localized: "Capture Artwork Here…"), action: #selector(captureArtworkHere), keyEquivalent: "")
+            capture.target = self
+            menu.addItem(capture)
+        }
         NSMenu.popUpContextMenu(menu, with: event, for: self)
     }
 
@@ -649,11 +877,222 @@ final class MacZoomableScrollView: NSScrollView, ImageZoomTarget {
 
     @objc private func clipBoundsDidChange() {
         reportZoomState()
+        reportViewport()
+        // Overlay: the picture moved under a pointer that didn't.
+        if pointerResponder != nil { reportHoverAtMouseLocation() }
     }
 
     private func reportZoomState() {
         guard lastFitScale > 0 else { return }
         zoomController?.reportZoomLevel(magnification / lastFitScale)
+    }
+
+    // MARK: Overlay: where the picture is
+
+    /// The part of the view the bars and panels over it leave free, in the view's own coordinates.
+    private var visibleBounds: NSRect {
+        NSRect(
+            x: bounds.minX + baseInsets.left,
+            y: bounds.minY + (isFlipped ? baseInsets.top : baseInsets.bottom),
+            width: bounds.width - baseInsets.left - baseInsets.right,
+            height: bounds.height - baseInsets.top - baseInsets.bottom
+        )
+    }
+
+    /// `rect`, given in this view's coordinates, counted from the upper-left corner the way SwiftUI does.
+    private func upperLeftOrigin(_ rect: NSRect) -> CGRect {
+        isFlipped ? rect : CGRect(x: rect.minX, y: bounds.height - rect.maxY, width: rect.width, height: rect.height)
+    }
+
+    private func reportViewport() {
+        guard let viewport else { return }
+        let picture = imageView.image == nil ? .zero : upperLeftOrigin(convert(imageView.bounds, from: imageView))
+        viewport.report(
+            pictureFrame: picture,
+            visibleFrame: upperLeftOrigin(visibleBounds),
+            // Core Animation's default curve, which is what the zoom commands animate with.
+            animation: isAnimatingZoom ? .timingCurve(0.25, 0.1, 0.25, 1, duration: Self.zoomAnimationDuration) : nil
+        )
+    }
+
+    // MARK: Overlay: the pointer
+
+    private func pointerResponderDidChange() {
+        let isActive = pointerResponder != nil
+        // A click is the overlay's only where it claims clicks; where it doesn't, double-click-to-zoom stays.
+        let takesClicks = pointerResponder?.pointerClaims.contains(.taps) == true
+        overlayClickRecognizer?.isEnabled = takesClicks
+        overlayDragRecognizer?.isEnabled = isActive
+        doubleClickRecognizer?.isEnabled = !takesClicks
+        updateTrackingAreas()
+        // The pointer may already be resting on something.
+        if isActive { reportHoverAtMouseLocation() }
+    }
+
+    // MARK: Overlay: scrolling a part of the picture into view
+
+    func revealPictureRect(_ normalized: CGRect, animated: Bool) {
+        let size = imageView.bounds.size
+        guard imageView.image != nil, size.width > 0, size.height > 0, magnification > 0 else { return }
+        // The rectangle in the image view's coordinates (the bitmap's pixels, bottom-up unless flipped), then in the clip view's — which are the document's.
+        let inImage = NSRect(
+            x: normalized.minX * size.width,
+            y: (imageView.isFlipped ? normalized.minY : 1 - normalized.maxY) * size.height,
+            width: normalized.width * size.width,
+            height: normalized.height * size.height
+        )
+        let target = contentView.convert(inImage, from: imageView)
+        // The part of the clip view the bars and panels leave free, in the same coordinates: insets are points, bounds are document units.
+        let bounds = contentView.bounds
+        let scale = magnification
+        let visible = NSRect(
+            x: bounds.minX + baseInsets.left / scale,
+            y: bounds.minY + baseInsets.bottom / scale,
+            width: bounds.width - (baseInsets.left + baseInsets.right) / scale,
+            height: bounds.height - (baseInsets.top + baseInsets.bottom) / scale
+        )
+        guard visible.width > 0, visible.height > 0 else { return }
+
+        var origin = bounds.origin
+        origin.x += ViewerReveal.shift(of: target.minX...target.maxX, into: visible.minX...visible.maxX, resting: 0.5)
+        // Not flipped: the top of the page is at the high end, so "a little above the middle" is past it.
+        origin.y += ViewerReveal.shift(of: target.minY...target.maxY, into: visible.minY...visible.maxY, resting: 1 - ViewerReveal.restingHeight)
+        let constrained = contentView.constrainBoundsRect(NSRect(origin: origin, size: bounds.size)).origin
+        guard abs(constrained.x - bounds.origin.x) > 0.5 || abs(constrained.y - bounds.origin.y) > 0.5 else { return }
+
+        guard animated else {
+            contentView.scroll(to: constrained)
+            reflectScrolledClipView(contentView)
+            return
+        }
+        // What is drawn over the picture is told where it is going, and goes along (as for a zoom command).
+        isAnimatingZoom = true
+        defer { isAnimatingZoom = false }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = Self.zoomAnimationDuration
+            context.allowsImplicitAnimation = true
+            self.contentView.scroll(to: constrained)
+            self.reflectScrolledClipView(self.contentView)
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let pointerTrackingArea {
+            removeTrackingArea(pointerTrackingArea)
+            self.pointerTrackingArea = nil
+        }
+        guard pointerResponder != nil else { return }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self)
+        addTrackingArea(area)
+        pointerTrackingArea = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard pointerResponder != nil else { return super.mouseMoved(with: event) }
+        reportHover(atWindowPoint: event.locationInWindow)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        guard pointerResponder != nil else { return super.mouseEntered(with: event) }
+        reportHover(atWindowPoint: event.locationInWindow)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        guard let pointerResponder else { return super.mouseExited(with: event) }
+        pointerResponder.pointerMoved(to: nil)
+    }
+
+    private func reportHoverAtMouseLocation() {
+        guard let window else { return }
+        reportHover(atWindowPoint: window.mouseLocationOutsideOfEventStream)
+    }
+
+    /// The tracking area covers the whole view, and so does a sidebar or a toolbar floating over it: only the part they leave free counts.
+    private func reportHover(atWindowPoint point: NSPoint) {
+        guard let pointerResponder else { return }
+        guard visibleBounds.contains(convert(point, from: nil)) else {
+            pointerResponder.pointerMoved(to: nil)
+            return
+        }
+        pointerResponder.pointerMoved(to: pointerLocation(atImagePoint: imageView.convert(point, from: nil)))
+    }
+
+    /// A point in the image view's coordinates — which are the bitmap's pixels (`imageScaling = .scaleNone`) — as a place on the picture.
+    private func pointerLocation(atImagePoint point: NSPoint) -> ViewerPointerLocation? {
+        let size = imageView.bounds.size
+        guard imageView.image != nil, size.width > 0, size.height > 0 else { return nil }
+        let inView = convert(point, from: imageView)
+        return ViewerPointerLocation(
+            point: CGPoint(x: point.x / size.width, y: imageView.isFlipped ? point.y / size.height : 1 - point.y / size.height),
+            pictureSize: CGSize(width: size.width * magnification, height: size.height * magnification),
+            viewPoint: CGPoint(x: inView.x, y: isFlipped ? inView.y : bounds.height - inView.y),
+            visibleFrame: upperLeftOrigin(visibleBounds)
+        )
+    }
+
+    @objc private func handleOverlayClick(_ gesture: NSClickGestureRecognizer) {
+        guard let pointerResponder, let location = pointerLocation(atImagePoint: gesture.location(in: imageView)) else { return }
+        pointerResponder.pointerTapped(at: location)
+    }
+
+    @objc private func handleOverlayDrag(_ gesture: OverlayDragRecognizer) {
+        guard let pointerResponder else { return }
+        let point = gesture.location(in: imageView)
+        switch gesture.state {
+        case .began:
+            // Recognized a few points into the drag: it began where the button went down.
+            let down = gesture.mouseDownLocation.map { imageView.convert($0, from: nil) } ?? point
+            guard let start = pointerLocation(atImagePoint: down), let current = pointerLocation(atImagePoint: point) else { return }
+            pointerResponder.pointerDragBegan(at: start)
+            pointerResponder.pointerDragMoved(to: current)
+        case .changed:
+            if let current = pointerLocation(atImagePoint: point) { pointerResponder.pointerDragMoved(to: current) }
+        case .ended, .cancelled, .failed:
+            pointerResponder.pointerDragEnded()
+        default:
+            break
+        }
+    }
+}
+
+/// What an overlay's item in the viewer's context menu does when it is chosen. A menu item holds its target weakly, so the item keeps this as its represented object.
+private final class ViewerMenuAction: NSObject {
+    private let run: () -> Void
+
+    init(_ run: @escaping () -> Void) {
+        self.run = run
+    }
+
+    @objc func fire(_ sender: Any?) {
+        run()
+    }
+
+    /// A menu item for an overlay's item: its title, its checkmark, and this to run.
+    static func menuItem(for item: ViewerMenuItem) -> NSMenuItem {
+        let action = ViewerMenuAction(item.action)
+        let menuItem = NSMenuItem(title: item.title, action: #selector(fire(_:)), keyEquivalent: "")
+        menuItem.target = action
+        menuItem.representedObject = action
+        if let isOn = item.isOn { menuItem.state = isOn ? .on : .off }
+        if let systemImage = item.systemImage { menuItem.image = NSImage(systemSymbolName: systemImage, accessibilityDescription: nil) }
+        return menuItem
+    }
+}
+
+/// A mouse drag that remembers where the button went down. A pan is recognized a few points into the drag, and by then `location(in:)` is there — a drag begun just inside something would seem to have begun outside it.
+private final class OverlayDragRecognizer: NSPanGestureRecognizer {
+    /// In the window's coordinates.
+    private(set) var mouseDownLocation: NSPoint?
+
+    override func mouseDown(with event: NSEvent) {
+        mouseDownLocation = event.locationInWindow
+        super.mouseDown(with: event)
+    }
+
+    override func reset() {
+        super.reset()
+        mouseDownLocation = nil
     }
 }
 
@@ -669,6 +1108,7 @@ private final class CenteringClipView: NSClipView {
         let magnification = frame.width > 0 ? frame.width / rect.width : 1
         guard magnification > 0 else { return rect }
 
+        // The insets are in points on screen, while this rect is in the document's own space, which the magnification has scaled. Without the division the page sits off center at any zoom but 100 %.
         let left = insets.left / magnification
         let right = insets.right / magnification
         let top = insets.top / magnification
@@ -695,6 +1135,7 @@ private final class CenteringClipView: NSClipView {
 
 #if os(iOS)
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 
 private struct IOSZoomableImageView: UIViewRepresentable {
     let image: ProcessedPageImage
@@ -703,23 +1144,34 @@ private struct IOSZoomableImageView: UIViewRepresentable {
     let displaysHDR: Bool
     let insets: UIEdgeInsets
     let onCaptureArtwork: ((CGPoint) -> Void)?
+    let viewport: ViewerViewport?
+    let pointerResponder: (any ViewerPointerResponder)?
+    let warp: PictureWarp
+    let obscuredBottom: CGFloat
 
     func makeUIView(context: Context) -> IOSZoomableScrollView {
         let view = IOSZoomableScrollView()
-        apply(to: view)
+        apply(to: view, animated: false)
         return view
     }
 
     func updateUIView(_ view: IOSZoomableScrollView, context: Context) {
-        apply(to: view)
+        // Perspective: a change made in an animation is one here, unless motion is to be reduced.
+        apply(to: view, animated: context.transaction.animation != nil && !context.environment.accessibilityReduceMotion)
     }
 
-    private func apply(to view: IOSZoomableScrollView) {
+    private func apply(to view: IOSZoomableScrollView, animated: Bool) {
         view.zoomController = controller
         controller.target = view
         view.displaysHDR = displaysHDR
-        view.baseInsets = insets
+        view.setBaseInsets(insets, animated: animated)
         view.onCaptureArtwork = onCaptureArtwork
+        // Overlay.
+        view.viewport = viewport
+        view.pointerResponder = pointerResponder
+        view.obscuredBottom = obscuredBottom
+        // Perspective.
+        view.showWarp(warp, animated: animated)
         // Rotation animation: first where the page is headed, then the bitmap — which may be the one the picture is turning toward.
         view.turnImage(toward: turningToward)
         view.setImage(image.cgImage, contentID: image.contentID)
@@ -730,17 +1182,39 @@ private struct IOSZoomableImageView: UIViewRepresentable {
 /// `layoutSubviews`, so rotation, split-view resizes, and inspector changes
 /// re-fit synchronously. Centering is done through contentInset, which plays
 /// correctly with bouncesZoom and rubber-band panning.
-final class IOSZoomableScrollView: UIScrollView, UIScrollViewDelegate, UIContextMenuInteractionDelegate, ImageZoomTarget {
+final class IOSZoomableScrollView: UIScrollView, UIScrollViewDelegate, UIContextMenuInteractionDelegate, ImageZoomTarget, ViewerScrolling {
     weak var zoomController: ImageZoomController?
 
     /// "Capture Artwork Here" from the long-press menu; receives the normalized, upper-left-origin point.
     var onCaptureArtwork: ((CGPoint) -> Void)?
+
+    /// Overlay: where the picture is, reported as it moves (`reportViewport`) — and through which an overlay asks for a part of it to be scrolled into view.
+    weak var viewport: ViewerViewport? {
+        didSet {
+            guard viewport !== oldValue else { return }
+            if oldValue?.scroller === self { oldValue?.scroller = nil }
+            viewport?.scroller = self
+            reportViewport()
+        }
+    }
+    /// Overlay: who hears about the pointer. While there is someone, a drag is theirs where they ask for it — and, as far as they claim them (`pointerClaims`), a tap, with double-tap-to-zoom standing back, and the context menu.
+    weak var pointerResponder: (any ViewerPointerResponder)? {
+        didSet { if pointerResponder !== oldValue { pointerResponderDidChange() } }
+    }
+    private let doubleTapRecognizer = UITapGestureRecognizer()
+    private let overlayTapRecognizer = UITapGestureRecognizer()
+    private let overlayDragRecognizer = OverlayDragRecognizer()
+    private let overlayHoverRecognizer = UIHoverGestureRecognizer()
+    /// A zoom command is animating: what is drawn over the picture is told to arrive with it.
+    private var isAnimatingZoom = false
 
     private let imageView = UIImageView()
     private var lastCGImage: CGImage?
     private var currentContentID: ProcessedPageImage.ContentID?
     /// Rotation animation.
     private let turn = PageTurnAnimator()
+    /// Perspective.
+    private let warpPresenter = PictureWarpPresenter()
 
     private var pendingFitReset = false
     private var lastFitScale: CGFloat = 0
@@ -756,11 +1230,53 @@ final class IOSZoomableScrollView: UIScrollView, UIScrollViewDelegate, UIContext
         }
     }
 
-    var baseInsets: UIEdgeInsets = .zero {
+    private(set) var baseInsets: UIEdgeInsets = .zero {
         didSet {
             if baseInsets != oldValue {
                 setNeedsLayout()
             }
+        }
+    }
+
+    /// Overlay: how much of the bottom of the view something outside its safe area covers — the iPhone's text sheet (see `ZoomableImageView.obscuredBottom`). **Not part of the fit**: the picture is fitted into `baseInsets` as always. It is room to scroll: the picture can be moved up until its bottom edge clears what covers it, which is how a line under the sheet is brought into view. And it is taken off what is reported as the free part of the viewer.
+    var obscuredBottom: CGFloat = 0 {
+        didSet {
+            guard abs(obscuredBottom - oldValue) > 0.5 else { return }
+            centerContent()
+            clampContentOffset()
+            reportViewport()
+        }
+    }
+
+    /// The insets of the part of the view that is free: `baseInsets`, with the bottom raised to clear what covers it.
+    private var freeInsets: UIEdgeInsets {
+        var insets = baseInsets
+        insets.bottom = max(insets.bottom, obscuredBottom)
+        return insets
+    }
+
+    /// Back inside what can be scrolled to, after the room at the bottom has shrunk (the sheet went down): the scroll view doesn't see to that by itself until it is next touched.
+    private func clampContentOffset() {
+        guard !isDragging, !isDecelerating, !isZooming else { return }
+        let maxY = max(-contentInset.top, contentSize.height + contentInset.bottom - bounds.height)
+        if contentOffset.y > maxY + 0.5 {
+            setContentOffset(CGPoint(x: contentOffset.x, y: maxY), animated: window != nil)
+        }
+    }
+
+    /// The insets changed. In an animation — an overlay's bar arriving at the bottom edge, or leaving — the picture moves to its new fit rather than jumping there, and what is drawn over it is told to go along.
+    func setBaseInsets(_ insets: UIEdgeInsets, animated: Bool) {
+        guard insets != baseInsets else { return }
+        guard animated, window != nil, imageView.image != nil else {
+            baseInsets = insets
+            return
+        }
+        isAnimatingZoom = true
+        UIView.animate(withDuration: 0.3, delay: 0, options: [.curveEaseInOut, .allowUserInteraction]) {
+            self.baseInsets = insets
+            self.layoutIfNeeded()
+        } completion: { _ in
+            self.isAnimatingZoom = false
         }
     }
 
@@ -785,13 +1301,24 @@ final class IOSZoomableScrollView: UIScrollView, UIScrollViewDelegate, UIContext
         imageView.preferredImageDynamicRange = .standard // matches displaysHDR's initial value
         addSubview(imageView)
 
-        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
-        doubleTap.numberOfTapsRequired = 2
-        addGestureRecognizer(doubleTap)
+        doubleTapRecognizer.addTarget(self, action: #selector(handleDoubleTap(_:)))
+        doubleTapRecognizer.numberOfTapsRequired = 2
+        addGestureRecognizer(doubleTapRecognizer)
 
         // Long-press → context menu with "Capture Artwork Here".
         imageView.isUserInteractionEnabled = true
         imageView.addInteraction(UIContextMenuInteraction(delegate: self))
+
+        // Overlay: a tap, a pointer's hovering, and a one-finger drag where the overlay asks for it (`gestureRecognizerShouldBegin`) — scrolling waits for that one to say no. Off until an overlay wants the pointer.
+        overlayTapRecognizer.addTarget(self, action: #selector(handleOverlayTap(_:)))
+        overlayDragRecognizer.addTarget(self, action: #selector(handleOverlayDrag(_:)))
+        overlayDragRecognizer.maximumNumberOfTouches = 1
+        overlayHoverRecognizer.addTarget(self, action: #selector(handleOverlayHover(_:)))
+        for recognizer in [overlayTapRecognizer, overlayDragRecognizer, overlayHoverRecognizer] {
+            recognizer.isEnabled = false
+            addGestureRecognizer(recognizer)
+        }
+        panGestureRecognizer.require(toFail: overlayDragRecognizer)
     }
 
     @available(*, unavailable)
@@ -801,19 +1328,37 @@ final class IOSZoomableScrollView: UIScrollView, UIScrollViewDelegate, UIContext
 
     // MARK: Context menu (artwork capture)
 
-    /// The image view's bounds equal the bitmap's pixel size (zoom is applied by the scroll view's transform), so the interaction's location in the image view divided by its bounds is the normalized position; UIKit is already top-down.
+    /// The image view's bounds equal the bitmap's pixel size (zoom is applied by the scroll view's transform), so the interaction's location in the image view divided by its bounds is the normalized position; UIKit is already top-down. Whatever the overlay that is up has for that spot (`pointerMenuItems`) goes above the viewer's own item.
     func contextMenuInteraction(_ interaction: UIContextMenuInteraction, configurationForMenuAtLocation location: CGPoint) -> UIContextMenuConfiguration? {
-        guard let onCaptureArtwork, imageView.image != nil, imageView.bounds.width > 0, imageView.bounds.height > 0 else { return nil }
+        guard imageView.image != nil, imageView.bounds.width > 0, imageView.bounds.height > 0 else { return nil }
+        // Overlay: its own items for this place, and whether the viewer's are still offered beside them (an overlay that is a mode of the page claims the menu; the page is busy).
+        let overlayItems = pointerLocation(atImagePoint: location).flatMap { pointerResponder?.pointerMenuItems(at: $0) } ?? []
+        let capture = pointerResponder?.pointerClaims.contains(.contextMenu) == true ? nil : onCaptureArtwork
+        guard !overlayItems.isEmpty || capture != nil else { return nil }
         let normalized = CGPoint(
             x: min(max(location.x / imageView.bounds.width, 0), 1),
             y: min(max(location.y / imageView.bounds.height, 0), 1)
         )
         return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
-            UIMenu(children: [
-                UIAction(title: String(localized: "Capture Artwork Here…"), image: UIImage(systemName: "crop")) { _ in
-                    onCaptureArtwork(normalized)
+            var sections: [UIMenuElement] = []
+            if !overlayItems.isEmpty {
+                let actions = overlayItems.map { item in
+                    UIAction(
+                        title: item.title,
+                        image: item.systemImage.flatMap { UIImage(systemName: $0) },
+                        state: item.isOn == true ? .on : .off
+                    ) { _ in item.action() }
                 }
-            ])
+                sections.append(UIMenu(options: .displayInline, children: actions))
+            }
+            if let capture {
+                sections.append(UIMenu(options: .displayInline, children: [
+                    UIAction(title: String(localized: "Capture Artwork Here…"), image: UIImage(systemName: "crop")) { _ in
+                        capture(normalized)
+                    }
+                ]))
+            }
+            return UIMenu(children: sections)
         }
     }
 
@@ -844,11 +1389,19 @@ final class IOSZoomableScrollView: UIScrollView, UIScrollViewDelegate, UIContext
         imageView.image = uiImage
         imageView.frame = CGRect(origin: .zero, size: uiImage.size)
         contentSize = uiImage.size
+        warpPresenter.refresh(on: imageView.layer, yRunsUp: false) // Perspective: another size of picture.
 
         pendingFitReset = true
         setNeedsLayout()
         fitToViewportIfNeeded() // fit immediately if we already have a viewport — no flash
         centerContent()
+        reportViewport()
+    }
+
+    // MARK: Perspective (see PictureWarpPresenter)
+
+    func showWarp(_ warp: PictureWarp, animated: Bool) {
+        warpPresenter.show(warp, on: imageView.layer, yRunsUp: false, animated: animated)
     }
 
     // MARK: Rotation animation (see PageTurnAnimator)
@@ -879,6 +1432,7 @@ final class IOSZoomableScrollView: UIScrollView, UIScrollViewDelegate, UIContext
         super.layoutSubviews()
         fitToViewportIfNeeded()
         centerContent()
+        reportViewport()
     }
 
     /// Same invariant as macOS: at fit → stay at fit through resizes; zoomed in →
@@ -916,10 +1470,12 @@ final class IOSZoomableScrollView: UIScrollView, UIScrollViewDelegate, UIContext
         let visible = bounds.inset(by: baseInsets)
         let extraX = max(0, (visible.width - contentSize.width) / 2)
         let extraY = max(0, (visible.height - contentSize.height) / 2)
+        // Overlay: room to scroll the picture's bottom edge up to the top of whatever covers the bottom of the view (`obscuredBottom`). Where the picture rests is not changed by it.
+        let room = max(0, obscuredBottom - baseInsets.bottom - extraY)
         let newInset = UIEdgeInsets(
             top: baseInsets.top + extraY,
             left: baseInsets.left + extraX,
-            bottom: baseInsets.bottom + extraY,
+            bottom: baseInsets.bottom + extraY + room,
             right: baseInsets.right + extraX
         )
         if contentInset != newInset {
@@ -930,15 +1486,26 @@ final class IOSZoomableScrollView: UIScrollView, UIScrollViewDelegate, UIContext
     // MARK: Zoom Commands
 
     func zoomIn() {
-        setZoomScale(min(zoomScale * 1.25, maximumZoomScale), animated: true)
+        animateZoom(to: min(zoomScale * 1.25, maximumZoomScale))
     }
 
     func zoomOut() {
-        setZoomScale(max(zoomScale * 0.8, minimumZoomScale), animated: true)
+        animateZoom(to: max(zoomScale * 0.8, minimumZoomScale))
     }
 
     func zoomToFit() {
-        setZoomScale(minimumZoomScale, animated: true)
+        animateZoom(to: minimumZoomScale)
+    }
+
+    private func animateZoom(to scale: CGFloat) {
+        guard abs(scale - zoomScale) > 0.0001 else { return }
+        // Overlay: the geometry reported until the zoom ends is where the picture is going. (`scrollViewDidEndZooming` clears this; the timer is for a zoom that ends without it.)
+        isAnimatingZoom = true
+        setZoomScale(scale, animated: true)
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(500))
+            self?.isAnimatingZoom = false
+        }
     }
 
     // MARK: Gestures
@@ -974,7 +1541,9 @@ final class IOSZoomableScrollView: UIScrollView, UIScrollViewDelegate, UIContext
     }
 
     func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+        isAnimatingZoom = false
         reportZoomState()
+        reportViewport()
     }
 
     // MARK: Zoom Reporting
@@ -982,6 +1551,140 @@ final class IOSZoomableScrollView: UIScrollView, UIScrollViewDelegate, UIContext
     private func reportZoomState() {
         guard lastFitScale > 0 else { return }
         zoomController?.reportZoomLevel(zoomScale / lastFitScale)
+    }
+
+    // MARK: Overlay: where the picture is
+
+    private func reportViewport() {
+        guard let viewport else { return }
+        // The image view's frame is in content coordinates; the scroll view's bounds begin at the content offset.
+        let picture = imageView.image == nil ? .zero : imageView.frame.offsetBy(dx: -bounds.minX, dy: -bounds.minY)
+        viewport.report(
+            pictureFrame: picture,
+            visibleFrame: CGRect(origin: .zero, size: bounds.size).inset(by: freeInsets),
+            animation: isAnimatingZoom ? .easeInOut(duration: 0.3) : nil
+        )
+    }
+
+    // MARK: Overlay: scrolling a part of the picture into view
+
+    func revealPictureRect(_ normalized: CGRect, animated: Bool) {
+        let size = imageView.bounds.size
+        guard imageView.image != nil, size.width > 0, size.height > 0 else { return }
+        // The rectangle in the image view's own coordinates (the bitmap's pixels), then in the scroll view's — whose bounds begin at the content offset.
+        let inImage = CGRect(x: normalized.minX * size.width, y: normalized.minY * size.height, width: normalized.width * size.width, height: normalized.height * size.height)
+        let target = imageView.convert(inImage, to: self)
+        let visible = bounds.inset(by: freeInsets)
+        guard visible.width > 0, visible.height > 0 else { return }
+
+        var offset = contentOffset
+        offset.x += ViewerReveal.shift(of: target.minX...target.maxX, into: visible.minX...visible.maxX, resting: 0.5)
+        offset.y += ViewerReveal.shift(of: target.minY...target.maxY, into: visible.minY...visible.maxY, resting: ViewerReveal.restingHeight)
+        // No further than the picture can be scrolled.
+        let minX = -contentInset.left, maxX = max(minX, contentSize.width + contentInset.right - bounds.width)
+        let minY = -contentInset.top, maxY = max(minY, contentSize.height + contentInset.bottom - bounds.height)
+        offset.x = min(max(offset.x, minX), maxX)
+        offset.y = min(max(offset.y, minY), maxY)
+        guard abs(offset.x - contentOffset.x) > 0.5 || abs(offset.y - contentOffset.y) > 0.5 else { return }
+
+        guard animated, window != nil else {
+            contentOffset = offset
+            return
+        }
+        // What is drawn over the picture is told where it is going, and goes along (as for a zoom command).
+        isAnimatingZoom = true
+        UIView.animate(withDuration: 0.3, delay: 0, options: [.curveEaseInOut, .allowUserInteraction, .beginFromCurrentState]) {
+            self.contentOffset = offset
+            self.layoutIfNeeded()
+        } completion: { _ in
+            self.isAnimatingZoom = false
+        }
+    }
+
+    // MARK: Overlay: the pointer
+
+    private func pointerResponderDidChange() {
+        let isActive = pointerResponder != nil
+        // A tap is the overlay's only where it claims taps; where it doesn't, double-tap-to-zoom stays.
+        let takesTaps = pointerResponder?.pointerClaims.contains(.taps) == true
+        overlayTapRecognizer.isEnabled = takesTaps
+        overlayDragRecognizer.isEnabled = isActive
+        overlayHoverRecognizer.isEnabled = isActive
+        doubleTapRecognizer.isEnabled = !takesTaps
+    }
+
+    private func pointerLocation(of gesture: UIGestureRecognizer) -> ViewerPointerLocation? {
+        pointerLocation(atImagePoint: gesture.location(in: imageView))
+    }
+
+    /// A point in the image view's own coordinates — which are the bitmap's pixels; the zoom is its transform — as a place on the picture.
+    private func pointerLocation(atImagePoint point: CGPoint) -> ViewerPointerLocation? {
+        let size = imageView.bounds.size
+        guard imageView.image != nil, size.width > 0, size.height > 0 else { return nil }
+        // The scroll view's bounds begin at the content offset.
+        let inView = imageView.convert(point, to: self)
+        return ViewerPointerLocation(
+            point: CGPoint(x: point.x / size.width, y: point.y / size.height),
+            pictureSize: CGSize(width: size.width * zoomScale, height: size.height * zoomScale),
+            viewPoint: CGPoint(x: inView.x - bounds.minX, y: inView.y - bounds.minY),
+            visibleFrame: CGRect(origin: .zero, size: bounds.size).inset(by: freeInsets)
+        )
+    }
+
+    /// Where the drag's finger came down, as a place on the picture.
+    private var overlayDragStart: ViewerPointerLocation? {
+        overlayDragRecognizer.touchDownLocation.flatMap { pointerLocation(atImagePoint: imageView.convert($0, from: nil)) }
+    }
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === overlayDragRecognizer else { return super.gestureRecognizerShouldBegin(gestureRecognizer) }
+        // A drag scrolls the page unless the overlay has something of its own where it began.
+        guard let pointerResponder, let location = overlayDragStart ?? pointerLocation(of: gestureRecognizer) else { return false }
+        return pointerResponder.pointerDragReplacesScrolling(at: location)
+    }
+
+    @objc private func handleOverlayTap(_ gesture: UITapGestureRecognizer) {
+        guard let pointerResponder, let location = pointerLocation(of: gesture) else { return }
+        pointerResponder.pointerTapped(at: location)
+    }
+
+    @objc private func handleOverlayDrag(_ gesture: UIPanGestureRecognizer) {
+        guard let pointerResponder else { return }
+        switch gesture.state {
+        case .began:
+            guard let current = pointerLocation(of: gesture) else { return }
+            // Recognized a few points into the drag: it began where the finger came down — the place that was asked about.
+            pointerResponder.pointerDragBegan(at: overlayDragStart ?? current)
+            pointerResponder.pointerDragMoved(to: current)
+        case .changed:
+            if let current = pointerLocation(of: gesture) { pointerResponder.pointerDragMoved(to: current) }
+        case .ended, .cancelled, .failed:
+            pointerResponder.pointerDragEnded()
+        default:
+            break
+        }
+    }
+
+    /// The end of hovering isn't passed on: it is what moving onto a control drawn over the picture looks like, too (see `ViewerPointerResponder`).
+    @objc private func handleOverlayHover(_ gesture: UIHoverGestureRecognizer) {
+        guard let pointerResponder, gesture.state == .began || gesture.state == .changed else { return }
+        pointerResponder.pointerMoved(to: pointerLocation(of: gesture))
+    }
+}
+
+/// A one-finger drag that remembers where the finger came down. A pan is recognized a few points into the drag, and by then `location(in:)` is there — a drag begun just inside something would seem to have begun outside it.
+private final class OverlayDragRecognizer: UIPanGestureRecognizer {
+    /// In the window's coordinates.
+    private(set) var touchDownLocation: CGPoint?
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        if touchDownLocation == nil { touchDownLocation = touches.first?.location(in: nil) }
+        super.touchesBegan(touches, with: event)
+    }
+
+    override func reset() {
+        super.reset()
+        touchDownLocation = nil
     }
 }
 

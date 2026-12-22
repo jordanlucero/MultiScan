@@ -9,6 +9,7 @@
 //  | System model | Which model this machine has, its context window, what it can do, and what a scan costs it as a picture |
 //  | Automatic title | `ProjectTitleSuggester.titleAnswer` on a sample dossier: the prompt, the model's title and confidence, whether it would be used |
 //  | Name suggestions | `ProjectTitleSuggester.titleSuggestions` on the same dossier, as the rename field gets them |
+//  | Chapter names | `ChapterTitleSuggester.titleSuggestions` on a sample chapter opening, as the chapter's title field in the page list gets them |
 //  | Page pictures | *On trial — goes with `PageImagePlanner.swift`.* The planner on a synthetic page: Vision's layout, the regions, the pictures the model would be sent and what they cost |
 //  | Read a page | The Quality engine end to end on a synthetic page — answer, tokens, and how many words came back wrong; one line switches between the scan as it is and prepared pictures |
 //  | Free prompt | A bare `LanguageModelSession`, for trying a prompt or an option on its own |
@@ -109,6 +110,36 @@ import Playgrounds
     }
 
     IntelligenceSamples.shown(prompt, names, secondsToFirstName, seconds, sparseNames)
+}
+
+#Playground("Chapter names") {
+    let request = IntelligenceSamples.edited(ProjectTitleSuggester.Request.current(for: .chapterSuggestions)) { request in
+        // request.options.sampling = .topK
+        // request.instructions = "…"
+    }
+
+    // A chapter opening with its running header found (what Smart Cleanup's analysis contributes), then the same pages without it: a chapter marked before the rest of the book has anything in common.
+    let dossier = IntelligenceSamples.chapterDossier
+    let prompt = ChapterTitleSuggester.prompt(for: dossier, instruction: "\n" + request.closingInstruction)
+    let promptTokens = try await SystemLanguageModel.default.tokenCount(for: Instructions(prompt))
+
+    func names(for dossier: ChapterTitleSuggester.Dossier) async -> [String] {
+        let evidence = ChapterTitleSuggester.Evidence(
+            dossier: dossier, chapterPages: 31...48, endsAtNextChapter: false,
+            cacheData: nil, fingerprints: [:], excludedNames: ["Chapter 3", "The Wind in the Willows"] + dossier.otherChapterTitles
+        )
+        var names: [String] = []
+        for await name in ChapterTitleSuggester.titleSuggestions(from: evidence, request: request) { names.append(name) }
+        return names
+    }
+    let started = ContinuousClock.now
+    let withRunningHeader = await names(for: dossier)
+    let seconds = (ContinuousClock.now - started) / .seconds(1)
+
+    let bare = IntelligenceSamples.edited(dossier) { $0.chapterHeaders = []; $0.visionTitles = [] }
+    let fromThePagesAlone = await names(for: bare)
+
+    IntelligenceSamples.shown(prompt, promptTokens, withRunningHeader, seconds, fromThePagesAlone)
 }
 
 // MARK: - Reading a page
@@ -220,6 +251,28 @@ nonisolated enum IntelligenceSamples {
         chapterTitles: ["The River Bank", "The Open Road", "The Wild Wood"],
         fileNameHint: "Scan 0001.jpg",
         pageCount: 212
+    )
+
+    /// The third chapter of the same book, as the page list's title field would gather it: the page the chapter opens on, the top of the next, and what Smart Cleanup's analysis found repeated.
+    static let chapterDossier = ChapterTitleSuggester.Dossier(
+        chapterNumber: 3,
+        documentName: "The Wind in the Willows",
+        documentPageCount: 212,
+        openingPageText: """
+            III
+            THE WILD WOOD
+            THE Mole had long wanted to make the acquaintance of the Badger. He seemed, by all accounts, to be such an important personage and, though rarely visible, to make his unseen influence felt by everybody about the place.
+            But whenever the Mole mentioned his wish to the Water Rat he always found himself put off. "It's all right," the Rat would say. "Badger'll turn up some day or other—he's always turning up—and then I'll introduce you."
+            """,
+        followingPageText: """
+            THE WILD WOOD
+            "Couldn't you ask him here—dinner or something?" said the Mole.
+            "He wouldn't come," replied the Rat simply. "Badger hates Society, and invitations, and dinner, and all that sort of thing."
+            """,
+        visionTitles: ["THE WILD WOOD"],
+        chapterHeaders: ["The Wild Wood"],
+        documentHeaders: ["The Wind in the Willows"],
+        otherChapterTitles: ["The River Bank", "The Open Road"]
     )
 
     /// One page with nothing that is clearly a title.

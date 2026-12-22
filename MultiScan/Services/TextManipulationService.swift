@@ -71,7 +71,8 @@ nonisolated enum TextManipulationService {
         let headerText: String
         let displayText: String
         let pageRange: ClosedRange<Int>
-        let affectedPages: [Int]  // actual pages with this header (subset of range for alternating headers)
+        /// The pages that really have this header, which in a book with alternating headers is only some of the range. Removing it goes by this list, never by `pageRange`, or it would edit pages that merely lie in between.
+        let affectedPages: [Int]
     }
 
     /// A group of consecutive integers detected across adjacent project pages
@@ -580,6 +581,7 @@ nonisolated enum TextManipulationService {
 
             var runStart = 0
             for i in 1...sorted.count {
+                // Up to five pages apart is still one run: books alternate their headers (the chapter's number on the left, its title on the right), and here and there a page has none or it was misread.
                 let isNearContiguous = i < sorted.count &&
                     sorted[i].pageNumber <= sorted[i - 1].pageNumber + 5
 
@@ -745,7 +747,7 @@ nonisolated enum TextManipulationService {
             options.append(.removePageNumber(detection: detection))
         }
 
-        // Per-page and per-range section header removal (no document-wide option)
+        // Per-page and per-range section header removal (no document-wide option: there was one, and it took out too much that wasn't a header.)
         let relevantHeaders = result.sectionHeaders.filter { $0.pageRange.contains(pageNumber) }
         for header in relevantHeaders {
             options.append(.removeSectionHeaderFromPage(header: header, pageNumber: pageNumber))

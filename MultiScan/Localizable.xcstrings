@@ -4950,38 +4950,12 @@
         }
       }
     },
-    "Remove %@ from this page" : {
-      "localizations" : {
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Eliminar %@ de esta página"
-          }
-        }
-      }
-    },
     "Remove Chapter Mark" : {
       "localizations" : {
         "es-419" : {
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Eliminar marca de capítulo"
-          }
-        }
-      }
-    },
-    "Remove consecutive page numbers from pages %lld–%lld" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "Remove consecutive page numbers from pages %1$lld–%2$lld"
-          }
-        },
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Eliminar los números de página consecutivos de las páginas %1$lld–%2$lld"
           }
         }
       }
@@ -5026,16 +5000,6 @@
         }
       }
     },
-    "Remove Numbers" : {
-      "localizations" : {
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Eliminar números"
-          }
-        }
-      }
-    },
     "Remove Page Number" : {
       "localizations" : {
         "es-419" : {
@@ -5046,12 +5010,12 @@
         }
       }
     },
-    "Remove page number (%lld) from this page" : {
+    "Remove page number (%@) from this page" : {
       "localizations" : {
         "es-419" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Eliminar el número de página (%lld) de esta página"
+            "value" : "Eliminar el número de página (%@) de esta página"
           }
         }
       }

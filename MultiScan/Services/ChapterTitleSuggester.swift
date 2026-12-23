@@ -8,7 +8,7 @@
 //  A chapter's name is printed where the chapter begins, and usually again at the top of the pages that follow. So the dossier is:
 //  - **the text of the page the chapter starts on** and **the top of the page after it** — the heading itself, and the first running header;
 //  - the lines Vision marked as titles on those two pages;
-//  - **what Smart Cleanup found**: lines that repeat across pages (`TextManipulationService.analyzeForSmartCleanup`, the same analysis the Smart Cleanup pane runs). The ones that begin with this chapter are its running header — the strongest candidate there is; the ones that run through the rest of the document as well are the document's title, and are given as what the chapter is *not* called;
+//  - **what Smart Cleanup found**: lines that repeat across pages (`DocumentStructure`, the same analysis the Smart Cleanup pane runs). The ones that begin with this chapter are its running header — the strongest candidate there is; the ones that run through the rest of the document as well are the document's title, and are given as what the chapter is *not* called;
 //  - the project's name and the other chapters' titles, also as what not to answer.
 //
 //  ## How it is asked
@@ -137,23 +137,27 @@ nonisolated enum ChapterTitleSuggester {
     /// Sorts what Smart Cleanup found into the chapter's running headers and the document's. A line counts for the chapter when it is first seen within `headerSearchDepth` pages of the chapter's start and nowhere outside the chapter; it is the document's when it also appears before the chapter, after it (when the chapter's end is known), or over more than half the document. Lines that never appear on the chapter's pages say nothing and are left out.
     ///
     /// **Of the chapter's candidates only the earliest counts, with any that begin on the same page or the next** (a number on left pages, a title on right ones). While chapters are being marked front to back the chapter has no known end, and the next line to start repeating is the *next* chapter's header — it was offered as a name for this one (seen in the simulator).
+    ///
+    /// Better than any of that is a text whose own title stands on the page the chapter opens with (`RunningText.openingPages`): that is the chapter's name, in print, and it comes first.
     static func runningHeaders(
-        in detections: [TextManipulationService.SectionHeaderDetection],
+        in texts: [RunningText],
         chapterPages: ClosedRange<Int>,
         endsAtNextChapter: Bool,
         documentPageCount: Int
     ) -> (chapter: [String], document: [String]) {
         var chapter: [(first: Int, text: String)] = []
         var document: [(count: Int, text: String)] = []
-        for detection in detections {
-            let text = ChapterDetector.cleanedTitle(detection.displayText)
-            guard text.count >= 3, let first = detection.affectedPages.filter(chapterPages.contains).min() else { continue }
-            let appearsBefore = detection.affectedPages.contains { $0 < chapterPages.lowerBound }
-            let appearsAfter = endsAtNextChapter && detection.affectedPages.contains { $0 > chapterPages.upperBound }
-            let span = (detection.affectedPages.max() ?? first) - (detection.affectedPages.min() ?? first) + 1
+        for running in texts {
+            let text = ChapterDetector.cleanedTitle(running.title)
+            // Where it stands as a title counts like the pages it runs on.
+            let pages = running.openingPages + running.pages
+            guard running.isName, text.count >= 3, let first = pages.filter(chapterPages.contains).min() else { continue }
+            let appearsBefore = pages.contains { $0 < chapterPages.lowerBound }
+            let appearsAfter = endsAtNextChapter && pages.contains { $0 > chapterPages.upperBound }
+            let span = (pages.max() ?? first) - (pages.min() ?? first) + 1
             let isWidespread = documentPageCount >= 10 && span * 2 > documentPageCount
             if appearsBefore || appearsAfter || isWidespread {
-                document.append((detection.affectedPages.count, text))
+                document.append((running.pages.count, text))
             } else if first <= chapterPages.lowerBound + headerSearchDepth {
                 chapter.append((first, text))
             }
@@ -174,11 +178,9 @@ nonisolated enum ChapterTitleSuggester {
     static func completedDossier(from evidence: Evidence) async -> Dossier {
         var dossier = evidence.dossier
         if let data = evidence.cacheData,
-           let cache = TextExportCacheService.decodeCache(from: data),
-           TextExportCacheService.isFresh(cache, against: evidence.fingerprints) {
-            let analysis = TextManipulationService.analyzeForSmartCleanup(cache: cache)
+           let structure = await DocumentStructure.analysis(ofCache: data, fingerprints: evidence.fingerprints) {
             let headers = runningHeaders(
-                in: analysis.sectionHeaders,
+                in: structure.runningTexts,
                 chapterPages: evidence.chapterPages,
                 endsAtNextChapter: evidence.endsAtNextChapter,
                 documentPageCount: dossier.documentPageCount

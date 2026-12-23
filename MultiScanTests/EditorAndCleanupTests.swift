@@ -14,68 +14,48 @@ import Testing
 struct SmartCleanupRemovalTests {
     let container = Fixtures.container()
 
-    private func removing(_ number: String, from text: String, scope: TextManipulationService.PageNumberScope) -> String {
-        let mutable = NSMutableAttributedString(string: text)
-        TextManipulationService.removePageNumberToken(number, in: mutable, scope: scope)
+    /// `current` without what was found at `piece` on a line of `analyzed`, an earlier version of the same page.
+    private func removing(_ piece: String, onLine line: Int, of analyzed: String, from current: String? = nil) -> String {
+        let mutable = NSMutableAttributedString(string: current ?? analyzed)
+        TextManipulationService.remove([Fixtures.furniture(piece, onLine: line, of: analyzed)], from: mutable)
         return mutable.string
     }
 
-    @Test func aPageNumberOnTheLastLineIsRemovedThereAndNotFromTheBody() {
-        let page = "There were 42 soldiers in the square.\nMore prose here.\n42"
-        #expect(removing("42", from: page, scope: .lastLine) == "There were 42 soldiers in the square.\nMore prose here.")
-
-        // The mirror image: a number at the top, the same number further down.
-        let top = "17\nHe was 17 that summer.\nThe end."
-        #expect(removing("17", from: top, scope: .firstLine) == "He was 17 that summer.\nThe end.")
-
-        // A number from the middle of the page is looked for in the middle only.
-        let middle = "Chapter 349\nprose\n349\nmore prose\nPage 349"
-        #expect(removing("349", from: middle, scope: .interior) == "Chapter 349\nprose\nmore prose\nPage 349")
-
-        // Not on the line it was detected on: nothing is touched.
-        #expect(removing("42", from: "There were 42 soldiers.\nThe end.", scope: .lastLine) == "There were 42 soldiers.\nThe end.")
+    @Test func aPageNumberIsRemovedWhereItWasFoundAndNotFromTheBody() {
+        #expect(removing("42", onLine: 2, of: "There were 42 soldiers in the square.\nMore prose here.\n42") == "There were 42 soldiers in the square.\nMore prose here.")
+        #expect(removing("17", onLine: 0, of: "17\nHe was 17 that summer.\nThe end.") == "He was 17 that summer.\nThe end.")
+        #expect(removing("349", onLine: 2, of: "Chapter 349\nprose\n349\nmore prose\nPage 349") == "Chapter 349\nprose\nmore prose\nPage 349")
     }
 
-    @Test func aLineThatIsAPageNumberGoesWhole() throws {
-        for line in ["Page 42", "p. 42", "- 42 -", "42", "PAGE 42."] {
-            let detection = try #require(TextManipulationService.detectPageNumber(in: line, position: .lastLine, pageNumber: 1))
-            #expect(removing(detection.numberText, from: "Body text\n" + line, scope: .lastLine) == "Body text", "\(line)")
-            #expect(removing(detection.numberText, from: line + "\nBody text", scope: .firstLine) == "Body text", "\(line)")
-        }
-        // A number sharing its line with a header leaves the header.
-        #expect(removing("42", from: "Chapter 1    42\nBody", scope: .firstLine) == "Chapter 1\nBody")
-        #expect(removing("42", from: "42 Chapter 1\nBody", scope: .firstLine) == "Chapter 1\nBody")
+    /// Between the analysis and the edit the page can have been worked on. What was found is found again where it has moved to — and if it isn't there the way it was, nothing is touched.
+    @Test func aPageThatHasChangedSinceKeepsEverythingElse() {
+        let analyzed = "THE GREAT BOOK 42\nThere were 42 soldiers in the square.\nMore prose here.\n42"
+        // Something typed in between: the number at the foot is still the one at the foot.
+        #expect(removing("42", onLine: 3, of: analyzed, from: "THE GREAT BOOK 42\nA new paragraph.\nThere were 42 soldiers in the square.\nMore prose here.\n42") == "THE GREAT BOOK 42\nA new paragraph.\nThere were 42 soldiers in the square.\nMore prose here.")
+        #expect(removing("42", onLine: 0, of: analyzed, from: "Inserted above.\n" + analyzed) == "Inserted above.\nTHE GREAT BOOK\nThere were 42 soldiers in the square.\nMore prose here.\n42")
+        // Already gone, or corrected: the 42 in the text is not it.
+        let gone = "THE GREAT BOOK 42\nThere were 42 soldiers in the square.\nMore prose here."
+        #expect(removing("42", onLine: 3, of: analyzed, from: gone) == gone)
+        let corrected = "THE GREAT BOOK 43\nThere were 42 soldiers in the square."
+        #expect(removing("42", onLine: 0, of: analyzed, from: corrected) == corrected)
+        #expect(removing("THE GREAT BOOK", onLine: 0, of: analyzed, from: "THE GRAND BOOK 42\nBody") == "THE GRAND BOOK 42\nBody")
     }
 
-    @Test func blankAndIllustrationOnlyLinesDoNotCountAsTheLastLine() {
-        // The analysis reads text with attachment placeholders stripped, so a trailing illustration isn't "the last line" to it either.
-        let page = "Body text\n42\n\u{FFFC}\n\n"
-        #expect(removing("42", from: page, scope: .lastLine) == "Body text\n\u{FFFC}\n\n")
-    }
-
-    @Test func removalCountsWindowsLineEndingsCorrectly() {
-        let header = NSMutableAttributedString(string: "First line\r\nSecond line\r\nRUNNING HEADER\r\nBody stays")
-        TextManipulationService.removeLine(matching: "running header", in: header, stripNumbers: true)
-        #expect(header.string == "First line\r\nSecond line\r\nBody stays")
-
-        let last = NSMutableAttributedString(string: "Body\r\nfooter")
-        TextManipulationService.removeLine(matching: "footer", in: last)
-        #expect(last.string == "Body")
-
-        #expect(removing("42", from: "First\r\nSecond\r\n42", scope: .lastLine) == "First\r\nSecond")
-        #expect(removing("42", from: "42\r\nFirst\r\nSecond", scope: .firstLine) == "First\r\nSecond")
+    /// The analysis reads a page's plain text, which has no placeholders for illustrations; the text an edit is made in does.
+    @Test func illustrationsStayWhereTheyAre() {
+        let analyzed = "Body text\n42\n"
+        #expect(removing("42", onLine: 1, of: analyzed, from: "\u{FFFC}\nBody text\n42\n\u{FFFC}\n") == "\u{FFFC}\nBody text\n\u{FFFC}\n")
+        // Put beside the number: the number goes, the line stays for the illustration.
+        #expect(removing("42", onLine: 1, of: analyzed, from: "Body text\n42 \u{FFFC}\n") == "Body text\n\u{FFFC}\n")
     }
 
     @Test func removingEveryPageNumberLeavesTheSameNumbersInTheTextAlone() async throws {
         // Each page mentions its own number in its first line and carries it again, as the page number, on its last.
-        let bodies = (1...4).map { "It took \($0) days to get there.\nNothing else happened on the way." }
+        let bodies = (1...4).map { "It took \($0) days to get there.\n\(Fixtures.prose($0, sentences: 1)[0])" }
         let document = Fixtures.makeProject(texts: zip(bodies, 1...4).map { "\($0)\n\($1)" }, in: container.mainContext)
 
         let cache = try #require(TextExportCacheService.loadFreshCache(from: document))
-        let analysis = TextManipulationService.analyzeForSmartCleanup(cache: cache)
-        let option = try #require(TextManipulationService.buildOptions(from: analysis, forPageNumber: 1).first {
-            if case .removeAllPageNumbers = $0 { return true } else { return false }
-        })
+        let option = try #require(SmartCleanupOption.options(from: DocumentStructure.analyze(cache), forPage: 1).first { $0.id == "numbers" })
 
         SmartCleanupModel(document: document).apply(option, currentPageNumber: nil, liveController: nil)
         #expect(Fixtures.sortedPages(of: document).map(\.plainText) == bodies)

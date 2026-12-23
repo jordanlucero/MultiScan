@@ -86,6 +86,9 @@ struct ReviewView: View {
     @State private var showArtworkCapture = false   // menu-bar trigger; starts (or ends) capturing artwork on the current page
     @State private var showDigest = false
     @State private var showPageNumbering = false
+    #if DEBUG
+    @State private var showFootnotes = false        // View ▸ Footnotes on This Page
+    #endif
 
     /// Smart Separate after import (one page or the whole project).
     @State private var smartSeparate = SmartSeparateModel()
@@ -178,6 +181,9 @@ struct ReviewView: View {
             .focusedSceneValue(\.showArtworkCapture, $showArtworkCapture)
             .focusedSceneValue(\.showDigest, $showDigest)
             .focusedSceneValue(\.showPageNumbering, $showPageNumbering)
+            #if DEBUG
+            .focusedSceneValue(\.showFootnotes, $showFootnotes)
+            #endif
             .focusedSceneValue(\.pageActions, pageActions)
             #if os(iOS)
             .focusedSceneValue(\.showProgress, $showProgress)
@@ -246,6 +252,11 @@ struct ReviewView: View {
             .modifier(DigestPresentation(isPresented: $showDigest, isCompact: isCompact, onDismiss: restoreTextSheet) {
                 DigestView(document: document)
             })
+            #if DEBUG
+            .sheet(isPresented: $showFootnotes, onDismiss: restoreTextSheet) {
+                if let page = navigationState.currentPage { FootnotesDebugView(document: document, page: page) }
+            }
+            #endif
             .fileImporter(
                 isPresented: $showAddFromFiles,
                 allowedContentTypes: [.image, .pdf, .folder],
@@ -300,9 +311,7 @@ struct ReviewView: View {
                 textController?.detach()
                 // The window's undo manager outlives this view and only holds its targets unowned: "Undo Move Page Up" chosen from Home would otherwise reach a navigation state that is gone.
                 navigationState.forgetUndo()
-                navigationState.pageTextWillBeSwapped = nil
-                navigationState.pageTextWasSwapped = nil
-                navigationState.pagesWereRewritten = nil
+                stopFollowingTextReplacements()
                 operationTask?.cancel()
             }
             .onChange(of: navigationState.currentPage) { _, page in
@@ -339,6 +348,11 @@ struct ReviewView: View {
             .onChange(of: showDigest) { _, showing in
                 if showing { textController?.saveNow(); showTextSheet = false }
             }
+            #if DEBUG
+            .onChange(of: showFootnotes) { _, showing in
+                if showing { textController?.saveNow(); showTextSheet = false }
+            }
+            #endif
             .onChange(of: showPageNumbering) { _, showing in
                 if showing { showTextSheet = false }
             }
@@ -410,7 +424,9 @@ struct ReviewView: View {
                 FrontProject.shared.begin(navigationState, isActive: isActive)
             }
             .onAppear {
-                progressPopover.onDetach = { [progressPopover, openWindow] contentFrame in
+                // `weak`: the popover holds this closure, and would hold itself through it.
+                progressPopover.onDetach = { [weak progressPopover, openWindow] contentFrame in
+                    guard let progressPopover else { return }
                     ProgressWindow.takeOver(from: progressPopover, contentFrame: contentFrame, openWindow: openWindow)
                 }
             }
@@ -1025,7 +1041,7 @@ struct ReviewView: View {
         return controller
     }
 
-    /// Undo and redo of a replaced page text (`NavigationState.registerTextReplacement`) chosen with the window in focus swap the stored text behind the editor: it saves first, so what it holds is kept for the way back, and starts over on the page's text afterwards.
+    /// Undo and redo of a replaced page text (`NavigationState.registerTextReplacement`) chosen with the window in focus swap the stored text behind the editor: it saves first, so what it holds is kept for the way back, and starts over on the page's text afterwards. The same goes for the pages Smart Separate splits. `stopFollowingTextReplacements` takes all of it back.
     private func followTextReplacements() {
         navigationState.pageTextWillBeSwapped = { page in
             if textController?.page === page { textController?.saveNow() }
@@ -1039,6 +1055,25 @@ struct ReviewView: View {
             guard let editing = textController?.page, pages.contains(where: { $0 === editing }) else { return }
             reloadTextController(discardingEdits: true)
         }
+        // Smart Separate split a page.
+        smartSeparate.onPageSeparated = { separatedID in
+            // A page was inserted: every later page has a new number. Stay on the page that was on screen.
+            navigationState.refreshPageOrder()
+            navigationState.reselectPage(withID: pageBeforeSeparation)
+            if separatedID == pageBeforeSeparation {
+                reloadTextController(discardingEdits: true)
+            }
+        }
+    }
+
+    /// Undoes `followTextReplacements` when the project closes.
+    ///
+    /// ⚠️ Such a closure holds this whole view, and this view the object the closure is stored in. Every closure that `followTextReplacements` hands out has to be taken back here, or the project stays in memory for good.
+    private func stopFollowingTextReplacements() {
+        navigationState.pageTextWillBeSwapped = nil
+        navigationState.pageTextWasSwapped = nil
+        navigationState.pagesWereRewritten = nil
+        smartSeparate.onPageSeparated = nil
     }
 
     /// Opens the export panel on the whole project. With pages selected, the panel offers them as well.
@@ -1075,6 +1110,9 @@ struct ReviewView: View {
         let isShowingProgress = showProgress
         #else
         let isShowingProgress = false
+        #endif
+        #if DEBUG
+        if showFootnotes { return true }
         #endif
         return showPageGrid || showExportPanel || showDigest || showPageNumbering || smartSeparate.isPresented
             || originalScanPage != nil || isShowingDialog || isShowingProgress
@@ -1115,14 +1153,6 @@ struct ReviewView: View {
         // The stored text is what gets replaced; make sure it is current first.
         textController?.saveNow()
         pageBeforeSeparation = navigationState.currentPage?.persistentModelID
-        smartSeparate.onPageSeparated = { separatedID in
-            // A page was inserted: every later page has a new number. Stay on the page that was on screen.
-            navigationState.refreshPageOrder()
-            navigationState.reselectPage(withID: pageBeforeSeparation)
-            if separatedID == pageBeforeSeparation {
-                reloadTextController(discardingEdits: true)
-            }
-        }
         smartSeparate.begin(scope, in: document)
     }
 
@@ -1352,7 +1382,7 @@ struct ReviewView: View {
     }
 
     /// Applies a cleanup option through the live editor where possible, so current-page edits land on its undo stack. Batch edits that rewrite the current page behind the editor's back report back, and the controller is rebuilt on the fresh text.
-    private func applyCleanupOption(_ option: TextManipulationService.CleanupOption) {
+    private func applyCleanupOption(_ option: SmartCleanupOption) {
         let needsReload = cleanup.apply(
             option,
             currentPageNumber: navigationState.currentPageNumber,

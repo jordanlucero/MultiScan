@@ -8,7 +8,7 @@
 //  The model never sees whole pages (the on-device context window is 4096 tokens and OCR output is noisy). Instead MultiScan assembles a short *dossier* of the strings most likely to be the title, then asks the model to pick/compose one:
 //  - the first non-empty lines of the first two pages (title pages, half-titles) and of the last page (colophons often restate the title);
 //  - Vision's `title` detections on the first three pages;
-//  - lines that repeat across many pages — running headers, found by the same analysis Smart Cleanup uses (`detectSectionHeaders`); a book's own title typically alternates with chapter titles in the header;
+//  - lines that repeat across many pages — running headers, found by the same analysis Smart Cleanup uses (`DocumentStructure`); a book's own title typically alternates with chapter titles in the header;
 //  - chapter starts already detected (`Page.sectionTitle`), as negative examples: those are chapters, not the book;
 //  - the folder/file name hint, if any.
 //  Guided generation (`@Generable`) returns a `title` plus a confidence; low confidence or an empty answer leaves the default name in place.
@@ -100,9 +100,8 @@ nonisolated enum ProjectTitleSuggester {
     static func completedDossier(from evidence: Evidence) async -> Dossier {
         var dossier = evidence.dossier
         if let data = evidence.cacheData,
-           let cache = TextExportCacheService.decodeCache(from: data),
-           TextExportCacheService.isFresh(cache, against: evidence.fingerprints) {
-            dossier.repeatedHeaders = repeatedHeaders(in: cache, pageCount: dossier.pageCount)
+           let structure = await DocumentStructure.analysis(ofCache: data, fingerprints: evidence.fingerprints) {
+            dossier.repeatedHeaders = repeatedHeaders(in: structure)
         }
         return dossier
     }
@@ -113,12 +112,12 @@ nonisolated enum ProjectTitleSuggester {
         await completedDossier(from: evidence(for: document))
     }
 
-    /// Lines that recur across pages, most widespread first — the running-header candidates.
-    static func repeatedHeaders(in cache: TextExportCache, pageCount: Int, limit: Int = 6) -> [String] {
-        let analysis = TextManipulationService.analyzeForSmartCleanup(cache: cache)
-        return analysis.sectionHeaders
-            .sorted { $0.affectedPages.count > $1.affectedPages.count }
-            .map { ChapterDetector.cleanedTitle($0.displayText) }
+    /// The texts that run along the pages, most widespread first — the running-header candidates. What is certain to be a header comes before what merely repeats.
+    static func repeatedHeaders(in structure: DocumentStructure, limit: Int = 6) -> [String] {
+        structure.runningTexts
+            .filter(\.isName)
+            .sorted { ($0.isCertain ? 1 : 0, $0.pages.count) > ($1.isCertain ? 1 : 0, $1.pages.count) }
+            .map { ChapterDetector.cleanedTitle($0.title) }
             .filter { $0.count >= 3 }
             .reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
             .prefix(limit)

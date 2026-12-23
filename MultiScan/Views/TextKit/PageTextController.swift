@@ -261,8 +261,7 @@ final class PageTextController {
     func detach() {
         if let textView { snapshot = NSAttributedString(attributedString: textView.contentStorage) }
         saveNow()
-        if CaptureImageStore.shared.actionHandler === self { CaptureImageStore.shared.actionHandler = nil }
-        textView = nil
+        letGo()
     }
 
     /// The text view is being torn down while this controller stays (same page, the panel or sheet showing it is going away): keep what it holds, save it, and let go of it. The representable's `dismantle` calls this; a view that belongs to another controller by now is ignored.
@@ -279,8 +278,15 @@ final class PageTextController {
         saveTask?.cancel()
         saveTask = nil
         hasUnsavedChanges = false
+        letGo()
+    }
+
+    /// The end of this controller: another page, or none, is edited now.
+    private func letGo() {
         if CaptureImageStore.shared.actionHandler === self { CaptureImageStore.shared.actionHandler = nil }
         textView = nil
+        // ⚠️ Not only tidiness. This closure holds the whole `ReviewView`, which holds a controller: this one, or the one of the page before. Left in place, every page someone had opened stayed in memory with its text, and the project too, long after it was closed.
+        onRecaptureRequested = nil
     }
 
     // MARK: - Text Change Handling
@@ -580,20 +586,10 @@ final class PageTextController {
         saveNow()
     }
 
-    /// Removes page numbers from the live content (Smart Cleanup), each from the part of the page it was detected on.
-    func removePageNumberTokens(_ tokens: [TextManipulationService.PageNumberToken], actionName: String) {
+    /// Removes page numbers and headers from the live content (Smart Cleanup). What isn't there any more the way it was found is left alone.
+    func removeFurniture(_ pieces: [PageFurniture], actionName: String) {
         performEdit(actionName: actionName) { text in
-            for token in tokens {
-                TextManipulationService.removePageNumberToken(token, in: text)
-            }
-        }
-        saveNow()
-    }
-
-    /// Removes a matching line from the live content (Smart Cleanup section headers).
-    func removeLine(matching normalizedTarget: String, stripNumbers: Bool, actionName: String) {
-        performEdit(actionName: actionName) { text in
-            TextManipulationService.removeLine(matching: normalizedTarget, in: text, stripNumbers: stripNumbers)
+            TextManipulationService.remove(pieces, from: text)
         }
         saveNow()
     }

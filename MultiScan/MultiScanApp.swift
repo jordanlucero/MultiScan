@@ -33,6 +33,9 @@ extension FocusedValues {
     @Entry var showArtworkCapture: Binding<Bool>?
     @Entry var showDigest: Binding<Bool>?
     @Entry var showPageNumbering: Binding<Bool>?
+    #if DEBUG
+    @Entry var showFootnotes: Binding<Bool>?
+    #endif
     /// iOS only: the Progress popover. (On the Mac progress has a window of its own, which the command opens directly.)
     @Entry var showProgress: Binding<Bool>?
 

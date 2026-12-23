@@ -5,7 +5,7 @@
 //  MultiScan Digest: the project as one continuous, beautifully typeset text — for *reading* what was scanned rather than reviewing it page by page.
 //
 //  ## Compilation
-//  Pages flow into each other. `DigestComposer` joins consecutive pages with a single space when neither side already supplies whitespace (a page ending mid-sentence continues on the next line of the next page); the space exists only in the composed string — nothing is written back to the pages. Chapter titles (`Page.sectionTitle`) become headings; optional faint page markers show where each scan began. Everything comes from the export cache (one read) with the pages' raw text as the fallback, exactly like export.
+//  Pages flow into each other. `DigestComposer` joins consecutive pages with a single space when neither side already supplies whitespace (a page ending mid-sentence continues on the next line of the next page); the space exists only in the composed string — nothing is written back to the pages. **Page numbers and running heads are left out**, or they would stand in the middle of that sentence: "…caught his eye, THE RIVER BANK 7 and as he gazed…". They are found by `DocumentStructure`, in the very text that is about to be typeset, and only what is certain goes (`PageStructure.outsideReadingFlow`). Footnotes stay. Chapter titles (`Page.sectionTitle`) become headings; optional faint page markers show where each scan began. Everything comes from the export cache (one read) with the pages' raw text as the fallback, exactly like export.
 //
 //  ## Typography
 //  `DigestSettings` (UserDefaults-backed, shared across projects) holds the theme (paper/sepia/night/…), font family, size, kerning, and line spacing. The composer re-normalizes every run onto the chosen font — bold/italic traits and heading scale survive via `RichTextArchiver.normalizing(_:to:baseSizeOfExisting:)` — then stamps kerning, paragraph spacing, and the theme's text color. Illustrations render through the same attachment view providers as the editor.
@@ -209,12 +209,23 @@ nonisolated enum DigestComposer {
         let output = NSMutableAttributedString()
         var dummy = false
 
+        // Every page first: what is a header on one of them, the others tell.
+        var texts: [NSMutableAttributedString] = []
+        texts.reserveCapacity(snapshots.count)
+        for (index, snapshot) in snapshots.enumerated() {
+            if index % 50 == 0, Task.isCancelled { return .empty }
+            texts.append(NSMutableAttributedString(attributedString: RichTextArchiver.attributedString(from: snapshot.textData)))
+        }
+        let structure = DocumentStructure.analyze(zip(snapshots, texts).map { DocumentStructure.Source(pageNumber: $0.pageNumber, text: $1.string) })
+        for (page, text) in zip(structure.pages, texts) {
+            TextManipulationService.remove(page.outsideReadingFlow, from: text)
+        }
+
         for (index, snapshot) in snapshots.enumerated() {
             if index % 50 == 0, Task.isCancelled { return .empty }
 
-            let decoded = RichTextArchiver.attributedString(from: snapshot.textData)
             // Illustrations stay as reference attachments (the Digest renders them with the editor's view providers — `keepingCaptureReferences`; without it every one of them became the text "[Illustration]"); tables are resolved.
-            let resolved = TextExporter.resolveAttachments(in: decoded, captures: [], options: digestOptions, baseFont: baseFont, hasImages: &dummy, keepingCaptureReferences: true)
+            let resolved = TextExporter.resolveAttachments(in: texts[index], captures: [], options: digestOptions, baseFont: baseFont, hasImages: &dummy, keepingCaptureReferences: true)
             let page = trimmedEdges(resolved)
 
             if showsChapterHeadings, let title = snapshot.sectionTitle, !title.isEmpty {

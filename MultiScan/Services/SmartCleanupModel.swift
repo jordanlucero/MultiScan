@@ -2,7 +2,12 @@
 //  SmartCleanupModel.swift
 //  MultiScan
 //
-//  Owns Smart Cleanup for one project: the debounced background analysis, the resulting options, and the edits that apply them. `ReviewView` owns one per project and surfaces it in the Smart Cleanup pane (macOS/iPad) or the toolbar's overflow menu (iPhone).
+//  Owns Smart Cleanup for one project: the analysis of its pages (`DocumentStructure`), the suggestions for the page on screen, and the edits that apply them. `ReviewView` owns one per project and surfaces it in the Smart Cleanup pane (macOS/iPad) or the toolbar's overflow menu (iPhone).
+//
+//  ## When it is analyzed
+//  The analysis is of the whole project, so turning a page needs no new one: its suggestions are there at once. It is made when the first page has been looked at for a moment, and again when the pages' text or order have changed. That is told by the pages' fingerprints (`TextExportCacheService.fingerprints(of:)`), checked once the page turning has settled — it is a query, and there is no hurry: a suggestion made from an older text does no harm, because an edit only touches what is still there exactly as it was found (`TextManipulationService.remove(_:from:)`).
+//
+//  Anything else on screen that needs the analysis of the open project can have the same one (`structure()`).
 //
 //  ## Where edits land
 //  The current page may be open in a live `PageTextController`. When it is, its edits go through the controller so they join the editor's undo stack. Every other page is edited model-side, reading from the export cache entry rather than the page's external storage. Batch edits load the cache once, mutate every entry in memory, and save it once.
@@ -11,52 +16,147 @@
 import Foundation
 import Observation
 
+// MARK: - Suggestions
+
+/// Something Smart Cleanup can take out: a page number or a header, from one page or from all that have it.
+nonisolated struct SmartCleanupOption: Identifiable, Equatable, Sendable {
+    let id: String
+    let label: String
+    /// What undoing it is called.
+    let actionName: String
+    /// What goes, by page number.
+    let pieces: [Int: [PageFurniture]]
+
+    static func == (a: Self, b: Self) -> Bool { a.id == b.id && a.label == b.label && a.pieces == b.pieces }
+
+    /// The suggestions for a page: its page numbers, then its headers — each from this page and from every page that has it — and last the page numbers of the whole project.
+    ///
+    /// A page number is called what the page says, not what it should say: "Remove page number (108)" has to be recognizable on a page 103 that was misread.
+    static func options(from structure: DocumentStructure, forPage pageNumber: Int) -> [SmartCleanupOption] {
+        guard let page = structure[page: pageNumber] else { return [] }
+        var options: [SmartCleanupOption] = []
+
+        // The same number at the top and at the bottom is one suggestion; the two numbers of a two-page scan are two.
+        var numbers: [(value: Int, pieces: [PageFurniture])] = []
+        for piece in page.furniture {
+            guard case .pageNumber(let value) = piece.kind else { continue }
+            if let index = numbers.firstIndex(where: { $0.value == value }) { numbers[index].pieces.append(piece) } else { numbers.append((value, [piece])) }
+        }
+        for number in numbers {
+            let text = number.pieces[0].text
+            options.append(SmartCleanupOption(
+                id: "number-\(pageNumber)-\(number.value)",
+                label: String(localized: "Remove page number (\(numberText(text))) from this page"),
+                actionName: String(localized: "Remove Page Number"),
+                pieces: [pageNumber: number.pieces]
+            ))
+        }
+
+        // The parts of a header that came out in several lines are one header.
+        var headers: [(text: Int?, pieces: [PageFurniture])] = []
+        for piece in page.furniture {
+            guard case .runningText(let text) = piece.kind else { continue }
+            if let text, let index = headers.firstIndex(where: { $0.text == text }) { headers[index].pieces.append(piece) } else { headers.append((text, [piece])) }
+        }
+        for (index, header) in headers.enumerated() {
+            let shown = header.pieces.map(\.text).joined(separator: " ")
+            options.append(SmartCleanupOption(
+                id: "header-\(pageNumber)-\(index)-\(shown)",
+                label: String(localized: "Remove \"\(shown)\" from this page"),
+                actionName: String(localized: "Remove Header"),
+                pieces: [pageNumber: header.pieces]
+            ))
+            guard let text = header.text, let first = structure.runningTexts[text].pages.first, let last = structure.runningTexts[text].pages.last, first < last else { continue }
+            var pieces: [Int: [PageFurniture]] = [:]
+            for number in structure.runningTexts[text].pages {
+                pieces[number] = structure[page: number]?.furniture.filter { $0.kind == .runningText(text) }
+            }
+            options.append(SmartCleanupOption(
+                id: "headers-\(text)-\(first)-\(last)",
+                label: String(localized: "Remove \"\(structure.runningTexts[text].text)\" from pages \(first)–\(last)"),
+                actionName: String(localized: "Remove Header"),
+                pieces: pieces
+            ))
+        }
+
+        // Of the whole project only what is certain: nobody looks at each of these.
+        var all: [Int: [PageFurniture]] = [:]
+        for page in structure.pages {
+            let pieces = page.furniture.filter { $0.isPageNumber && $0.isCertain }
+            if !pieces.isEmpty { all[page.pageNumber] = pieces }
+        }
+        if all.count >= 2 {
+            options.append(SmartCleanupOption(
+                id: "numbers",
+                label: String(localized: "Remove detected page numbers from the entire document"),
+                actionName: String(localized: "Remove Page Number"),
+                pieces: all
+            ))
+        }
+        return options
+    }
+
+    /// A page number without its dashes, brackets and the word "Page".
+    private static func numberText(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .punctuationCharacters.union(.whitespaces).union(.symbols))
+        return trimmed.isEmpty ? text : trimmed
+    }
+}
+
+// MARK: - Model
+
 @Observable
 final class SmartCleanupModel {
 
-    // MARK: - State
+    // MARK: State
 
-    /// Actionable suggestions for the page the analysis last ran on.
-    private(set) var options: [TextManipulationService.CleanupOption] = []
+    /// Suggestions for the page that was last asked about.
+    private(set) var options: [SmartCleanupOption] = []
 
-    /// True while analysis is pending or running (including the linger delay).
+    /// True until there is a first analysis to take suggestions from.
     private(set) var isAnalyzing = false
 
-    @ObservationIgnored private var analysisTask: Task<Void, Never>?
     @ObservationIgnored private let document: Document
+    @ObservationIgnored private var analysisTask: Task<Void, Never>?
 
-    /// How long the user must linger on a page before analysis runs. Debounces rapid flips.
-    private static let lingerDelay: Duration = .seconds(3)
+    /// The last analysis, and the pages as they were when it was made.
+    private struct Analysis {
+        var structure: DocumentStructure
+        var fingerprints: [Int: Date]
+    }
+    @ObservationIgnored private var analysis: Analysis?
+
+    /// How long a page has to stay on screen before anything is computed for it.
+    private static let settlingDelay: Duration = .milliseconds(600)
 
     init(document: Document) {
         self.document = document
     }
 
-    // MARK: - Analysis
+    // MARK: Analysis
 
-    /// Schedules analysis for `pageNumber` after the linger delay, cancelling any pending run.
+    /// Shows the suggestions for `pageNumber`: at once from the analysis there is, and again if that turns out to be out of date.
     /// Pass `enabled: false` when the UI that shows the results is hidden.
     func scheduleAnalysis(forPage pageNumber: Int?, enabled: Bool = true) {
         analysisTask?.cancel()
-        options = []
-
         guard enabled, let pageNumber else {
+            options = []
             isAnalyzing = false
             return
         }
-
-        isAnalyzing = true
+        options = analysis.map { SmartCleanupOption.options(from: $0.structure, forPage: pageNumber) } ?? []
+        isAnalyzing = analysis == nil
         analysisTask = Task {
             do {
-                try await Task.sleep(for: Self.lingerDelay)
+                try await Task.sleep(for: Self.settlingDelay)
             } catch {
                 return // Cancelled — the user navigated away
             }
-            await analyze(pageNumber: pageNumber)
+            await showOptions(forPage: pageNumber)
         }
     }
 
-    /// Re-runs analysis with no delay. Used after a cleanup action so applied options disappear.
+    /// Analyzes again with no delay. Used after a cleanup action, so what was applied disappears.
     func reanalyzeImmediately(forPage pageNumber: Int?, liveController: PageTextController? = nil) {
         analysisTask?.cancel()
         options = []
@@ -70,141 +170,65 @@ final class SmartCleanupModel {
         analysisTask = Task {
             // Flush pending editor edits so the cache reflects the latest text
             liveController?.saveNow()
-            await analyze(pageNumber: pageNumber)
+            await showOptions(forPage: pageNumber)
         }
     }
 
-    /// Decodes the cache and runs detection off the MainActor, then publishes the options.
-    private func analyze(pageNumber: Int) async {
-        var options = await currentOptions(pageNumber: pageNumber)
+    private func showOptions(forPage pageNumber: Int) async {
+        let structure = await structure()
         guard !Task.isCancelled else { return }
-
-        // No cache that can be used: none yet (a project from before the cache existed), an older version of it, or one that no longer matches the pages (two devices edited the project; one cache blob survived the merge). Nothing else ever puts that right — the options that rebuild the cache can't be offered without one — so the pane said "No suggestions" for that project for good. Rebuilt here, once per open project, and not while an import is still writing pages.
-        if options == nil, !hasRebuiltCache, document.modelContext != nil, !document.isDeleted,
-           !ProjectImportPipeline.shared.isImporting(document) {
-            hasRebuiltCache = true
-            TextExportCacheService.rebuildCache(for: document)
-            options = await currentOptions(pageNumber: pageNumber)
-            guard !Task.isCancelled else { return }
-        }
-
-        self.options = options ?? []
+        let current = structure.map { SmartCleanupOption.options(from: $0, forPage: pageNumber) } ?? []
+        // The usual case is that nothing has changed. Left alone then, so the list doesn't blink.
+        if options != current { options = current }
         isAnalyzing = false
     }
 
-    /// The cache was rebuilt for this project during this session (see `analyze`). Once is enough: a cache that still doesn't match afterwards won't by being rebuilt again.
+    /// The analysis of the project as it is now — the one there is, if nothing has changed since. `nil` when the pages' text can't be had from the export cache, or the project is gone.
+    func structure() async -> DocumentStructure? {
+        if let structure = await currentStructure() { return structure }
+
+        // No cache that can be used: none yet (a project from before the cache existed), an older version of it, or one that no longer matches the pages (two devices edited the project; one cache blob survived the merge). Nothing else ever puts that right — the options that rebuild the cache can't be offered without one — so the pane said "No suggestions" for that project for good. Rebuilt here, once per open project, and not while an import is still writing pages.
+        guard !hasRebuiltCache, !Task.isCancelled, isLive, !ProjectImportPipeline.shared.isImporting(document) else { return nil }
+        hasRebuiltCache = true
+        TextExportCacheService.rebuildCache(for: document)
+        return await currentStructure()
+    }
+
+    /// The cache was rebuilt for this project during this session (see `structure()`). Once is enough: a cache that still doesn't match afterwards won't by being rebuilt again.
     @ObservationIgnored private var hasRebuiltCache = false
 
-    /// The suggestions for the page, or `nil` when there is no cache to take them from.
-    private func currentOptions(pageNumber: Int) async -> [TextManipulationService.CleanupOption]? {
-        guard let cacheData = document.textExportCache else { return nil }
-        // Collect fingerprints here (cheap — stored columns only) so the freshness check can run alongside the decode off the main actor. Suggesting removals from a cache that diverged from the pages would delete text the user never sees.
+    private var isLive: Bool { document.modelContext != nil && !document.isDeleted }
+
+    private func currentStructure() async -> DocumentStructure? {
+        guard isLive else { return nil }
+        // Collected here (cheap — stored columns only) so the freshness check can run alongside the decode off the main actor. Suggesting removals from a cache that diverged from the pages would delete text the user never sees.
         let fingerprints = TextExportCacheService.fingerprints(of: document)
-        return await Self.computeOptions(cacheData: cacheData, fingerprints: fingerprints, pageNumber: pageNumber)
+        if let analysis, analysis.fingerprints == fingerprints { return analysis.structure }
+        guard let cacheData = document.textExportCache,
+              let structure = await DocumentStructure.analysis(ofCache: cacheData, fingerprints: fingerprints) else { return nil }
+        analysis = Analysis(structure: structure, fingerprints: fingerprints)
+        return structure
     }
 
-    /// Decodes the cache and runs detection on the cooperative pool.
-    @concurrent
-    private nonisolated static func computeOptions(
-        cacheData: Data,
-        fingerprints: [Int: Date],
-        pageNumber: Int
-    ) async -> [TextManipulationService.CleanupOption]? {
-        guard let cache = TextExportCacheService.decodeCache(from: cacheData),
-              TextExportCacheService.isFresh(cache, against: fingerprints) else {
-            return nil
-        }
-        let result = TextManipulationService.analyzeForSmartCleanup(cache: cache)
-        return TextManipulationService.buildOptions(from: result, forPageNumber: pageNumber)
-    }
-
-    // MARK: - Applying options
+    // MARK: Applying options
 
     /// Applies a cleanup option and re-analyzes.
     ///
     /// - Parameters:
     ///   - currentPageNumber: the page shown in the editor, if any.
-    ///   - liveController: the editor for that page. Edits to the current page go through it so they join its undo stack; pass `nil` (the compact layout) to edit model-side.
+    ///   - liveController: the editor for that page. Edits to the current page alone go through it so they join its undo stack; pass `nil` (the compact layout) to edit model-side.
     /// - Returns: `true` when the current page's stored text was rewritten *behind* the editor's back, meaning the host must reload it.
     @discardableResult
     func apply(
-        _ option: TextManipulationService.CleanupOption,
+        _ option: SmartCleanupOption,
         currentPageNumber: Int?,
         liveController: PageTextController?
     ) -> Bool {
         var currentPageNeedsReload = false
-
-        switch option {
-        case .removePageNumber(let detection):
-            currentPageNeedsReload = removeTokens(
-                [Self.token(for: detection)],
-                fromPage: detection.pageNumber,
-                currentPageNumber: currentPageNumber,
-                liveController: liveController,
-                actionName: String(localized: "Remove Page Number")
-            )
-
-        case .removeSectionHeaderFromPage(let header, let pageNumber):
-            currentPageNeedsReload = removeHeader(
-                header.headerText,
-                fromPage: pageNumber,
-                currentPageNumber: currentPageNumber,
-                liveController: liveController,
-                actionName: String(localized: "Remove Header")
-            )
-
-        case .removeSectionHeaderFromRange(let header):
-            currentPageNeedsReload = applyBatchEdit(
-                toPages: header.affectedPages,
-                currentPageNumber: currentPageNumber,
-                liveController: liveController
-            ) { text, _ in
-                TextManipulationService.removeLine(matching: header.headerText, in: text, stripNumbers: true)
-            }
-
-        case .removeConsecutiveNumbers(let group, let pageNumber):
-            let numberTexts = group.pageMapping[pageNumber] ?? []
-            guard !numberTexts.isEmpty else { break }
-            currentPageNeedsReload = removeTokens(
-                numberTexts.map(Self.interiorToken),
-                fromPage: pageNumber,
-                currentPageNumber: currentPageNumber,
-                liveController: liveController,
-                actionName: String(localized: "Remove Numbers")
-            )
-
-        case .removeConsecutiveNumbersFromRange(let group):
-            currentPageNeedsReload = applyBatchEdit(
-                toPages: group.pageMapping.keys.sorted(),
-                currentPageNumber: currentPageNumber,
-                liveController: liveController
-            ) { text, pageNumber in
-                for numberText in group.pageMapping[pageNumber] ?? [] {
-                    TextManipulationService.removePageNumberToken(Self.interiorToken(numberText), in: text)
-                }
-            }
-
-        case .removeAllPageNumbers(let detections, let consecutiveGroups):
-            // Collect every token to remove, per page, then apply in one batch pass.
-            // Numbers from the middle of the page first: "the middle" is whatever lies between the first and last lines, and taking a number off the top or bottom line (which can take the whole line) would move that boundary.
-            var tokensByPage: [Int: [TextManipulationService.PageNumberToken]] = [:]
-            for group in consecutiveGroups {
-                for (pageNumber, numberTexts) in group.pageMapping {
-                    tokensByPage[pageNumber, default: []].append(contentsOf: numberTexts.map(Self.interiorToken))
-                }
-            }
-            for detection in detections {
-                tokensByPage[detection.pageNumber, default: []].append(Self.token(for: detection))
-            }
-            currentPageNeedsReload = applyBatchEdit(
-                toPages: tokensByPage.keys.sorted(),
-                currentPageNumber: currentPageNumber,
-                liveController: liveController
-            ) { text, pageNumber in
-                for token in tokensByPage[pageNumber] ?? [] {
-                    TextManipulationService.removePageNumberToken(token, in: text)
-                }
-            }
+        if let currentPageNumber, let liveController, option.pieces.count == 1, let pieces = option.pieces[currentPageNumber] {
+            liveController.removeFurniture(pieces, actionName: option.actionName)
+        } else {
+            currentPageNeedsReload = removeFromPages(option.pieces, currentPageNumber: currentPageNumber, liveController: liveController)
         }
 
         // A reloaded editor has no pending edits to flush
@@ -215,118 +239,41 @@ final class SmartCleanupModel {
         return currentPageNeedsReload
     }
 
-    /// A number detected on a page's first or last line, to be removed from *that* line.
-    private static func token(for detection: TextManipulationService.PageNumberDetection) -> TextManipulationService.PageNumberToken {
-        .init(detection.numberText, scope: detection.position == .firstLine ? .firstLine : .lastLine)
-    }
-
-    /// A number from a consecutive run, which is only ever looked for between a page's first and last lines.
-    private static func interiorToken(_ numberText: String) -> TextManipulationService.PageNumberToken {
-        .init(numberText, scope: .interior)
-    }
-
-    private func removeTokens(
-        _ tokens: [TextManipulationService.PageNumberToken],
-        fromPage pageNumber: Int,
-        currentPageNumber: Int?,
-        liveController: PageTextController?,
-        actionName: String
-    ) -> Bool {
-        if pageNumber == currentPageNumber, let liveController {
-            liveController.removePageNumberTokens(tokens, actionName: actionName)
-            return false
-        }
-        return applyEdit(toPage: pageNumber, currentPageNumber: currentPageNumber) { text in
-            for token in tokens {
-                TextManipulationService.removePageNumberToken(token, in: text)
-            }
-        }
-    }
-
-    private func removeHeader(
-        _ headerText: String,
-        fromPage pageNumber: Int,
-        currentPageNumber: Int?,
-        liveController: PageTextController?,
-        actionName: String
-    ) -> Bool {
-        if pageNumber == currentPageNumber, let liveController {
-            liveController.removeLine(matching: headerText, stripNumbers: true, actionName: actionName)
-            return false
-        }
-        return applyEdit(toPage: pageNumber, currentPageNumber: currentPageNumber) { text in
-            TextManipulationService.removeLine(matching: headerText, in: text, stripNumbers: true)
-        }
-    }
-
-    // MARK: - Model-side edits
-
-    /// Applies an edit to a single page, reading from its cache entry (no page external-storage load) and writing back to both the page and the cache.
-    /// - Returns: whether the edited page is the one currently in the editor.
-    private func applyEdit(
-        toPage pageNumber: Int,
-        currentPageNumber: Int?,
-        _ transform: (NSMutableAttributedString) -> Void
-    ) -> Bool {
-        guard let cache = TextExportCacheService.loadFreshCache(from: document, rebuildIfStale: true),
-              let entry = cache.pages.first(where: { $0.pageNumber == pageNumber }),
-              let decoded = entry.decodedText() else { return false }
-
-        let working = NSMutableAttributedString(attributedString: decoded)
-        transform(working)
-        guard !working.isEqual(to: decoded) else { return false }
-
-        let cleaned = NSAttributedString(attributedString: working)
-        guard let page = document.unwrappedPages.first(where: { $0.pageNumber == pageNumber }) else { return false }
-        page.attributedText = cleaned
-        TextExportCacheService.updateEntry(
-            pageNumber: pageNumber,
-            attributedText: cleaned,
-            pageLastModified: page.lastModified,
-            in: document
-        )
-
-        return pageNumber == currentPageNumber
-    }
-
-    /// Applies edits to multiple pages efficiently: loads the cache once, modifies every entry in memory, writes each page's text, and saves the cache once.
+    /// Edits pages model-side: loads the cache once (no page's external storage), changes every entry in memory, writes each page's text, and saves the cache once.
     /// - Returns: whether the page currently in the editor was among those modified.
-    private func applyBatchEdit(
-        toPages pageNumbers: [Int],
+    private func removeFromPages(
+        _ pieces: [Int: [PageFurniture]],
         currentPageNumber: Int?,
-        liveController: PageTextController?,
-        _ transform: (NSMutableAttributedString, Int) -> Void
+        liveController: PageTextController?
     ) -> Bool {
         liveController?.saveNow()
 
         guard var cache = TextExportCacheService.loadFreshCache(from: document, rebuildIfStale: true) else { return false }
-
+        let pages = Dictionary(document.unwrappedPages.map { ($0.pageNumber, $0) }, uniquingKeysWith: { first, _ in first })
         var modifiedPages: Set<Int> = []
 
-        for pageNumber in pageNumbers {
-            guard let entryIndex = cache.pages.firstIndex(where: { $0.pageNumber == pageNumber }),
-                  let decoded = cache.pages[entryIndex].decodedText() else { continue }
+        for index in cache.pages.indices {
+            let pageNumber = cache.pages[index].pageNumber
+            guard let furniture = pieces[pageNumber], let page = pages[pageNumber],
+                  let decoded = cache.pages[index].decodedText() else { continue }
 
             let working = NSMutableAttributedString(attributedString: decoded)
-            transform(working, pageNumber)
-            guard !working.isEqual(to: decoded) else { continue }
+            TextManipulationService.remove(furniture, from: working)
+            guard working.length != decoded.length else { continue }
 
             let cleaned = NSAttributedString(attributedString: working)
-            let page = document.unwrappedPages.first(where: { $0.pageNumber == pageNumber })
-            page?.attributedText = cleaned
-
-            cache.pages[entryIndex] = PageCacheEntry(
+            page.attributedText = cleaned
+            cache.pages[index] = PageCacheEntry(
                 pageNumber: pageNumber,
-                fileName: cache.pages[entryIndex].fileName,
+                fileName: cache.pages[index].fileName,
                 attributedText: cleaned,
-                pageLastModified: page?.lastModified
+                pageLastModified: page.lastModified
             )
             modifiedPages.insert(pageNumber)
         }
 
+        guard !modifiedPages.isEmpty else { return false }
         TextExportCacheService.saveCache(cache, to: document)
-
-        guard let currentPageNumber else { return false }
-        return modifiedPages.contains(currentPageNumber)
+        return currentPageNumber.map(modifiedPages.contains) ?? false
     }
 }

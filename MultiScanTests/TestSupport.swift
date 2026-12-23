@@ -44,6 +44,37 @@ enum Fixtures {
         document.unwrappedPages.sorted { $0.pageNumber < $1.pageNumber }
     }
 
+    // MARK: Page furniture
+
+    /// A page number or header as `DocumentStructure` hands it over: `piece`, where it stands on one of the lines of `text` (counting those that have something on them, from 0).
+    static func furniture(_ piece: String, onLine line: Int, of text: String, number: Int? = nil) -> PageFurniture {
+        let page = ScannedPage(pageNumber: 1, text: text)
+        let string = text as NSString
+        let whole = NSRange(page.lines[line].range)
+        let range = string.range(of: piece, options: .literal, range: whole)
+        precondition(range.location != NSNotFound, "\(piece) is not on line \(line)")
+        let before = max(whole.location, range.location - PageFurniture.contextLength)
+        let end = min(NSMaxRange(whole), NSMaxRange(range) + PageFurniture.contextLength)
+        return PageFurniture(
+            kind: (number ?? Int(piece)).map { .pageNumber($0) } ?? .runningText(nil), text: piece, range: range,
+            before: string.substring(with: NSRange(location: before, length: range.location - before)),
+            after: string.substring(with: NSRange(location: NSMaxRange(range), length: end - NSMaxRange(range))),
+            line: line, isAtTop: line * 2 < page.lines.count, isCertain: true
+        )
+    }
+
+    /// Sentences that no two pages share, for pages that have to look like a text: lines that resemble each other across pages would be headers themselves.
+    nonisolated static func prose(_ page: Int, sentences: Int = 4) -> [String] {
+        let subjects = ["The harbour master", "A narrow clerk", "Her eldest brother", "The surveyor", "An old lighthouse keeper", "The ferryman", "Nobody in the village", "The magistrate", "A travelling printer", "The widow next door", "Their schoolteacher", "The cook"]
+        let verbs = ["examined", "refused to sign", "carried away", "had long forgotten", "quietly copied", "read aloud", "locked up", "sold", "mislaid", "wrapped in oilcloth", "handed back", "asked after"]
+        let objects = ["the letter of introduction", "a chart of the shoals", "the brass sextant", "two bundles of tide tables", "the parish register", "a crate of lamp oil", "the captain's logbook", "every key in the house", "the broken barometer", "a basket of herring", "the surveying chain", "an unpaid bill"]
+        let times = ["before the tide turned", "on the morning of the storm", "without a word to anyone", "as the bell was ringing", "while the lamps were lit", "after a long silence", "in the winter that followed", "with evident reluctance", "though it was nearly dark", "for the second time that week", "because the road was flooded", "when the coach had gone"]
+        return (0..<sentences).map { index in
+            let seed = page * 7 + index * 5
+            return "\(subjects[seed % 12]) \(verbs[(seed / 3 + page) % 12]) \(objects[(page * 5 + index * 3) % 12]) \(times[(page * 11 + index * 7 + page / 12) % 12])."
+        }
+    }
+
     // MARK: Synthetic scans
 
     /// A white image with black text set in `columns` (each given as a normalized x-origin and width) — a stand-in for a scanned page, or for an open book when there are two columns with a gutter between them. Each column carries a distinctive heading so tests can tell which text ended up on which page.

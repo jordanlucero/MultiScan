@@ -6,7 +6,7 @@
 //
 //  Chapters are marked by hand for now (page context menu ▸ Mark Chapter Start, Edit ▸ Mark Chapter Start, the review toolbar's Chapter tool — the title is then typed in the page list). Nothing runs after an import, there is no "Detect chapters" setting, and there is no "Detect Chapters" command.
 //
-//  The feature is meant to come back built on the on-device foundation model (Foundation Models, the way `ProjectTitleSuggester` proposes project titles) rather than on the heuristics below. Until then the heuristic implementation is kept — commented out, with its tests (`ChapterDetectorTests`) — as the starting point: its signals (explicit "Chapter 7" lines, running-header runs from Smart Cleanup's analysis, Vision titles) are the evidence a model-based detector would be prompted with.
+//  The feature is meant to come back built on the on-device foundation model (Foundation Models, the way `ProjectTitleSuggester` proposes project titles) rather than on the heuristics below. Until then the heuristic implementation is kept — commented out, with its tests (`ChapterDetectorTests`) — as the starting point: its signals (explicit "Chapter 7" lines, running-header runs from Smart Cleanup's analysis and the pages their titles open on, Vision titles) are the evidence a model-based detector would be prompted with.
 //
 //  What stays live:
 //  - `Page.sectionTitle` and everything that reads it (sidebar and page-grid sections, Digest, export headings, the Chapters rotor) — manual marks work exactly as before.
@@ -46,7 +46,7 @@ nonisolated enum ChapterDetector {
  //
  //  ## Signals (strongest first)
  //  1. **Explicit chapter lines.** A page whose first non-empty line (or Vision-detected title) reads like "Chapter 7", "CHAPTER SEVEN", "Part II", "Book One", "7. The Return", or a bare Roman numeral on its own line. Regex-based; see `chapterLinePattern`.
- //  2. **Running-header runs.** Smart Cleanup already groups near-identical lines that repeat across near-contiguous pages (`TextManipulationService.detectSectionHeaders`). The first page of each run is where that header *starts* — a chapter boundary in most books. Runs covering more than 60 % of the project are the book's own title (alternating-header books put it on every other page) and are ignored; runs shorter than 2 pages are noise.
+ //  2. **Running-header runs.** Smart Cleanup's analysis already groups near-identical lines that repeat across near-contiguous pages (`DocumentStructure.runningTexts`) — and since then also says on which page the same words are the title itself (`RunningText.openingPages`): that is where the chapter begins. Where it doesn't, the first page of each run is where that header *starts* — a chapter boundary in most books. Runs covering more than 60 % of the project are the book's own title (alternating-header books put it on every other page) and are ignored; runs shorter than 2 pages are noise.
  //  3. **Vision titles.** `VisionDocumentLayout.title` on a page that isn't otherwise a chapter start but whose title is distinct, large, and not repeated elsewhere is treated as a weak candidate — only used when nothing stronger marked a chapter within the previous 2 pages.
  //
  //  Candidates within one page of each other collapse to the earliest (a chapter opener often has both the explicit line and the first running header).
@@ -102,13 +102,12 @@ nonisolated extension ChapterDetector {
 
         // 2. Running-header runs.
         if let cache {
-            let analysis = TextManipulationService.analyzeForSmartCleanup(cache: cache)
-            for header in analysis.sectionHeaders {
-                let coverage = Double(header.affectedPages.count) / Double(totalPages)
-                guard header.affectedPages.count >= 2, coverage <= 0.6 else { continue }
-                let title = cleanedTitle(header.displayText)
+            for header in DocumentStructure.analyze(cache).runningTexts {
+                let coverage = Double(header.pages.count) / Double(totalPages)
+                guard header.pages.count >= 2, coverage <= 0.6, let first = header.openingPages.first ?? header.pages.first else { continue }
+                let title = cleanedTitle(header.title)
                 guard !title.isEmpty else { continue }
-                candidates.append(Candidate(pageNumber: header.pageRange.lowerBound, title: title, source: .headerRun))
+                candidates.append(Candidate(pageNumber: first, title: title, source: .headerRun))
             }
         }
 

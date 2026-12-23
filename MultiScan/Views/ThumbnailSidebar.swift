@@ -621,13 +621,14 @@ struct ThumbnailPageList: View {
         .padding()
         .animation(.easeInOut(duration: 0.3), value: navigationState.pageOrderVersion)
         .animation(.snappy(duration: 0.25), value: collapsed)
-        .reorderContainer(for: Page.self, in: PersistentIdentifier.self, isEnabled: isReorderEnabled) { difference in
+        // ⚠️ `weak`, and nothing else of this view in here. In a `NavigationSplitView`, SwiftUI never lets go of a reorder container (macOS and iOS 27; also in an app of twenty lines). On iPad it holds on to this closure too, and every project someone closed stayed in memory with it.
+        .reorderContainer(for: Page.self, in: PersistentIdentifier.self, isEnabled: isReorderEnabled) { [weak navigationState] difference in
             let targetID: PersistentIdentifier?
             switch difference.destination.position {
             case .before(let id): targetID = id
             case .end: targetID = nil
             }
-            navigationState.applyReorder(of: difference.sources, toChapter: difference.destination.collectionID, before: targetID)
+            navigationState?.applyReorder(of: difference.sources, toChapter: difference.destination.collectionID, before: targetID)
         }
         .pageSelectionDrag(navigationState: navigationState, isEnabled: isReorderEnabled)
     }
@@ -638,11 +639,13 @@ extension View {
     ///
     /// The payload (`PageDragItem`) is private to the list; with reordering off there is nothing to drag.
     func pageSelectionDrag(navigationState: NavigationState, isEnabled: Bool) -> some View {
-        dragContainer(for: PageDragItem.self) { (ids: [PersistentIdentifier]) in
+        // ⚠️ `weak`, for the same reason as at `reorderContainer`: the selection below is a closure too (an autoclosure, asked when a drag begins).
+        weak let state = navigationState
+        return dragContainer(for: PageDragItem.self) { (ids: [PersistentIdentifier]) in
             isEnabled ? ids.map(PageDragItem.init(id:)) : []
         }
         // In page order: that is the order they arrive in, whichever was selected first.
-        .dragContainerSelection(navigationState.selectedPages.map(\.persistentModelID))
+        .dragContainerSelection(state?.selectedPages.map(\.persistentModelID) ?? [])
     }
 }
 

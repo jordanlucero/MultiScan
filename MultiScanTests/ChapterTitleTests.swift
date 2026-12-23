@@ -96,10 +96,8 @@ struct ChapterTitleTests {
 
     // MARK: What the model is shown
 
-    private typealias Header = TextManipulationService.SectionHeaderDetection
-
-    private func header(_ text: String, on pages: [Int]) -> Header {
-        Header(headerText: text.lowercased(), displayText: text, pageRange: (pages.min() ?? 1)...(pages.max() ?? 1), affectedPages: pages)
+    private func header(_ text: String, on pages: [Int], openingOn opening: Int? = nil) -> RunningText {
+        RunningText(text: text, title: text, pages: pages, openingPages: opening.map { [$0] } ?? [], isAtTop: true, isCertain: true)
     }
 
     /// A line that starts repeating where the chapter starts is the chapter's running header; one that is also found before it, after its end, or over most of the document is the document's.
@@ -130,6 +128,17 @@ struct ChapterTitleTests {
         let late = ChapterTitleSuggester.runningHeaders(in: detections, chapterPages: 16...19, endsAtNextChapter: true, documentPageCount: 60)
         #expect(late.chapter.isEmpty)
         #expect(late.document == ["The Great Book", "The Open Road"])
+
+        // A header whose own title stands on the chapter's first page is its name, however late it starts to run.
+        let titled = detections + [header("The Piper", on: [31, 33], openingOn: 20)]
+        #expect(ChapterTitleSuggester.runningHeaders(in: titled, chapterPages: 20...60, endsAtNextChapter: false, documentPageCount: 60).chapter.first == "The Piper")
+
+        // "Chapter 3" on the left pages is no name, neither for the chapter nor for the document.
+        var numbered = header("Chapter …", on: Array(stride(from: 2, through: 58, by: 2)))
+        numbered.title = "Chapter"
+        let withoutNumbers = ChapterTitleSuggester.runningHeaders(in: detections + [numbered], chapterPages: 20...29, endsAtNextChapter: true, documentPageCount: 60)
+        #expect(withoutNumbers.chapter == ["The Wild Wood"])
+        #expect(withoutNumbers.document == ["The Great Book"])
     }
 
     /// A page's text as the model gets it: its lines without the blank ones and the bare page numbers, cut at a line's end.

@@ -26,6 +26,9 @@ struct MultiScanCommands: Commands {
     @FocusedBinding(\.showArtworkCapture) private var showArtworkCapture
     @FocusedBinding(\.showDigest) private var showDigest
     @FocusedBinding(\.showPageNumbering) private var showPageNumbering
+    #if DEBUG
+    @FocusedBinding(\.showFootnotes) private var showFootnotes
+    #endif
     @FocusedBinding(\.showProgress) private var showProgress
     @FocusedValue(\.pageActions) private var pageActions
     /// Home's selection of projects, while Home is the window in front (`HomeSelectionCommands`).
@@ -338,6 +341,14 @@ struct MultiScanCommands: Commands {
             }
             .keyboardShortcut("D", modifiers: [.command, .shift])
             .disabled(showDigest == nil)
+
+            #if DEBUG
+            // What the analysis takes for footnotes on this page (`FootnotesDebugView`). Mac and iPad: an iPhone has no menu bar.
+            Button { showFootnotes = true } label: {
+                Label { Text(verbatim: "Footnotes on This Page") } icon: { Image(systemName: "textformat.superscript") }
+            }
+            .disabled(showFootnotes == nil || navigationState?.currentPage == nil)
+            #endif
 
             Divider()
 

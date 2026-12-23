@@ -35,7 +35,7 @@ struct RichTextSidebar: View {
     /// The import running in this project, if one is — tells a waiting page whether it is being read, queued, or left over.
     var activity: ImportActivity?
 
-    let onApplyCleanup: (TextManipulationService.CleanupOption) -> Void
+    let onApplyCleanup: (SmartCleanupOption) -> Void
 
     /// Reads a page that is waiting with nothing working on it (an interrupted import, or another device's).
     var onRecognize: ((Page) -> Void)?
@@ -329,7 +329,7 @@ struct TextStatisticsPane: View {
 struct SmartCleanupPane: View {
     let cleanup: SmartCleanupModel
     let textController: PageTextController?
-    let onApply: (TextManipulationService.CleanupOption) -> Void
+    let onApply: (SmartCleanupOption) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {

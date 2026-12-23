@@ -4,15 +4,15 @@
 //
 //  **WORKAROUND — REMOVE once macOS is fixed.** The Mac's review toolbar is declared in the order the person has it in. SwiftUI scrambles a customized toolbar that is declared in any other order, and can crash the app while doing it.
 //
-//  **It is only on the branch `toolbar-workaround`, and only on with the launch argument `-declaresToolbarAsArranged YES`** (since 2026-12-23). `main` has the native toolbar. The branch is there to go back and forth between the two on each macOS beta: `main` is merged into it now and then, and it is merged into `main` only if the app has to ship before macOS is fixed.
-//  ⚠️ Off is off in a release build too, and nobody passes launch arguments to one. To ship the workaround, have `isAskedFor` return `true`; merging the branch isn't enough.
+//  **It is off unless the app is launched with `-declaresToolbarAsArranged YES`** (since 2026-12-23). The scheme `MultiScan` has the argument, unchecked: Product ▸ Scheme ▸ Edit Scheme… ▸ Run ▸ Arguments. That way every macOS beta is tried with the native toolbar, and the checkbox is there for work that needs a toolbar that stays put.
+//  ⚠️ Off is off in a release build too, and nobody passes launch arguments to one. To ship the workaround, have `isAskedFor` return `true`.
 //
 //  Its logic is all in this file. The places in `ReviewView` that use it are numbered: search for "TOOLBAR ARRANGEMENT", there are four. Each says what it replaces and holds the native code to put back.
 //
 //  Contents: how it is meant to be · the bug · what is done instead, piece by piece · what is different for the person · is it still needed? · to remove · what was tried before.
 //
 //  ## How it is meant to be, natively
-//  The app declares its tools once, in one fixed order, with `toolbar(id:)`. SwiftUI and AppKit do everything else: they save what a person changes, bring it back, and fill the Customize Toolbar sheet. No code in the app knows what the person's toolbar looks like. That is how `ReviewView` is on `main`, and it is what to go back to.
+//  The app declares its tools once, in one fixed order, with `toolbar(id:)`. SwiftUI and AppKit do everything else: they save what a person changes, bring it back, and fill the Customize Toolbar sheet. No code in the app knows what the person's toolbar looks like. That is how `ReviewView` was up to commit 3977b3b (2026-12-23), and it is what to go back to.
 //
 //  ## The bug (macOS 27.4 beta 1, found by taking SwiftUI apart; not checked on other versions)
 //  SwiftUI remembers what a person changed in a dictionary: `added`, `removed` or `reordered` for each item. Whenever it puts the toolbar together again it starts from the declared order and applies those changes **in the dictionary's order, which is random**, each at the place the item has in the window right now. From two changes on, the result depends on that order:
@@ -41,16 +41,14 @@
 //  Everything else is meant to be as it would be without this. The layout is saved by AppKit, under the key it always had.
 //
 //  ## Is it still needed? (try it after a macOS update)
-//  1. Run the app without the launch argument: `-declaresToolbarAsArranged YES` is not checked in the scheme (Product ▸ Scheme ▸ Edit Scheme… ▸ Run ▸ Arguments). Then everything in this file but piece 8 is off, which makes no difference here: the toolbar is declared in its default order, and SwiftUI and AppKit are on their own. `main` does without piece 8 too.
+//  1. Run the app without the launch argument: `-declaresToolbarAsArranged YES` is not checked in the scheme (Product ▸ Scheme ▸ Edit Scheme… ▸ Run ▸ Arguments). Then everything in this file but piece 8 is off, which makes no difference here: the toolbar is declared in its default order, and SwiftUI and AppKit are on their own.
 //  2. In View ▸ Customize Toolbar…, drag Line Guide, Export and Digest in, move two of the tools that were there over the text panel, and add a second Space.
 //  3. Turn a page. Go back to the projects, open the project again and turn a page, ten times over.
-//  4. SwiftUI is fixed if every tool and both spaces are where they were put, **every time**, and nothing crashed. With the bug this doesn't take long: on macOS 27.4 beta 1, nine of nine tries crashed at the first or second opening.
+//  4. SwiftUI is fixed if every tool and both spaces are where they were put, **every time**, and nothing crashed. With the bug this doesn't take long: on macOS 27.4 beta 1, nine of nine tries crashed at the first or second opening. Still broken on build 26D5036l (2026-12-23).
 //  If the crash is gone but tools still move, this is still needed; the order is random, so one good try means nothing. If the tools stay and only the second Space disappears, it is a matter of taste: without this file someone can't have two of them, and everything else is native.
 //  Afterwards, run it with the argument, to compare. If the toolbar was left scrambled, drag the default set into it: what SwiftUI makes of a layout is saved.
 //
 //  ## To remove
-//  As long as this is only on its branch, there is nothing to remove: delete the branch. The steps are for when it has been merged into `main`.
-//
 //  The places in `ReviewView` have the same numbers. iOS isn't touched by any of this.
 //  1. `regularLayout`: take out `arrangedToolbar`, and the comment on the inspector's `toolbar(id:)` above it. That `toolbar(id:)` itself stays.
 //  2. The Mac's `reviewToolbar`, `ArrangedTools` and `toolButton`: replace them with the native code in the comment above them.

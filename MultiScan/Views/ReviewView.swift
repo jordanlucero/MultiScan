@@ -480,9 +480,16 @@ struct ReviewView: View {
             textPanel(hideBottomPanels: false)
                 .inspectorColumnWidth(min: 250, ideal: 350, max: 500)
                 #if os(macOS)
+                // Native, and it stays: this second part of the toolbar is what makes the panel a full-height column. It is also what brings out the bug that the workaround is for; a toolbar declared in one place only isn't scrambled. (This comment goes with 1 of 4.)
                 .toolbar(id: ReviewToolbarID.toolbar) { textPanelToolbar }
                 #endif
         }
+        #if os(macOS)
+        // TOOLBAR ARRANGEMENT 1 of 4 (workaround, consider removing: see ToolbarArrangement.swift). Tells the arrangement what is in the window's toolbar, so that `reviewToolbar` can be declared in that order, and hands the toolbar its buttons.
+        // ⚠️ Outside the inspector: the tools over the text panel need their buttons too.
+        // NATIVE: nothing. These lines just go; SwiftUI follows the toolbar by itself, and the buttons are written into the toolbar.
+        .arrangedToolbar(ReviewToolbarID.arrangement, button: toolButton)
+        #endif
     }
 
     /// The status bar: a page operation's progress, and under it what the overlay on the page expects next.
@@ -626,13 +633,14 @@ struct ReviewView: View {
 
     // MARK: - Toolbar
 
-    // The toolbar is declared once, for every platform and size class, and it is customizable (`toolbar(id:)`). What it holds comes in three kinds:
+    // The toolbar is customizable (`toolbar(id:)`), and its controls are the same on every platform and in every size class. What it holds comes in three kinds:
     // - **Fixed items**: Back everywhere; on iOS also Previous / Next and the page grid, because iPadOS only lets people customize secondary actions.
     // - **Tools** (`toolPlacement`, `reviewTool`): the buttons a person may add, remove and rearrange — on the Mac in the window toolbar (View ▸ Customize Toolbar…, or Control-click the toolbar), on iPad in the center of the bar (View ▸ Customize Toolbar… in the menu bar). Some start out in the toolbar, the rest in the customization palette. On iOS the bar's overflow menu lists the tools that start out in the palette, and any other tool the bar has no room for; on iPhone, whose bar has no place for secondary actions at all, it lists every tool.
     // - **The overflow menu's own content** (iOS only, `ToolbarOverflowMenu`): what is never a button — the page's submenus, Smart Cleanup on iPhone, the project commands, the page's statistics.
     // The overflow menu must not list a command twice. So an action is a tool *or* overflow content, not both — and where it is both (rotation: a tool, and part of the Adjust submenu), the tool is not always available (`isInOverflowContent`).
     //
     // On the Mac the text panel's toggle is declared by the inspector itself, in the inspector's own section of the same toolbar (`textPanelToolbar`).
+    // ⚠️ WORKAROUND, for now: the Mac's tools are declared in the order the person has them in, because SwiftUI scrambles any other. It is off without its launch argument. ToolbarArrangement.swift says why, how to tell whether it is still needed, and how to remove it. The places it has here are marked "TOOLBAR ARRANGEMENT", 1 to 4. (This paragraph goes with it.)
     // ⚠️ Every item needs an identifier. A single item without one — anywhere in the window — turns customization off for the whole toolbar.
 
     /// `.navigation` is swallowed by the sidebar toggle in an iPadOS split-view detail column (the long-standing missing Back button on iPad and wide iPhones); the explicit leading placement sits beside the toggle instead.
@@ -653,20 +661,9 @@ struct ReviewView: View {
         #endif
     }
 
-    /// Put together from groups partly because `@ToolbarContentBuilder` takes at most ten items per block.
+    /// The only way back to the projects: it can't be taken out or moved.
     @ToolbarContentBuilder
-    private var reviewToolbar: some CustomizableToolbarContent {
-        navigationToolbarItems
-        standardTools
-        optionalTools
-        #if os(iOS)
-        ToolbarOverflowMenu { overflowMenuContent }
-        #endif
-    }
-
-    /// Back and page navigation. They outlast everything else when the window narrows. (The [ and ] shortcuts live on the View menu commands.)
-    @ToolbarContentBuilder
-    private var navigationToolbarItems: some CustomizableToolbarContent {
+    private var backItem: some CustomizableToolbarContent {
         ToolbarItem(id: ReviewToolbarID.back, placement: backButtonPlacement) {
             Button(action: onDismiss) {
                 Label("Back", systemImage: "chevron.left")
@@ -674,29 +671,145 @@ struct ReviewView: View {
             .accessibilityLabel("Back to Projects")
             .help("Back to Projects")
         }
-        // The only way back to the projects: it can't be taken out or moved.
         .customizationBehavior(.disabled)
         .visibilityPriority(.high)
+    }
 
-        ToolbarItem(id: ReviewToolbarID.previousPage, placement: .primaryAction) {
-            Button { navigationState.previousPage() } label: {
-                Label("Previous Page", systemImage: "chevron.left")
+    #if os(macOS)
+    // TOOLBAR ARRANGEMENT 2 of 4 (workaround, consider removing: see ToolbarArrangement.swift). The Mac's `reviewToolbar`, `ArrangedTools` and `toolButton`, from here to `#else`.
+    //
+    // The tools are declared in the order the person has them in (`ReviewToolbarID.arrangement`), which is only known at runtime. That is why they come out of a `ForEach` and are looked up by identifier, and it is the only reason for `ArrangedTools` and `toolButton`.
+    //
+    // NATIVE: a fixed order, written down tool by tool. SwiftUI keeps track of what a person changes. To go back, put this in place of everything from here to `#else`, which is iOS's own declaration and stays:
+    //
+    //     /// Put together from groups because `@ToolbarContentBuilder` takes at most ten items per block.
+    //     @ToolbarContentBuilder
+    //     private var reviewToolbar: some CustomizableToolbarContent {
+    //         backItem
+    //         standardTools
+    //         optionalTools
+    //     }
+    //
+    //     /// In the toolbar until someone takes them out: page order beside Previous / Next, then review status and progress as a group of their own.
+    //     @ToolbarContentBuilder
+    //     private var standardTools: some CustomizableToolbarContent {
+    //         // Page navigation outlasts everything else when the window narrows. (The [ and ] shortcuts live on the View menu commands.)
+    //         ToolbarItem(id: ReviewToolbarID.previousPage, placement: toolPlacement) { previousPageButton }
+    //             .visibilityPriority(.high)
+    //         ToolbarItem(id: ReviewToolbarID.nextPage, placement: toolPlacement) { nextPageButton }
+    //             .visibilityPriority(.high)
+    //         ToolbarItem(id: ReviewToolbarID.pageOrder, placement: toolPlacement) { pageOrderButton }
+    //             .reviewTool()
+    //
+    //         ToolbarSpacer(.fixed, placement: toolPlacement)
+    //
+    //         ToolbarItem(id: ReviewToolbarID.reviewStatus, placement: toolPlacement) { reviewStatusButton }
+    //             .reviewTool()
+    //         ToolbarItem(id: ReviewToolbarID.progress, placement: toolPlacement) { progressButton }
+    //             .reviewTool()
+    //     }
+    //
+    //     /// In the customization palette from the start.
+    //     @ToolbarContentBuilder
+    //     private var optionalTools: some CustomizableToolbarContent {
+    //         ToolbarItem(id: ReviewToolbarID.digest, placement: toolPlacement) { digestButton }
+    //             .reviewTool(showsByDefault: false)
+    //         ToolbarItem(id: ReviewToolbarID.export, placement: toolPlacement) { exportButton }
+    //             .reviewTool(showsByDefault: false)
+    //         ToolbarItem(id: ReviewToolbarID.addPages, placement: toolPlacement) { addPagesMenu }
+    //             .reviewTool(showsByDefault: false)
+    //         ToolbarItem(id: ReviewToolbarID.rotateCounterclockwise, placement: toolPlacement) { rotateCounterclockwiseButton }
+    //             .reviewTool(showsByDefault: false)
+    //         ToolbarItem(id: ReviewToolbarID.rotateClockwise, placement: toolPlacement) { rotateClockwiseButton }
+    //             .reviewTool(showsByDefault: false)
+    //         ToolbarItem(id: ReviewToolbarID.captureArtwork, placement: toolPlacement) { captureArtworkButton }
+    //             .reviewTool(showsByDefault: false)
+    //         ToolbarItem(id: ReviewToolbarID.lineGuide, placement: toolPlacement) { lineGuideToggle }
+    //             .reviewTool(showsByDefault: false)
+    //         ToolbarItem(id: ReviewToolbarID.chapter, placement: toolPlacement) { chapterButton }
+    //             .reviewTool(showsByDefault: false)
+    //         ToolbarItem(id: ReviewToolbarID.deletePage, placement: toolPlacement) { deletePageButton }
+    //             .reviewTool(showsByDefault: false)
+    //     }
+    //
+    // ⚠️ A tool that is added while the workaround is in belongs in that code too, or it is gone from the Mac's toolbar afterwards.
+
+    /// Back, then the tools in the order the person has them in, up to the text panel's divider. Those over the panel are in `textPanelToolbar`. The tools that aren't in the toolbar are declared last, as hidden, for the customization palette.
+    @ToolbarContentBuilder
+    private var reviewToolbar: some CustomizableToolbarContent {
+        backItem
+        ArrangedTools(slots: ReviewToolbarID.arrangement.window)
+        ArrangedTools(slots: ReviewToolbarID.arrangement.palette, isInToolbar: false)
+    }
+
+    /// The tools for some places in the toolbar, one after the other. Out of the toolbar, a tool is in the customization palette. (Goes with the workaround.)
+    ///
+    /// ⚠️ A type of its own, with nothing in it but the places. Written straight into `reviewToolbar`, SwiftUI would put the whole toolbar together again each time this view is updated: see `ArrangedTool`, which also says why the button isn't made here.
+    private struct ArrangedTools: CustomizableToolbarContent {
+        let slots: [ToolbarArrangement.Slot]
+        var isInToolbar = true
+
+        var body: some CustomizableToolbarContent {
+            ForEach(slots) { slot in
+                if slot.item == ToolbarArrangement.space {
+                    ToolbarSpacer(.fixed, placement: .primaryAction)
+                } else if slot.item == ToolbarArrangement.flexibleSpace {
+                    ToolbarSpacer(.flexible, placement: .primaryAction)
+                } else {
+                    ToolbarItem(id: slot.item, placement: .primaryAction) { ArrangedTool(item: slot.item) }
+                        .reviewTool(showsByDefault: isInToolbar)
+                        // Page navigation outlasts everything else when the window narrows.
+                        .visibilityPriority(slot.item == ReviewToolbarID.previousPage || slot.item == ReviewToolbarID.nextPage ? .high : .automatic)
+                }
             }
-            .disabled(!navigationState.hasPrevious)
-            .help("Previous Page")
         }
-        .visibilityPriority(.high)
+    }
 
-        ToolbarItem(id: ReviewToolbarID.nextPage, placement: .primaryAction) {
-            Button { navigationState.nextPage() } label: {
-                Label("Next Page", systemImage: "chevron.right")
-            }
-            .disabled(!navigationState.hasNext)
-            .help("Next Page")
+    /// The button that belongs to an identifier. `arrangedToolbar` makes them all and hands them to the toolbar. (Goes with the workaround. The buttons themselves stay: the native code and iOS use them by name.)
+    @ViewBuilder
+    private func toolButton(_ item: String) -> some View {
+        switch item {
+        case ReviewToolbarID.previousPage: previousPageButton
+        case ReviewToolbarID.nextPage: nextPageButton
+        case ReviewToolbarID.pageOrder: pageOrderButton
+        case ReviewToolbarID.reviewStatus: reviewStatusButton
+        case ReviewToolbarID.progress: progressButton
+        case ReviewToolbarID.digest: digestButton
+        case ReviewToolbarID.export: exportButton
+        case ReviewToolbarID.addPages: addPagesMenu
+        case ReviewToolbarID.rotateCounterclockwise: rotateCounterclockwiseButton
+        case ReviewToolbarID.rotateClockwise: rotateClockwiseButton
+        case ReviewToolbarID.captureArtwork: captureArtworkButton
+        case ReviewToolbarID.lineGuide: lineGuideToggle
+        case ReviewToolbarID.chapter: chapterButton
+        case ReviewToolbarID.deletePage: deletePageButton
+        default:
+            // Every one of `ReviewToolbarID.arrangement`'s tools needs a case here.
+            let _ = assertionFailure("There is no button for the tool “\(item)”.")
+            EmptyView()
         }
-        .visibilityPriority(.high)
+    }
+    #else
+    /// Put together from groups partly because `@ToolbarContentBuilder` takes at most ten items per block.
+    @ToolbarContentBuilder
+    private var reviewToolbar: some CustomizableToolbarContent {
+        navigationToolbarItems
+        standardTools
+        optionalTools
+        ToolbarOverflowMenu { overflowMenuContent }
+    }
 
-        #if os(iOS)
+    /// Back and page navigation. They outlast everything else when the window narrows. (The [ and ] shortcuts live on the View menu commands.)
+    @ToolbarContentBuilder
+    private var navigationToolbarItems: some CustomizableToolbarContent {
+        backItem
+
+        ToolbarItem(id: ReviewToolbarID.previousPage, placement: .primaryAction) { previousPageButton }
+            .visibilityPriority(.high)
+
+        ToolbarItem(id: ReviewToolbarID.nextPage, placement: .primaryAction) { nextPageButton }
+            .visibilityPriority(.high)
+
         // Compact width has no thumbnail sidebar; the page grid sheet stands in for it.
         ToolbarItem(id: ReviewToolbarID.pageGrid, placement: .primaryAction) {
             Button { showPageGrid = true } label: {
@@ -704,25 +817,11 @@ struct ReviewView: View {
             }
         }
         .hidden(!isCompact)
-        #endif
     }
 
-    /// The tools that are in the toolbar until someone takes them out: page order, review status and progress — and on iOS, Digest and the text panel's toggle.
+    /// The tools that are in the toolbar until someone takes them out: review status, page order, progress, Digest and the text panel's toggle.
     @ToolbarContentBuilder
     private var standardTools: some CustomizableToolbarContent {
-        #if os(macOS)
-        // The Mac's arrangement: page order beside Previous / Next, then review status and progress as a group of their own.
-        ToolbarItem(id: ReviewToolbarID.pageOrder, placement: toolPlacement) { pageOrderButton }
-            .reviewTool()
-
-        ToolbarSpacer(.fixed, placement: toolPlacement)
-
-        ToolbarItem(id: ReviewToolbarID.reviewStatus, placement: toolPlacement) { reviewStatusButton }
-            .reviewTool()
-
-        ToolbarItem(id: ReviewToolbarID.progress, placement: toolPlacement) { progressButton }
-            .reviewTool()
-        #else
         ToolbarItem(id: ReviewToolbarID.reviewStatus, placement: toolPlacement) { reviewStatusButton }
             .reviewTool(isCompact: isCompact)
 
@@ -741,24 +840,13 @@ struct ReviewView: View {
         ToolbarItem(id: ReviewToolbarID.textPanel, placement: toolPlacement) { textPanelToggle }
             .reviewTool()
             .hidden(isCompact)
-        #endif
     }
 
-    /// The tools that start out in the customization palette. On iOS they are in the overflow menu as well, whether or not someone has put them in the bar — except the two rotation tools, which the menu's Adjust submenu already covers.
+    /// The tools that start out in the customization palette. They are in the overflow menu as well, whether or not someone has put them in the bar — except the two rotation tools, which the menu's Adjust submenu already covers.
     @ToolbarContentBuilder
     private var optionalTools: some CustomizableToolbarContent {
-        #if os(macOS)
-        ToolbarItem(id: ReviewToolbarID.digest, placement: toolPlacement) { digestButton }
+        ToolbarItem(id: ReviewToolbarID.export, placement: toolPlacement) { exportButton }
             .reviewTool(showsByDefault: false)
-        #endif
-
-        ToolbarItem(id: ReviewToolbarID.export, placement: toolPlacement) {
-            ExportProjectTextButton(showsEllipsis: toolTitlesShowEllipsis) {
-                openExportPanel()
-            }
-            .help("Export Project Text")
-        }
-        .reviewTool(showsByDefault: false)
 
         // iPhone adds pages from the page grid, rotates from the Adjust submenu and deletes from the grid's page menu: Add Pages, the two rotations and Delete Page would only make its overflow menu longer.
         ToolbarItem(id: ReviewToolbarID.addPages, placement: toolPlacement) { addPagesMenu }
@@ -766,50 +854,46 @@ struct ReviewView: View {
             .hidden(isCompact)
 
         // The overflow menu already has rotation, under Adjust: these two are buttons only, never menu items of their own.
-        ToolbarItem(id: ReviewToolbarID.rotateCounterclockwise, placement: toolPlacement) {
-            ActionPagesRotationButton(navigationState: navigationState, direction: .counterclockwise)
-                .help("Rotate Counterclockwise")
-        }
-        .reviewTool(showsByDefault: false, isInOverflowContent: true)
-        .hidden(isCompact)
+        ToolbarItem(id: ReviewToolbarID.rotateCounterclockwise, placement: toolPlacement) { rotateCounterclockwiseButton }
+            .reviewTool(showsByDefault: false, isInOverflowContent: true)
+            .hidden(isCompact)
 
-        ToolbarItem(id: ReviewToolbarID.rotateClockwise, placement: toolPlacement) {
-            ActionPagesRotationButton(navigationState: navigationState, direction: .clockwise)
-                .help("Rotate Clockwise")
-        }
-        .reviewTool(showsByDefault: false, isInOverflowContent: true)
-        .hidden(isCompact)
+        ToolbarItem(id: ReviewToolbarID.rotateClockwise, placement: toolPlacement) { rotateClockwiseButton }
+            .reviewTool(showsByDefault: false, isInOverflowContent: true)
+            .hidden(isCompact)
 
-        ToolbarItem(id: ReviewToolbarID.captureArtwork, placement: toolPlacement) {
-            CaptureArtworkButton(
-                page: navigationState.currentPage,
-                action: toggleCapture,
-                showsEllipsis: toolTitlesShowEllipsis
-            )
-            .help("Capture Artwork")
-        }
-        .reviewTool(showsByDefault: false)
+        ToolbarItem(id: ReviewToolbarID.captureArtwork, placement: toolPlacement) { captureArtworkButton }
+            .reviewTool(showsByDefault: false)
 
-        ToolbarItem(id: ReviewToolbarID.lineGuide, placement: toolPlacement) {
-            LineGuideToggle(isOn: $showLineGuide)
-                .help("Line Guide")
-        }
-        .reviewTool(showsByDefault: false)
+        ToolbarItem(id: ReviewToolbarID.lineGuide, placement: toolPlacement) { lineGuideToggle }
+            .reviewTool(showsByDefault: false)
 
-        ToolbarItem(id: ReviewToolbarID.chapter, placement: toolPlacement) {
-            ChapterTitleButton(page: navigationState.currentPage, onEdit: {
-                if let page = navigationState.currentPage { navigationState.beginTitlingChapter(at: page) }
-            })
-                .help(navigationState.currentPage?.sectionTitle != nil ? "Edit Chapter Title" : "Mark Chapter Start")
-        }
-        .reviewTool(showsByDefault: false)
+        ToolbarItem(id: ReviewToolbarID.chapter, placement: toolPlacement) { chapterButton }
+            .reviewTool(showsByDefault: false)
 
         ToolbarItem(id: ReviewToolbarID.deletePage, placement: toolPlacement) { deletePageButton }
             .reviewTool(showsByDefault: false)
             .hidden(isCompact)
     }
+    #endif
 
     // MARK: Toolbar buttons
+
+    private var previousPageButton: some View {
+        Button { navigationState.previousPage() } label: {
+            Label("Previous Page", systemImage: "chevron.left")
+        }
+        .disabled(!navigationState.hasPrevious)
+        .help("Previous Page")
+    }
+
+    private var nextPageButton: some View {
+        Button { navigationState.nextPage() } label: {
+            Label("Next Page", systemImage: "chevron.right")
+        }
+        .disabled(!navigationState.hasNext)
+        .help("Next Page")
+    }
 
     private var pageOrderButton: some View {
         PageOrderButton(navigationState: navigationState)
@@ -884,6 +968,44 @@ struct ReviewView: View {
         .help("Add Pages")
     }
 
+    private var exportButton: some View {
+        ExportProjectTextButton(showsEllipsis: toolTitlesShowEllipsis) {
+            openExportPanel()
+        }
+        .help("Export Project Text")
+    }
+
+    private var rotateCounterclockwiseButton: some View {
+        ActionPagesRotationButton(navigationState: navigationState, direction: .counterclockwise)
+            .help("Rotate Counterclockwise")
+    }
+
+    private var rotateClockwiseButton: some View {
+        ActionPagesRotationButton(navigationState: navigationState, direction: .clockwise)
+            .help("Rotate Clockwise")
+    }
+
+    private var captureArtworkButton: some View {
+        CaptureArtworkButton(
+            page: navigationState.currentPage,
+            action: toggleCapture,
+            showsEllipsis: toolTitlesShowEllipsis
+        )
+        .help("Capture Artwork")
+    }
+
+    private var lineGuideToggle: some View {
+        LineGuideToggle(isOn: $showLineGuide)
+            .help("Line Guide")
+    }
+
+    private var chapterButton: some View {
+        ChapterTitleButton(page: navigationState.currentPage, onEdit: {
+            if let page = navigationState.currentPage { navigationState.beginTitlingChapter(at: page) }
+        })
+            .help(navigationState.currentPage?.sectionTitle != nil ? "Edit Chapter Title" : "Mark Chapter Start")
+    }
+
     private var deletePageButton: some View {
         ActionPagesDeleteButton(navigationState: navigationState, showsEllipsis: toolTitlesShowEllipsis) {
             showDeletePageConfirmation = true
@@ -896,9 +1018,16 @@ struct ReviewView: View {
     /// ⚠️ It is declared with the same toolbar id as the rest, and its item has an identifier. One item without an identifier anywhere in the window — a plain `.toolbar { }` here is enough — and the whole toolbar silently stops being customizable (checked on macOS 27: `NSToolbar.allowsUserCustomization` comes out `false` and Customize Toolbar… disappears). The toggle itself is fixed: it belongs to the panel and stays above it.
     @ToolbarContentBuilder
     private var textPanelToolbar: some CustomizableToolbarContent {
-        ToolbarSpacer(.flexible)
+        // TOOLBAR ARRANGEMENT 3 of 4 (workaround, consider removing: see ToolbarArrangement.swift). Whatever someone has put over the panel is declared here, on either side of the toggle. Until they do, that is the flexible space.
+        // NATIVE: only the space and the toggle, whatever someone puts beside them. To go back, this is the whole content:
+        //
+        //     ToolbarSpacer(.flexible)
+        //     ToolbarItem(id: ReviewToolbarID.textPanel) { textPanelToggle }
+        //         .customizationBehavior(.disabled)
+        ArrangedTools(slots: ReviewToolbarID.arrangement.panel)
         ToolbarItem(id: ReviewToolbarID.textPanel) { textPanelToggle }
             .customizationBehavior(.disabled)
+        ArrangedTools(slots: ReviewToolbarID.arrangement.trailing)
     }
     #endif
 
@@ -1499,7 +1628,7 @@ struct ReviewView: View {
 
 // MARK: - Toolbar identity
 
-/// The identifiers of the review toolbar and of its items. The system files a person's arrangement of the toolbar under them — on the Mac in the app's defaults (`NSToolbar Configuration review`), on iPad likewise — so they are a storage format: **never rename one, and never give one to a different control.** A new item gets a new identifier.
+/// The identifiers of the review toolbar and of its items. The system files a person's arrangement of the toolbar under them — on the Mac in the app's defaults (`NSToolbar Configuration review`), on iPad likewise — so they are a storage format: **never rename one, and never give one to a different control.** A new item gets a new identifier. On the Mac a new tool also goes into `arrangement` (which says where else).
 private enum ReviewToolbarID {
     static let toolbar = "review"
 
@@ -1522,6 +1651,23 @@ private enum ReviewToolbarID {
     static let lineGuide = "lineGuide"
     static let chapter = "chapter"
     static let deletePage = "deletePage"
+
+    #if os(macOS)
+    // TOOLBAR ARRANGEMENT 4 of 4 (workaround, consider removing: see ToolbarArrangement.swift).
+    // NATIVE: nothing. The default order is the order `ReviewView.standardTools` and `optionalTools` are written in (the native code at 2 of 4), and the order the person has is SwiftUI's business.
+    //
+    // ⚠️ A new tool goes into `tools`, into `ReviewView.toolButton`, and into the native code at 2 of 4.
+
+    /// The Mac's tools. In the toolbar until someone changes it (`standard`) are page order beside Previous / Next, then review status and progress as a group of their own; the others start out in the palette.
+    static let arrangement = ToolbarArrangement(
+        toolbarID: toolbar, first: back, last: textPanel,
+        standard: .init(
+            window: [previousPage, nextPage, pageOrder, ToolbarArrangement.space, reviewStatus, progress],
+            panel: [ToolbarArrangement.flexibleSpace]
+        ),
+        tools: [previousPage, nextPage, pageOrder, reviewStatus, progress, digest, export, addPages, rotateCounterclockwise, rotateClockwise, captureArtwork, lineGuide, chapter, deletePage]
+    )
+    #endif
 }
 
 private extension CustomizableToolbarContent {

@@ -24,7 +24,7 @@ struct ProgressPopover: View {
 
                     Spacer()
 
-                    Text(Int(progress * 100), format: .percent)
+                    Text(Document.percentReviewed(donePageCount, of: totalPageCount), format: .percent)
                         .font(.caption)
                         .foregroundStyle(Color.secondary)
                 } else {

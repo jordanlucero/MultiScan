@@ -29,7 +29,7 @@ struct ToolbarArrangementTests {
     /// An arrangement of a toolbar of its own, with `saved` as the layout AppKit left in the defaults. It is on, whatever launch arguments the tests run with.
     private func makeArrangement(saved: [String]? = nil, isOn: Bool = true) -> ToolbarArrangement {
         let id = "test-\(UUID().uuidString)"
-        let defaults = Fixtures.defaults(id)
+        let defaults = Fixtures.defaults("toolbar")
         if let saved { defaults.set(["TB Item Identifiers": saved], forKey: "NSToolbar Configuration \(id)") }
         return ToolbarArrangement(
             toolbarID: id, first: "back", last: "panel",

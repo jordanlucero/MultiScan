@@ -4,9 +4,9 @@
 import Foundation
 import PDFKit
 import CoreGraphics
-import CoreImage
 import UniformTypeIdentifiers
 import ImageIO
+import Synchronization
 
 /// Errors that can occur during PDF import
 nonisolated enum PDFImportError: LocalizedError {
@@ -24,7 +24,7 @@ nonisolated enum PDFImportError: LocalizedError {
         case .noPages:
             return String(localized: "This PDF is empty.")
         case .renderingFailed(let page):
-            return String(localized: "Failed to render page \(page).")
+            return String(localized: "Failed to render page \(PageDisplayLabel.numeral(page)).")
         }
     }
 }
@@ -37,6 +37,8 @@ nonisolated extension PDFImportError: CustomLocalizedStringResourceConvertible {
 /// One page of a PDF, ready to draw on any thread.
 ///
 /// `PDFDocument` itself stays on the task that opened it: PDFKit makes no promise about `page(at:)` being called from several threads at once (it creates its page objects lazily). What the render tasks get is the Core Graphics page underneath — `CGPDFPage` drawing *is* thread-safe — and the rotation, both read up front. The page keeps its document alive.
+///
+/// That page is only what is printed on it. A filled-in form field, typed text, a stamp or a signature added in Preview is an *annotation*, which only PDFKit draws. A page that has any is therefore drawn by `renderAnnotatedPage`, on the task that owns the document, one after another; its encoding goes to the render tasks like the rest.
 private nonisolated struct RenderablePage: @unchecked Sendable {
     let reference: CGPDFPage
     /// 0, 90, 180, or 270.
@@ -53,6 +55,10 @@ nonisolated enum PDFImportService {
         /// 1-based numbers of the pages that couldn't be rendered or encoded and were left out. The caller tells the user: a 300-page PDF that quietly arrives as 298 pages is a mistake nobody notices until the book is exported.
         var failedPages: [Int] = []
     }
+
+    /// How many pages have been rendered since the app was started, whoever asked for them. Rendering a long PDF takes minutes, and until it is done this is all there is to see of it (`NewProjectProgress`).
+    static var renderedPageCount: Int { renderedPages.load(ordering: .relaxed) }
+    private static let renderedPages = Atomic<Int>(0)
 
     /// Quickly get the page count from a PDF without rendering
     /// - Parameter url: PDF file URL
@@ -88,6 +94,10 @@ nonisolated enum PDFImportService {
             return RenderablePage(reference: reference, rotation: page.rotation)
         }
 
+        let annotatedPages = Set((0..<pageCount).filter { index in
+            document.page(at: index).map(preparingAnnotations(of:)) ?? false
+        })
+
         // Each in-flight page holds a full bitmap plus the HEIC encoder's working buffers, so concurrency is bounded by memory as well as cores — iOS kills the app outright when it exceeds its limit. That leaves no crash report; with lldb attached it shows as `EXC_RESOURCE`.
         let memoryBound = Int(ProcessInfo.processInfo.physicalMemory / (2 * 1024 * 1024 * 1024))
         let maxConcurrency = max(1, min(ProcessInfo.processInfo.activeProcessorCount, 6, memoryBound))
@@ -106,12 +116,18 @@ nonisolated enum PDFImportService {
                     inFlight -= 1
                 }
 
+                // Here, not in the task below: this is PDFKit's part, and the document's own task is this one.
+                try Task.checkCancellation()
+                let isAnnotated = annotatedPages.contains(pageIndex)
+                let drawn = isAnnotated ? autoreleasepool { document.page(at: pageIndex).flatMap { renderAnnotatedPage($0, dpi: dpi) } } : nil
+
                 group.addTask(priority: .utility) {
                     try Task.checkCancellation()
                     let data: Data? = autoreleasepool {
-                        guard let cgImage = renderPage(page, dpi: dpi) else { return nil }
+                        guard let cgImage = isAnnotated ? drawn : renderPage(page, dpi: dpi) else { return nil }
                         return PlatformImage.encode(cgImage, as: .heic, quality: 0.8)
                     }
+                    renderedPages.add(1, ordering: .relaxed)
                     // A long PDF's pages all wait here until the last one is done; they wait on disk, not in memory.
                     return (pageIndex, data.map(ImportScratch.spilled))
                 }
@@ -130,7 +146,7 @@ nonisolated enum PDFImportService {
         for (pageIndex, data) in rendered.enumerated() {
             let pageNumber = pageIndex + 1
             if let data {
-                result.pages.append((data: data, fileName: String(localized: "Page \(pageNumber)")))
+                result.pages.append((data: data, fileName: PageDisplayLabel.plain(number: pageNumber, total: rendered.count).short))
             } else {
                 result.failedPages.append(pageNumber)
             }
@@ -142,9 +158,6 @@ nonisolated enum PDFImportService {
         return result
     }
 
-    /// Shared CIContext for rotating rendered pages (thread-safe, reusable)
-    private static let ciContext = CIContext()
-
     /// Upper bound on a rendered page's pixel count (~A3 at 300 DPI). Large-format pages (posters, plans) are rendered at a lower DPI instead of allocating hundreds of megabytes each.
     private static let maxPixelsPerPage: CGFloat = 18_000_000
 
@@ -155,26 +168,17 @@ nonisolated enum PDFImportService {
         return Int(whole)
     }
 
-    /// Render a single PDF page to a CGImage
-    /// - Parameters:
-    ///   - page: PDF page to render
-    ///   - dpi: Target resolution in dots per inch
-    /// - Returns: Rendered CGImage, or nil if rendering failed
-    private static func renderPage(_ page: RenderablePage, dpi: CGFloat) -> CGImage? {
-        let cgPDFPage = page.reference
-        let pageRotation = page.rotation // 0, 90, 180, or 270
-        // Get the raw (unrotated) cropBox directly from Core Graphics.
-        // Provides  actual stored dimensions. Falls back to mediaBox if no cropBox is defined.
-        let rawBox = cgPDFPage.getBoxRect(.cropBox)
+    /// A white canvas for a page whose box is `size` (in points, turned the way it will be drawn), scaled so that a point is a point. `nil` when the box gives no usable size.
+    private static func canvas(for size: CGSize, dpi: CGFloat) -> CGContext? {
         var scale = dpi / 72.0 // PDF points are 72 per inch
-        let pixelCount = rawBox.width * rawBox.height * scale * scale
+        let pixelCount = size.width * size.height * scale * scale
         if pixelCount > maxPixelsPerPage {
             scale *= (maxPixelsPerPage / pixelCount).squareRoot()
         }
 
         // The cap above bounds the page's *area*, not each side: a page box a file declares as 1e35 × 1 points still has a width far past `Int.max` after scaling, and converting that traps. Checked as floating point first, so such a page is reported as one that couldn't be rendered and the rest of the PDF comes in.
-        guard let width = pixelDimension(rawBox.width * scale),
-              let height = pixelDimension(rawBox.height * scale) else { return nil }
+        guard let width = pixelDimension(size.width * scale),
+              let height = pixelDimension(size.height * scale) else { return nil }
 
         guard let context = CGContext(
             data: nil,
@@ -195,11 +199,47 @@ nonisolated enum PDFImportService {
 
         // Scale context to match DPI
         context.scaleBy(x: scale, y: scale)
+        return context
+    }
+
+    /// Whether `page` has annotations that belong in its picture. Those that don't are turned off, in the document in memory only: links and pop-up windows show nothing on paper, and a note's icon stands over the text it is about.
+    private static func preparingAnnotations(of page: PDFPage) -> Bool {
+        var hasContent = false
+        for annotation in page.annotations where annotation.shouldDisplay {
+            switch annotation.type {
+            case "Link", "Popup", "Text": annotation.shouldDisplay = false
+            default: hasContent = true
+            }
+        }
+        return hasContent
+    }
+
+    /// A page with its annotations, drawn by PDFKit. Unlike the drawing below, PDFKit's applies the page's rotation and the offset of its crop box itself, to the annotations as to the page — which is why the annotations can't simply be drawn on top of what `renderPage` draws.
+    private static func renderAnnotatedPage(_ page: PDFPage, dpi: CGFloat) -> CGImage? {
+        guard let box = page.pageRef?.getBoxRect(.cropBox) else { return nil }
+        let isOnItsSide = page.rotation % 180 != 0
+        guard let context = canvas(for: isOnItsSide ? CGSize(width: box.height, height: box.width) : box.size, dpi: dpi) else { return nil }
+        page.draw(with: .cropBox, to: context)
+        return context.makeImage()
+    }
+
+    /// Render a single PDF page to a CGImage
+    /// - Parameters:
+    ///   - page: PDF page to render
+    ///   - dpi: Target resolution in dots per inch
+    /// - Returns: Rendered CGImage, or nil if rendering failed
+    private static func renderPage(_ page: RenderablePage, dpi: CGFloat) -> CGImage? {
+        let cgPDFPage = page.reference
+        let pageRotation = page.rotation // 0, 90, 180, or 270
+        // Get the raw (unrotated) cropBox directly from Core Graphics.
+        // Provides  actual stored dimensions. Falls back to mediaBox if no cropBox is defined.
+        let rawBox = cgPDFPage.getBoxRect(.cropBox)
+        guard let context = canvas(for: rawBox.size, dpi: dpi) else { return nil }
 
         // Render into the raw (unrotated) dimensions. We counter-rotate the
         // page's intrinsic rotation so getDrawingTransform maps content 1:1
         // into our context without any fitting/letterboxing artifacts.
-        // The actual rotation is applied afterwards via CIImage.oriented().
+        // The actual rotation is applied afterwards.
         let counterRotation = Int32((360 - pageRotation) % 360)
         let drawRect = CGRect(origin: .zero, size: rawBox.size)
         let transform = cgPDFPage.getDrawingTransform(
@@ -211,15 +251,6 @@ nonisolated enum PDFImportService {
         guard let cgImage = context.makeImage() else { return nil }
 
         // Apply page rotation to the rendered image
-        guard pageRotation != 0 else { return cgImage }
-
-        let orientation: CGImagePropertyOrientation = switch pageRotation {
-        case 90: .right
-        case 180: .down
-        case 270: .left
-        default: .up
-        }
-        let rotated = CIImage(cgImage: cgImage).oriented(orientation)
-        return ciContext.createCGImage(rotated, from: rotated.extent)
+        return PlatformImage.rotated(cgImage, clockwise: pageRotation)
     }
 }

@@ -12,7 +12,15 @@
 //
 //  ## Legacy Migration
 //  Versions prior to 2.0 stored JSON-encoded SwiftUI `AttributedString` (Codable).
-//  `attributedString(from:)` sniffs the format: RTF begins with `{\rtf`, a flattened RTFD package begins with `rtfd`; anything else is tried as legacy JSON. Migration is lazy: reads accept all formats forever, writes always produce RTF/RTFD.
+//  `decodedText(from:)` sniffs the format: RTF begins with `{\rtf`, a flattened RTFD package begins with `rtfd`; anything else is tried as legacy JSON. Migration is lazy: reads accept all formats forever, writes always produce RTF/RTFD.
+//
+//  ⚠️ Legacy JSON has no first byte to go by. Text with formatting is an array (`[`), but **text without any — nearly every page of a 1.6 library — is a bare JSON string**, so it begins with a quotation mark. A check for `{` or `[` once turned all of those pages into blank ones.
+//
+//  ## Empty, or not readable?
+//  `decodedText(from:)` returns `nil` for data it can't read and an empty string for a page without text. Whoever writes something down on the strength of a decode has to tell the two apart; `attributedString(from:)`, which doesn't, is for text that has nothing else to fall back on. A page has its plain-text mirror, and `text(from:orPlainText:)` takes that where the data gives nothing.
+//
+//  ## Text Scaling
+//  The systems tag RTF with a text scaling mode, 0 for the Mac and 1 for iOS, and by default each converts the sizes of the other's files when it reads them. The Mac's 13 pt came out at 16.9 pt on iOS, and 13 pt from iOS at 10 pt on the Mac. Stored sizes are in one unit everywhere here, so nothing may be converted: files are read *and* written as standard scaling. Pages that an earlier preview build saved again on the other system carry a converted size; `undoingTextScaling(in:)` puts those right when they are read. It knows them by the exact size, 16.883 or 10.01 pt: a page pasted together from 10 or 17 pt text is one the user made.
 //
 //  ## Font Normalization
 //  Fonts are normalized at the storage boundary so content is portable:
@@ -66,6 +74,20 @@ nonisolated enum PageTextStyle {
         #else
         return .preferredFont(forTextStyle: .body)
         #endif
+    }
+
+    /// The color text is shown in, light or dark with the system.
+    static var displayColor: PlatformColor {
+        #if os(macOS)
+        .labelColor
+        #else
+        .label
+        #endif
+    }
+
+    /// How text typed into an empty page is set.
+    static var displayAttributes: [NSAttributedString.Key: Any] {
+        [.font: displayFont, .foregroundColor: displayColor]
     }
 
     /// Size multipliers for heading levels relative to the body size (1 = largest). Level 0 / unknown = body.
@@ -157,7 +179,7 @@ nonisolated enum RichTextArchiver {
     static func rtfData(from attributedString: NSAttributedString) -> Data? {
         try? attributedString.data(
             from: NSRange(location: 0, length: attributedString.length),
-            documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]
+            documentAttributes: documentAttributes(for: .rtf)
         )
     }
 
@@ -165,8 +187,17 @@ nonisolated enum RichTextArchiver {
     static func rtfdData(from attributedString: NSAttributedString) -> Data? {
         try? attributedString.data(
             from: NSRange(location: 0, length: attributedString.length),
-            documentAttributes: [.documentType: NSAttributedString.DocumentType.rtfd]
+            documentAttributes: documentAttributes(for: .rtfd)
         )
+    }
+
+    /// See "Text Scaling" at the top of the file.
+    private static func documentAttributes(for type: NSAttributedString.DocumentType) -> [NSAttributedString.DocumentAttributeKey: Any] {
+        [
+            .documentType: type,
+            .textScaling: NSTextScalingType.standard.rawValue,
+            .sourceTextScaling: NSTextScalingType.standard.rawValue
+        ]
     }
 
     /// Whether any run carries an `NSTextAttachment`.
@@ -184,8 +215,20 @@ nonisolated enum RichTextArchiver {
 
     // MARK: Decoding (format-sniffing)
 
-    /// Decodes persisted page text, accepting the current RTF/RTFD formats and the legacy JSON-encoded `AttributedString` format. Returns an empty string for nil or undecodable data.
+    /// Decodes persisted text for showing it. Returns an empty string for nil or undecodable data; see `decodedText(from:)` for telling them apart.
     static func attributedString(from data: Data?) -> NSAttributedString {
+        decodedText(from: data) ?? NSAttributedString()
+    }
+
+    /// A page's text: the stored data, or the plain-text mirror when there is no data or none that can be read. Then the mirror is the copy that is left, and everything that shows, exports or adds to a page has to start from it. (A page without text has data that decodes to an empty string.)
+    static func text(from data: Data?, orPlainText mirror: String) -> NSAttributedString {
+        if let data, !data.isEmpty, let decoded = decodedText(from: data) { return decoded }
+        return NSAttributedString(string: mirror, attributes: [.font: PageTextStyle.storageFont])
+    }
+
+    /// Decodes persisted page text, accepting the current RTF/RTFD formats and the legacy JSON-encoded `AttributedString` format.
+    /// - Returns: an empty string when there is no data, `nil` when there is data that can't be decoded. In that case the page's text isn't empty but unknown, and nothing may be stored as if it were.
+    static func decodedText(from data: Data?) -> NSAttributedString? {
         guard let data, !data.isEmpty else { return NSAttributedString() }
 
         if isRTF(data), let decoded = decodeRTF(data) {
@@ -202,7 +245,7 @@ nonisolated enum RichTextArchiver {
             return decoded
         }
         print("⚠️ RichTextArchiver: unrecognized rich text data format (\(data.count) bytes)")
-        return NSAttributedString()
+        return nil
     }
 
     /// RTF documents always begin with the ASCII bytes `{\rtf`.
@@ -223,25 +266,51 @@ nonisolated enum RichTextArchiver {
 
     /// Decodes RTF data. Safe off the main thread (RTF import does not use WebKit).
     static func decodeRTF(_ data: Data) -> NSAttributedString? {
-        try? NSAttributedString(
-            data: data,
-            options: [.documentType: NSAttributedString.DocumentType.rtf],
-            documentAttributes: nil
-        )
+        try? undoingTextScaling(in: NSAttributedString(data: data, options: readingOptions(for: .rtf), documentAttributes: nil))
     }
 
-    /// Decodes a flattened RTFD package. Attachments come back as plain `NSTextAttachment`s carrying their `fileWrapper` (filename + contents), which is how `CaptureAttachment`/`TableAttachment` recognize their own.
+    /// Decodes a flattened RTFD package. Attachments come back as plain `NSTextAttachment`s carrying their `fileWrapper` (filename + contents), which is what `InlineAttachments.kind(of:)` tells the app's own by.
     static func decodeRTFD(_ data: Data) -> NSAttributedString? {
-        try? NSAttributedString(
-            data: data,
-            options: [.documentType: NSAttributedString.DocumentType.rtfd],
-            documentAttributes: nil
-        )
+        try? undoingTextScaling(in: NSAttributedString(data: data, options: readingOptions(for: .rtfd), documentAttributes: nil))
     }
 
-    /// Extracts plain text from persisted data (search, statistics, TTS), without attachment placeholders.
-    static func plainText(from data: Data?) -> String {
-        attributedString(from: data).string.strippingAttachmentCharacters()
+    /// See "Text Scaling" at the top of the file. Without both options, iOS converts even a file that is marked as standard.
+    private static func readingOptions(for type: NSAttributedString.DocumentType) -> [NSAttributedString.DocumentReadingOptionKey: Any] {
+        [
+            .documentType: type,
+            .sourceTextScaling: NSTextScalingType.standard.rawValue,
+            .targetTextScaling: NSTextScalingType.standard.rawValue
+        ]
+    }
+
+    /// The two factors by which a preview build could have changed a page's sizes: a Mac page saved again on iOS, and the other way round.
+    private static let convertedScales: [CGFloat] = [1 / 0.77, 0.77]
+
+    /// How far, in points, a page's body text may be from exactly the converted size. RTF keeps thousandths of a point. ⚠️ No wider: 10 pt is only a hundredth away from 10.01, and text pasted at 10 pt would be made 13 pt for good.
+    private static let convertedSizeTolerance: CGFloat = 0.005
+
+    /// Brings a page whose sizes were converted from one system's text scaling to the other's (see the top of the file) back to the storage size. Told by the size most of the page's text has: a single run can be a level 2 heading, which is 1.35 times the body size and too close to 1.3 to judge by itself.
+    private static func undoingTextScaling(in text: NSAttributedString) -> NSAttributedString {
+        let fullRange = NSRange(location: 0, length: text.length)
+        var lengths: [CGFloat: Int] = [:]
+        text.enumerateAttribute(.font, in: fullRange) { value, range, _ in
+            if let font = value as? PlatformFont { lengths[font.pointSize, default: 0] += range.length }
+        }
+        guard let bodySize = lengths.max(by: { $0.value < $1.value })?.key,
+              let scale = convertedScales.first(where: { abs(bodySize - PageTextStyle.storageFontSize * $0) < convertedSizeTolerance }) else { return text }
+
+        let result = NSMutableAttributedString(attributedString: text)
+        text.enumerateAttribute(.font, in: fullRange) { value, range, _ in
+            guard let font = value as? PlatformFont else { return }
+            // To a tenth of a point, which is finer than any size the app sets, so that body text is exactly 13 again.
+            result.addAttribute(.font, value: font.withSize((font.pointSize / scale * 10).rounded() / 10), range: range)
+        }
+        return result
+    }
+
+    /// A page's words from persisted data, as `Page.plainText` mirrors them: tables as text, no attachment placeholders. `nil` when the data can't be decoded.
+    static func plainText(from data: Data?) -> String? {
+        decodedText(from: data).map(InlineAttachments.searchablePlainText)
     }
 
     // MARK: Legacy JSON Decoding (pre-2.0 format)
@@ -251,12 +320,11 @@ nonisolated enum RichTextArchiver {
     /// from `inlinePresentationIntent` (Markdown-style) or the SwiftUI `Font` attribute
     /// (set by the old formatting toolbar); underline/strikethrough map directly.
     static func decodeLegacyJSON(_ data: Data) -> NSAttributedString? {
-        // JSON starts with `{` or `[`; skip the (expensive, throwing) decode attempt for anything else.
-        guard let first = data.first, first == 0x7B || first == 0x5B else { return nil }
-        guard let legacy = try? JSONDecoder().decode(AttributedString.self, from: data) else {
-            return nil
-        }
+        (try? JSONDecoder().decode(AttributedString.self, from: data)).map(storageText)
+    }
 
+    /// The text of a 1.x page as it is stored now. Also what the text of a 1.5 library is recovered with (`TextExportCacheService.recoverText(of:)`).
+    static func storageText(from legacy: AttributedString) -> NSAttributedString {
         let result = NSMutableAttributedString()
         let baseFont = PageTextStyle.storageFont
 
@@ -334,12 +402,7 @@ nonisolated enum RichTextArchiver {
     /// at draw time. `normalizedForStorage` strips it again, so it never persists.
     static func applyingDisplayColor(_ attributedString: NSAttributedString) -> NSAttributedString {
         let result = NSMutableAttributedString(attributedString: attributedString)
-        let fullRange = NSRange(location: 0, length: result.length)
-        #if os(macOS)
-        result.addAttribute(.foregroundColor, value: NSColor.labelColor, range: fullRange)
-        #else
-        result.addAttribute(.foregroundColor, value: UIColor.label, range: fullRange)
-        #endif
+        result.addAttribute(.foregroundColor, value: PageTextStyle.displayColor, range: NSRange(location: 0, length: result.length))
         return result
     }
 }

@@ -66,7 +66,6 @@ struct PageImagePlannerTests {
         #expect(fitted.width <= 3 * 168 && fitted.height <= 4 * 168)
         #expect(fitted.height > 640)
         #expect(geometry.tiles(width: fitted.width, height: fitted.height) == 12)
-        #expect(geometry.tokens(width: width, height: height) == 12 * 16 + 3)
         // The page's shape is kept.
         #expect(abs(Double(fitted.width) / Double(fitted.height) - Double(width) / Double(height)) < 0.01)
 
@@ -74,6 +73,27 @@ struct PageImagePlannerTests {
         let strip = geometry.fittedSize(width: width, height: height / 4)
         #expect(strip.width > fitted.width * 3 / 2)
         #expect(geometry.tiles(width: strip.width, height: strip.height) <= geometry.maximumTiles)
+    }
+
+    @Test("One question the model doesn't answer ends the measurement, and is not taken for its limit")
+    func aFailedMeasurementIsNoMeasurement() async throws {
+        // A model like the one measured: beyond twelve tiles a picture costs what nine do.
+        func cost(_ width: Int, _ height: Int) -> Int {
+            let tiles = geometry.tiles(width: width, height: height)
+            return (tiles > geometry.maximumTiles ? 9 : tiles) * geometry.tokensPerTile + geometry.tokenOverhead
+        }
+        var asked = 0
+        #expect(await ModelImageGeometry.measuring { asked += 1; return cost($0, $1) } == geometry)
+
+        // Busy once, whichever question that is: nothing to keep.
+        for failing in 1...asked {
+            var count = 0
+            let measured = await ModelImageGeometry.measuring { width, height in
+                count += 1
+                return count == failing ? nil : cost(width, height)
+            }
+            #expect(measured == nil, "question \(failing) of \(asked)")
+        }
     }
 
     @Test func aPictureIsNeverScaledUp() {

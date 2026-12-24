@@ -44,6 +44,7 @@ private nonisolated let countedThings: [(kind: String, tops: [[String]])] = {
     func tops(_ line: (Int) -> [String]) -> [[String]] { (1...7).map(line) }
     var things: [(kind: String, tops: [[String]])] = []
     things.append(("an invoice", tops { ["ACME CORP", "Invoice No. \(1000 + $0)"] }))
+    things.append(("an invoice in French", tops { ["ACME SARL", "N\u{B0} \(400 + $0)"] }))
     things.append(("an order", tops { ["Order #\(400 + $0)"] }))
     things.append(("a diary", tops { ["January \($0 + 4)"] }))
     things.append(("a diary in Spanish", tops { ["\($0 + 4) de enero"] }))
@@ -63,8 +64,6 @@ struct PageNumberTests {
         texts[6] = page(7, top: ["12 bundles were delivered."], foot: ["47"])
         let structure = analyze(texts)
         #expect(structure.numbers == (1...12).map { [$0 + 40] })
-        #expect(structure.numberings.count == 1)
-        #expect(structure.numberings.first?.pages == 1...12)
         #expect(structure.pages.allSatisfy { page in page.furniture.allSatisfy { $0.isCertain } })
     }
 
@@ -105,17 +104,88 @@ struct PageNumberTests {
         let structure = analyze(feet.enumerated().map { page($0.offset, foot: [$0.element]) })
         #expect(structure.numbers == (98...112).map { [$0] })
         #expect(structure.pages[5].furniture.map(\.text) == ["108"])
-        // Beside a header as well, where another number that is one off belongs to the header.
-        let heads = analyze((20...29).map { page($0, top: [$0 == 23 ? "CHAPTER 22" : "CHAPTER 22 \($0)"]) })
-        #expect(heads.numbers[3].isEmpty)
-        #expect(heads.numbers[4] == [24])
+        #expect(structure.pages.allSatisfy { page in page.furniture.allSatisfy { $0.isCertain } })
+    }
+
+    /// Beside a header as well, where another number that is one off belongs to the header — at either end of a page, however long that is.
+    @Test(arguments: [false, true]) func theChaptersNumberInAHeaderIsNotAMisreadOne(atFoot: Bool) {
+        let texts = (20...29).map { number in
+            let line = [number == 23 ? "CHAPTER 22" : "CHAPTER 22 \(number)"]
+            return atFoot ? page(number, foot: line, sentences: 12) : page(number, top: line, sentences: 12)
+        }
+        let structure = analyze(texts)
+        #expect(structure.numbers[3].isEmpty)
+        #expect(structure.heads[3] == ["CHAPTER 22"])
+        #expect(structure.numbers[4] == [24])
+        // A number misread as the next page's is still that page's own.
+        let next = analyze((98...112).map { page($0, foot: [$0 == 105 ? "106" : "\($0)"], sentences: 12) })
+        #expect(next.numbers == (98...112).map { [$0] })
+    }
+
+    /// The numbers alone at the top, and none there on the pages where chapters open: what stands in their place is the chapter's. "I" on page 1 and "II" on page 11 look like the number misread, and with it beside it the title would be a header.
+    @Test func aChaptersNumeralIsNotTheMisreadPageNumber() throws {
+        let chapters = [(1, "I", "THE RIVER BANK"), (11, "II", "THE OPEN ROAD"), (25, "III", "THE WILD WOOD")]
+        let texts = (1...40).map { number in
+            let chapter = chapters.last { $0.0 <= number }!
+            return page(number, top: number == chapter.0 ? [chapter.1, chapter.2] : [number == 21 ? "2l" : "\(number)", number % 2 == 0 ? "THE WIND IN THE WILLOWS" : chapter.2])
+        }
+        let structure = analyze(texts)
+        for (opening, _, title) in chapters {
+            #expect(structure.pages[opening - 1].furniture.isEmpty, "\(title)")
+            #expect(try #require(structure.running(title)).openingPages == [opening])
+        }
+        #expect(structure.numbers == (1...40).map { [1, 11, 25].contains($0) ? [] : [$0] })
+        // At the foot there are no chapters, and "II" is what became of 11.
+        #expect(analyze((1...20).map { page($0, foot: [$0 == 11 ? "II" : "\($0)"]) }).numbers == (1...20).map { [$0] })
+    }
+
+    /// Chapter 19 begins on page 190, 20 on 200, 21 on 211. Offered, as the page number may have lost a digit; but nothing takes it out unasked, and the title under it is a title.
+    @Test func aChaptersNumberThatLooksLikeThePagesIsOnlyLikely() {
+        var starts: [Int: Int] = [:]
+        for chapter in 1...25 { starts[(chapter - 1) * 21 / 2 + 1] = chapter }
+        let structure = analyze((1...260).map { number in
+            page(number, top: starts[number].map { ["\($0)", "How Matter \(PageNumbering.romanNumeral($0)) Was Settled"] } ?? ["\(number)", "THE GREAT BOOK"])
+        })
+        let doubtful = structure.pages.filter { page in page.furniture.contains { !$0.isCertain } }
+        #expect(doubtful.map(\.pageNumber) == [190, 200, 211, 221, 232, 242, 253])
+        for number in starts.keys where number > 1 { #expect(structure.pages[number - 1].outsideReadingFlow.isEmpty, "page \(number)") }
+        // Beside the header the number is the page's, whatever became of it.
+        let misread = analyze((98...112).map { page($0, top: ["\($0 == 103 ? 108 : $0)", "THE GREAT BOOK"]) })
+        #expect(misread.numbers == (98...112).map { [$0] })
+        #expect(misread.pages[5].outsideReadingFlow.map(\.text) == ["108", "THE GREAT BOOK"])
+    }
+
+    /// A number can agree with the count by chance. Where the book never prints one otherwise, that is likely: the "1" over chapter 1, a row of a table.
+    @Test func aNumberInAnUnusualPlaceIsOnlyLikely() {
+        var texts = (1...30).map { page($0, foot: ["\($0)"]) }
+        texts[0] = page(1, top: ["1", "The River Bank"])
+        texts[6] = page(7, foot: ["7 1,250"])
+        let structure = analyze(texts)
+        #expect(structure.pages[0].outsideReadingFlow.isEmpty)
+        #expect(structure.pages[6].outsideReadingFlow.isEmpty)
+        #expect(structure.pages[1].outsideReadingFlow.map(\.text) == ["2"])
+        // The first page of an article has its number at the foot, and the others at the top.
+        let article = analyze((41...50).map { $0 == 41 ? page($0, top: ["On Tide Tables"], foot: ["41"]) : page($0, top: ["\($0)"]) })
+        #expect(article.pages.allSatisfy { page in page.outsideReadingFlow.map(\.text) == ["\(page.pageNumber + 40)"] })
+    }
+
+    /// Two numbers on a line are "4 of 9" only when something says so.
+    @Test func aSecondNumberIsNotPartOfThePageNumber() {
+        // A table's last row, with the page's own number below it.
+        #expect(analyze((1...12).map { page($0, foot: $0 == 7 ? ["7 1,250", "7"] : ["\($0)"]) }).pages[6].furniture.map(\.text) == ["7"])
+        // Page and year on the left, year and page on the right.
+        let years = analyze((40...51).map { page($0, top: [$0 % 2 == 0 ? "\($0) 1887" : "1887 \($0)"]) })
+        #expect(years.pages.map { $0.furniture.filter(\.isPageNumber).map(\.text) } == (40...51).map { ["\($0)"] })
+        // The foot of a scan of two pages.
+        let spreads = analyze((0..<8).map { page($0, foot: ["\(2 * $0 + 44)    \(2 * $0 + 45)"]) })
+        #expect(spreads.pages.map { $0.furniture.map(\.text) } == (0..<8).map { ["\(2 * $0 + 44)", "\(2 * $0 + 45)"] })
+        #expect(analyze((1...9).map { page($0, foot: ["\($0) / 9"]) }).pages.map { $0.furniture.map(\.text) } == (1...9).map { ["\($0) / 9"] })
     }
 
     @Test func frontMatterHasItsOwnNumbers() {
         let roman = ["v", "vi", "vii", "viii", "ix", "x", "xi"]
         let structure = analyze(roman.enumerated().map { page($0.offset, foot: [$0.element]) } + (1...8).map { page($0 + 20, foot: ["\($0)"]) })
         #expect(structure.numbers == ((5...11).map { [$0] } + (1...8).map { [$0] }))
-        #expect(structure.numberings.map(\.style) == [.lowercaseRoman, .arabic])
     }
 
     /// A scan left out, one made twice, a chapter that opens without a number: the count goes on.
@@ -194,6 +264,8 @@ struct PageNumberTests {
         #expect(structure.numbers == [[42]])
         #expect(structure.pages[0].furniture[0].isCertain == false)
         #expect(structure.pages[0].outsideReadingFlow.isEmpty)
+        // With one at the top too, the foot's: always the same one of the two.
+        #expect(analyze([page(1, top: ["3"], foot: ["42"])]).numbers == [[42]])
         #expect(analyze([page(1, foot: ["- 42 -"])]).pages[0].furniture[0].isCertain)
     }
 }
@@ -329,6 +401,52 @@ struct RunningHeadTests {
         #expect(structure.running("THE WIND IN THE WILLOWS")?.pages == Array(3...12))
     }
 
+    /// A heading before the title page is a title too, however much there is under it. With the page number beside it, it is the header after all, and the page in between a plate.
+    @Test(arguments: [false, true]) func aHeadingBeforeTheTitlePageIsATitle(isNumbered: Bool) {
+        var texts = isNumbered ? (1...2).map { page($0, top: ["\($0)", "THE TRAGEDY OF HAMLET"]) } : [page(1, top: ["THE TRAGEDY OF HAMLET"], sentences: 6)]
+        texts.append("THE TRAGEDY OF HAMLET\nBY\nWILLIAM SHAKESPEARE")
+        let title = texts.count
+        texts += (title + 1...14).map { page($0, top: isNumbered ? ["\($0)", "THE TRAGEDY OF HAMLET"] : ["THE TRAGEDY OF HAMLET"], foot: isNumbered ? [] : ["\($0)"]) }
+        let structure = analyze(texts)
+        #expect(structure.heads[title - 1].isEmpty)
+        #expect(structure.running("THE TRAGEDY OF HAMLET")?.pages == (isNumbered ? [1, 2] : []) + Array(title + 1...14))
+        #expect(structure.heads[0].isEmpty == !isNumbered)
+    }
+
+    /// A plate that shows the title doesn't make titles of the headers before it. Their text runs on under them in the middle of a sentence, which no title's does, wherever the page number is.
+    @Test(arguments: [false, true]) func theHeadersBeforeAPlateAreHeaders(isNumbered: Bool) {
+        var texts = (1...14).map { number in
+            // From the middle of its first sentence.
+            var lines = Fixtures.prose(number, sentences: 6)
+            lines[0] = String(lines[0].drop { $0 != " " }.dropFirst())
+            return (["THE TRAGEDY OF HAMLET"] + lines + (isNumbered ? ["\(number)"] : [])).joined(separator: "\n")
+        }
+        texts[2] = "THE TRAGEDY OF HAMLET\nPlate one"
+        let structure = analyze(texts)
+        #expect(structure.running("THE TRAGEDY OF HAMLET")?.pages == [1, 2] + Array(4...14))
+        #expect(structure.heads[2].isEmpty)
+    }
+
+    /// After Remove Line Breaks a page has lost its header and its footer to the text, and both are found.
+    @Test func aPageWithoutLineBreaksHasItsHeaderAndItsFooter() {
+        var texts = (1...12).map { page($0, top: ["THE WIND IN THE WILLOWS"], foot: ["A PUFFIN CLASSIC", "\($0 + 40)"]) }
+        texts[5] = texts[5].replacingOccurrences(of: "\n", with: " ")
+        #expect(analyze(texts).heads == Array(repeating: ["THE WIND IN THE WILLOWS", "A PUFFIN CLASSIC"], count: 12))
+    }
+
+    /// On a plate the only line besides the page number is the first and the last at once. It is what the other pages have, their header or their footer, and it is that once.
+    @Test(arguments: [true, false], [[5, 9], [1, 2]]) func aPageWithNothingButItsHeaderHasItOnce(isHeader: Bool, plates: [Int]) {
+        for isNumberFirst in [true, false] {
+            let structure = analyze((1...20).map { number in
+                let line = ["THE GREAT BOOK"], count = ["\(number)"]
+                if plates.contains(number) { return (isNumberFirst ? count + line : line + count).joined(separator: "\n") }
+                return page(number, top: (isNumberFirst ? count : []) + (isHeader ? line : []), foot: (isHeader ? [] : line) + (isNumberFirst ? [] : count))
+            })
+            #expect(structure.heads == Array(repeating: ["THE GREAT BOOK"], count: 20))
+            #expect(structure.runningTexts.map(\.pages) == [Array(1...20)])
+        }
+    }
+
     /// "Amen." closes every hymn of a book: offered, but nothing leaves it out unasked. A header beside the page number is certain.
     @Test func whatOnlyRepeatsIsNotCertain() throws {
         let hymns = analyze((1...8).map { page($0, foot: ["Amen."]) })
@@ -338,6 +456,83 @@ struct RunningHeadTests {
         let headed = analyze((1...8).map { page($0, top: ["\($0 + 30) of the river bank"]) })
         #expect(headed.runningTexts.map(\.isCertain) == [true])
         #expect(headed.pages[3].outsideReadingFlow.map(\.text) == ["34", "of the river bank"])
+    }
+
+    /// Six letters of a page each: every one has the same salutation and the same signature, set like headers, and no page number says that this is a book. They are what the letters say. (Two that end without a full stop don't change it.)
+    @Test func lettersKeepTheirSalutationAndSignature() {
+        let letters = (1...6).map { number in
+            page(number, top: ["Dear Mother,"], foot: number < 3 ? ["and so I remain", "Your Loving Son,", "Thomas"] : ["Your Loving Son,", "Thomas"])
+        }
+        let structure = analyze(letters)
+        #expect(structure.heads[2] == ["Dear Mother,", "Your Loving Son,", "Thomas"])
+        #expect(structure.pages.allSatisfy { $0.outsideReadingFlow.isEmpty })
+        // Page numbers don't make a name a footer.
+        #expect(analyze(letters.enumerated().map { "\($0.element)\n\($0.offset + 1)" }).pages.allSatisfy { $0.outsideReadingFlow.map(\.isPageNumber) == [true] })
+    }
+
+    /// Pages in another script, from its words: sentences that go on from line to line and, with `runsOn`, over the page break.
+    private func foreignPage(_ number: Int, words: [String], separator: String, stop: String, runsOn: Bool) -> [String] {
+        var lines: [String] = [], line = "", index = 0
+        while lines.count < 9 {
+            line += (line.isEmpty ? "" : separator) + words[(number * (index + 3) + index * index * (number % 5 + 1) + index / 7) % words.count]
+            index += 1
+            if line.count >= (separator.isEmpty ? 14 : 30) { lines.append(line); line = "" } else if index % 7 == 0 { line += stop }
+        }
+        return lines.dropLast() + [lines[8] + (runsOn ? "" : stop)]
+    }
+
+    /// A book's header stands in the middle of its sentences, and is known by that where there are no page numbers — and in a script without capitals, where the look of the line says nothing.
+    @Test(arguments: [
+        ("THE RIVER BANK", "river gazed water along softly boat meadow evening carried rushes lantern whisper", " ", ".", false),
+        ("吾輩は猫である", "書生 薄暗い 泣いて 記憶 人間 種族 我々 捕えて 掌 落ち着 始めて 妙な", "", "。", true),
+        ("אלף לילה ולילה", "האיש הלך השוק הגדול בעיר שב הביתה בערב סיפר לאשתו הדרך ארוכה", " ", ".", true)
+    ]) func aHeaderInTheMiddleOfSentencesIsCertain(header: String, words: String, separator: String, stop: String, isNumbered: Bool) {
+        func texts(runsOn: Bool) -> [String] {
+            (1...10).map { number in
+                ([header] + foreignPage(number, words: words.split(separator: " ").map(String.init), separator: separator, stop: stop, runsOn: runsOn) + (isNumbered ? ["\(number)"] : [])).joined(separator: "\n")
+            }
+        }
+        let running = analyze(texts(runsOn: true))
+        #expect(running.heads == Array(repeating: [header], count: 10))
+        #expect(running.pages.allSatisfy { page in page.outsideReadingFlow.contains { $0.text == header } })
+        // The same line over pages that are each complete in themselves is only offered.
+        let complete = analyze(texts(runsOn: false))
+        #expect(complete.heads == Array(repeating: [header], count: 10))
+        #expect(complete.pages.allSatisfy { page in !page.outsideReadingFlow.contains { !$0.isPageNumber } })
+    }
+
+    /// Forms, letters and slides end in a sum, a name, an item, without a full stop. In a script without capitals that is no sign of a sentence that runs on, and the line they share stays.
+    @Test func whatEndsWithoutAFullStopIsNotInterrupted() {
+        let goods = ["鉛筆 十二本", "封筒 三箱", "洗剤 五個", "電池 八本", "毛布 二枚", "茶葉 六袋", "皿 十枚", "傘 四本"], sums = ["三千円", "五千円", "八百円", "九千円", "二千円", "七千円"]
+        let children = ["יוסף", "דנה", "משה", "רותי", "אברהם", "נועה"], news = ["האיש הלך אל השוק.", "הדרך הייתה ארוכה.", "הוא שב הביתה בערב.", "סיפר לאשתו הכול.", "הילדים ישנו כבר.", "הגשם ירד לאט."]
+        let senders = ["東京都新宿区二丁目 山田太郎", "大阪市北区梅田一丁目 佐藤花子", "京都市左京区 鈴木健一", "名古屋市中区栄 高橋直美", "札幌市中央区 田中次郎", "福岡市博多区 伊藤恵子"]
+        func items(_ index: Int) -> [String] { (0..<4).map { goods[(index * 3 + $0 * 2 + index / 3) % 8] } }
+        let stacks: [(kind: String, line: String, texts: [[String]])] = [
+            ("delivery notes", "納品書兼請求書", (0..<6).map { ["納品書兼請求書"] + items($0) + ["合計 " + sums[$0]] }),
+            ("delivery notes with a sentence", "納品書兼請求書", (0..<6).map { ["納品書兼請求書", "下記の通り納品いたしました。"] + items($0) + ["合計 " + sums[$0]] }),
+            ("letters", "אמא היקרה שלי", (0..<6).map { index in ["אמא היקרה שלי"] + (0..<4).map { news[(index + $0) % 6] } + [children[index]] }),
+            ("letters with an address", "拝啓お母さんへ", (0..<6).map { ["拝啓お母さんへ"] + items($0).map { $0 + "をありがとう。" } + [senders[$0]] }),
+            ("slides", "季度业务汇报材料", (0..<6).map { ["季度业务汇报材料"] + items($0) })
+        ]
+        for stack in stacks {
+            for isNumbered in [false, true] {
+                let structure = analyze(stack.texts.enumerated().map { ($0.element + (isNumbered ? ["\($0.offset + 1)"] : [])).joined(separator: "\n") })
+                #expect(structure.running(stack.line)?.isCertain == false, "\(stack.kind)")
+                #expect(structure.pages.allSatisfy { page in !page.outsideReadingFlow.contains { !$0.isPageNumber } }, "\(stack.kind)")
+            }
+        }
+    }
+
+    /// Without capitals, a header stuck to the first paragraph is set apart from it by a space.
+    @Test func aHeaderWithoutCapitalsStuckToTheTextIsFound() {
+        let words = ["書生", "薄暗い", "泣いて", "記憶", "人間", "種族", "我々", "捕えて", "掌", "落ち着", "始めて", "妙な"]
+        var texts = (1...10).map { (["吾輩は猫である"] + foreignPage($0, words: words, separator: "", stop: "。", runsOn: true) + ["\($0)"]).joined(separator: "\n") }
+        let own = texts[4]
+        texts[4] = own.replacingOccurrences(of: "\n", with: " ")
+        #expect(analyze(texts).heads == Array(repeating: ["吾輩は猫である"], count: 10))
+        // The book's first sentence has the same words.
+        texts[4] = own.replacingOccurrences(of: "吾輩は猫である\n", with: "吾輩は猫である。名前はまだ無い。")
+        #expect(analyze(texts).heads[4].isEmpty)
     }
 
     /// A stack of forms: the same lines at the top of every page are what each of them says. They can be cleaned up, but a reading text keeps them.
@@ -514,8 +709,8 @@ struct DocumentStructureTests {
     }
 
     /// Whatever is on the pages, every range lies inside its page's text and holds what it says it holds: edits are made with them.
-    @Test func everyRangeHoldsWhatItSays() {
-        var seed: UInt64 = 7
+    @Test(arguments: [7, 38] as [UInt64]) func everyRangeHoldsWhatItSays(start: UInt64) {
+        var seed = start
         func next(_ bound: Int) -> Int {
             seed = seed &* 6364136223846793005 &+ 1442695040888963407
             return Int((seed >> 33) % UInt64(bound))

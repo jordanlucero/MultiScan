@@ -74,7 +74,17 @@ struct SmartCleanupModelTests {
     /// The suggestions for a page, the way the model makes them.
     private func options(for document: Document, page: Int) throws -> [SmartCleanupOption] {
         let cache = try #require(TextExportCacheService.loadFreshCache(from: document))
-        return SmartCleanupOption.options(from: DocumentStructure.analyze(cache), forPage: page)
+        return SmartCleanupOption.options(from: DocumentStructure.analyze(cache), forPage: page, labels: document.pageLabels())
+    }
+
+    /// Applies `option` the way `ReviewView` does: with an analysis of the pages as they are now.
+    @discardableResult
+    private func apply(_ option: SmartCleanupOption, to document: Document, currentPageNumber: Int, liveController: PageTextController? = nil) async -> SmartCleanupChange? {
+        let model = SmartCleanupModel(document: document)
+        _ = await model.structure()
+        // The analysis that follows is of no interest here, and mustn't outlive the test's store.
+        defer { model.scheduleAnalysis(forPage: nil) }
+        return model.apply(option, currentPageNumber: currentPageNumber, liveController: liveController)
     }
 
     @Test func aPageIsOfferedItsNumberItsHeaderAndTheProjectsNumbers() throws {
@@ -88,28 +98,31 @@ struct SmartCleanupModelTests {
         ])
         #expect(options.map { $0.pieces.keys.sorted() } == [[2], [2], [1, 2, 3], [1, 2, 3]])
         #expect(Set(options.map(\.id)).count == options.count)
-        #expect(SmartCleanupOption.options(from: DocumentStructure(), forPage: 1).isEmpty)
+        #expect(SmartCleanupOption.options(from: DocumentStructure(), forPage: 1, labels: document.pageLabels()).isEmpty)
     }
 
-    @Test func removingAPageNumberFromAnotherPageEditsTheModel() async throws {
+    /// In a project with printed numbering, "page 1" is the page printed 1. The option has to mean the same pages by it as the page list does.
+    @Test func theRangeOfAHeaderIsNamedByThePrintedNumbers() throws {
+        let document = Fixtures.makeProject(texts: ["Title page", "Contents of the book"] + texts, in: container.mainContext)
+        PageNumbering.startNumbering(at: Fixtures.sortedPages(of: document)[2], style: .arabic, in: document)
+        let option = try #require(try options(for: document, page: 4).first { $0.id.hasPrefix("headers-") })
+        #expect(option.label == "Remove \"Header\" from pages 1–3")
+        #expect(option.pieces.keys.sorted() == [3, 4, 5])
+    }
+
+    @Test func removingAPageNumberWithoutALiveEditorEditsTheModel() async throws {
         let document = Fixtures.makeProject(texts: texts, in: container.mainContext)
         let option = try #require(try options(for: document, page: 2).first)
 
-        let needsReload = SmartCleanupModel(document: document).apply(option, currentPageNumber: 1, liveController: nil)
+        let change = try #require(await apply(option, to: document, currentPageNumber: 2))
 
-        #expect(!needsReload)
+        // The page on screen was rewritten, so its editor has to be made anew.
         let pages = Fixtures.sortedPages(of: document)
+        #expect(change.covers(pages[1]))
+        #expect(!change.covers(pages[0]))
         #expect(pages[1].plainText == "Header\nBody two\nEnd two")
         #expect(pages[0].plainText == texts[0])
         #expect(TextExportCacheService.loadFreshCache(from: document)?.pages[1].plainText == "Header\nBody two\nEnd two")
-    }
-
-    @Test func editingTheCurrentPageWithoutALiveEditorRequestsAReload() async throws {
-        let document = Fixtures.makeProject(texts: texts, in: container.mainContext)
-        let option = try #require(try options(for: document, page: 2).first)
-
-        #expect(SmartCleanupModel(document: document).apply(option, currentPageNumber: 2, liveController: nil))
-        #expect(Fixtures.sortedPages(of: document)[1].plainText == "Header\nBody two\nEnd two")
     }
 
     /// The editor of the page on screen gets the edit, so it can be undone there.
@@ -118,7 +131,7 @@ struct SmartCleanupModelTests {
         let controller = PageTextController(page: Fixtures.sortedPages(of: document)[1])
         let option = try options(for: document, page: 2)[1]
 
-        #expect(!SmartCleanupModel(document: document).apply(option, currentPageNumber: 2, liveController: controller))
+        #expect(await apply(option, to: document, currentPageNumber: 2, liveController: controller) == nil)
         #expect(controller.plainText == "2\nBody two\nEnd two")
         #expect(Fixtures.sortedPages(of: document)[1].plainText == "2\nBody two\nEnd two")
     }
@@ -131,9 +144,9 @@ struct SmartCleanupModelTests {
         let option = try #require(try options(for: document, page: 2).first { $0.label.hasPrefix("Remove \"The Great Book\" from pages") })
         #expect(option.pieces.keys.sorted() == [1, 2, 4, 5, 6])
 
-        let needsReload = SmartCleanupModel(document: document).apply(option, currentPageNumber: 3, liveController: nil)
+        let change = try #require(await apply(option, to: document, currentPageNumber: 2))
 
-        #expect(!needsReload)
+        #expect(!change.covers(Fixtures.sortedPages(of: document)[2]))
         #expect(Fixtures.sortedPages(of: document).map(\.plainText) == (1...6).map { "\($0)\n" + Fixtures.prose($0).joined(separator: "\n") })
         #expect(TextExportCacheService.loadFreshCache(from: document) != nil)
         // Nothing of it is on page 3, so page 3 isn't offered it.
@@ -144,7 +157,7 @@ struct SmartCleanupModelTests {
         let document = Fixtures.makeProject(texts: texts, in: container.mainContext)
         let option = try #require(try options(for: document, page: 1).last)
 
-        #expect(SmartCleanupModel(document: document).apply(option, currentPageNumber: 1, liveController: nil))
+        #expect(await apply(option, to: document, currentPageNumber: 1)?.pages.count == 3)
         #expect(Fixtures.sortedPages(of: document).map(\.plainText) == [
             "Header\nBody one\nEnd one",
             "Header\nBody two\nEnd two",

@@ -11,7 +11,7 @@
 //
 //  ## Where the lines come from
 //  1. The layout Vision stored when the page was read (`Page.visionLayout`), turned the way the page is displayed. No Vision request.
-//  2. **A closer look at the picture on screen** (`PageLineReader.read`), once per page and session, in the background — when the page has no stored layout (it is from before 2.0), when the layout has no corners and the page was photographed at an angle, or **when what the editor is at can't be found in the stored lines** and has stayed unfound for a moment. The closer look reads the page in narrow bands and takes their reading over the stored one, so a line the first reading garbled or ran together with its neighbor can be found after all. Nothing of it is stored.
+//  2. **A closer look at the picture on screen** (`PageLineReader.read`), once per page and session (again only when its lines have been forgotten, `CloserLooks`), in the background — when the page has no stored layout (it is from before 2.0), when the layout has no corners and the page was photographed at an angle, or **when what the editor is at can't be found in the stored lines** and has stayed unfound for a moment. The closer look reads the page in narrow bands and takes their reading over the stored one, so a line the first reading garbled or ran together with its neighbor can be found after all. Nothing of it is stored.
 //
 //  ## How it moves
 //  - Between lines the band glides (0.32 s, no bounce), taking the next line's length, height and slant on the way. A band that *appears* does so where it belongs: it is a new view there, not the old one sliding over from where it last was.
@@ -73,13 +73,14 @@ final class LineGuideSession: ReviewOverlay, ViewerPointerResponder {
     /// The lines of the picture on screen, measured.
     @ObservationIgnored private(set) var layout: PageLineLayout?
     @ObservationIgnored private var layoutID: ProcessedPageImage.ContentID?
+    /// The page's stored layout (`Page.visionLayoutData`) as it was when `layout` was made: a page that is read while it is on screen gets a new one.
+    @ObservationIgnored private var storedLayoutData: Data?
+    /// The band was made from the lines `layout` had before these: its line numbers and its shape are theirs.
+    @ObservationIgnored private var isGuideOutdated = false
     /// The picture last shown, whether or not it is this page's yet.
     @ObservationIgnored private var latestPicture: ProcessedPageImage?
 
-    /// Lines read from pictures this session, so that a page come back to isn't read again.
-    @ObservationIgnored private var closerLooks: [ProcessedPageImage.ContentID: [PageLine]] = [:]
-    /// Pictures that have been looked at closely, or are being.
-    @ObservationIgnored private var lookedAt: Set<ProcessedPageImage.ContentID> = []
+    @ObservationIgnored private var closerLooks = CloserLooks()
     @ObservationIgnored private var isLooking = false
     /// The picture to look at next, when one is being looked at already: only ever the latest asked for.
     @ObservationIgnored private var nextToLookAt: ProcessedPageImage?
@@ -103,8 +104,33 @@ final class LineGuideSession: ReviewOverlay, ViewerPointerResponder {
     static let closerLookDelay: Duration = .milliseconds(900)
     /// The least there has to be to go by before not finding it is worth a closer look: a few new words are not.
     static let closerLookMinimum = 16
-    /// How many pages' lines are remembered.
-    static let rememberedPages = 24
+
+    /// Lines read from pictures this session, so that a page come back to isn't read again. A picture whose lines are forgotten may be looked at again: it could otherwise be left without any.
+    struct CloserLooks {
+        /// How many pictures' lines are remembered.
+        static let capacity = 24
+
+        private var lines: [ProcessedPageImage.ContentID: [PageLine]] = [:]
+        /// The pictures in `lines`, the one read first at the front.
+        private var order: [ProcessedPageImage.ContentID] = []
+        /// Pictures that have been looked at closely, or are being — those nothing was found on included.
+        private var lookedAt: Set<ProcessedPageImage.ContentID> = []
+
+        func lines(for id: ProcessedPageImage.ContentID) -> [PageLine]? { lines[id] }
+
+        func hasLooked(at id: ProcessedPageImage.ContentID) -> Bool { lookedAt.contains(id) }
+
+        mutating func beginLooking(at id: ProcessedPageImage.ContentID) { lookedAt.insert(id) }
+
+        mutating func remember(_ found: [PageLine], for id: ProcessedPageImage.ContentID) {
+            if lines.updateValue(found, forKey: id) == nil { order.append(id) }
+            while order.count > Self.capacity {
+                let oldest = order.removeFirst()
+                lines[oldest] = nil
+                lookedAt.remove(oldest)
+            }
+        }
+    }
 
     init(page: Page, controller: PageTextController? = nil) {
         self.page = page
@@ -115,7 +141,8 @@ final class LineGuideSession: ReviewOverlay, ViewerPointerResponder {
 
     /// Another page is on screen, or the page on screen has another editor (its text was read again; there is none for a page that is waiting to be read).
     func follow(_ page: Page, controller: PageTextController?) {
-        if page !== self.page {
+        let isAnotherPage = page !== self.page
+        if isAnotherPage {
             self.page = page
             // The lines were the other page's. The band goes with them; the new page's picture brings its own.
             layout = nil
@@ -126,13 +153,22 @@ final class LineGuideSession: ReviewOverlay, ViewerPointerResponder {
             hideGuide()
             if let latestPicture, latestPicture.contentID.pageID == page.persistentModelID {
                 // Its picture is on screen already.
-                Task { await prepare(for: latestPicture) }
+                prepare(for: latestPicture)
             }
         }
         if controller !== self.controller {
             attach(controller)
+            if !isAnotherPage { takeUpNewStoredLayout() }
             scheduleEvaluation(after: .zero)
         }
+    }
+
+    /// The page on screen has just been read, for the first time or again, and its picture is the same: nothing but its new editor says that there is a new layout to go by. (A closer look at the picture, where there has been one, still comes first.)
+    private func takeUpNewStoredLayout() {
+        guard let latestPicture, let id = layoutID, latestPicture.contentID == id, closerLooks.lines(for: id) == nil,
+              page.existsInStore, page.visionLayoutData != storedLayoutData else { return }
+        layoutID = nil
+        prepare(for: latestPicture)
     }
 
     private func attach(_ controller: PageTextController?) {
@@ -174,14 +210,15 @@ final class LineGuideSession: ReviewOverlay, ViewerPointerResponder {
     // MARK: The page's lines
 
     /// The picture on screen: its lines are what the band can be on. Called by the view for every picture, this page's or not.
-    func prepare(for picture: ProcessedPageImage) async {
+    func prepare(for picture: ProcessedPageImage) {
         latestPicture = picture
         let id = picture.contentID
         // The page before, still up while this one's picture is being decoded: its lines are no longer wanted.
-        guard id.pageID == page.persistentModelID, layoutID != id else { return }
+        guard id.pageID == page.persistentModelID, layoutID != id, page.existsInStore else { return }
+        storedLayoutData = page.visionLayoutData
         let size = CGSize(width: picture.cgImage.width, height: picture.cgImage.height)
 
-        if let known = closerLooks[id] {
+        if let known = closerLooks.lines(for: id) {
             use(known, for: id, pictureSize: size)
             return
         }
@@ -208,6 +245,8 @@ final class LineGuideSession: ReviewOverlay, ViewerPointerResponder {
         let layout = PageLineLayout(lines: lines, pictureSize: pictureSize)
         self.layout = layout
         layoutID = id
+        isGuideOutdated = true
+        if !layout.isEmpty { isReadingPage = false }
         cancelPending()
         if isAutomatic {
             // Line numbers are another layout's: what is shown stays until the editor's place has been found in this one.
@@ -225,14 +264,14 @@ final class LineGuideSession: ReviewOverlay, ViewerPointerResponder {
     /// Reads the picture for its lines, in the background, once (`PageLineReader.read`). One picture at a time; asked for another meanwhile, that one is next — and only the last asked for.
     private func lookCloser(at picture: ProcessedPageImage) {
         let id = picture.contentID
-        guard !lookedAt.contains(id) else { return }
+        guard !closerLooks.hasLooked(at: id) else { return }
         guard !isLooking else {
             nextToLookAt = picture
             // Waiting its turn behind another page's reading: with no lines to go by, that is still "looking".
             isReadingPage = layout?.isEmpty != false && layoutID == id
             return
         }
-        lookedAt.insert(id)
+        closerLooks.beginLooking(at: id)
         isLooking = true
         isReadingPage = layout?.isEmpty != false && layoutID == id
         Task { [weak self] in
@@ -242,8 +281,7 @@ final class LineGuideSession: ReviewOverlay, ViewerPointerResponder {
             // Only if this is still the page being waited for: another may be next in line, with nothing to show either.
             if self.layoutID == id { self.isReadingPage = false }
             if let lines, !lines.isEmpty {
-                if self.closerLooks.count >= Self.rememberedPages { self.closerLooks.removeAll() }
-                self.closerLooks[id] = lines
+                self.closerLooks.remember(lines, for: id)
                 if self.layoutID == id {
                     self.use(lines, for: id, pictureSize: CGSize(width: picture.cgImage.width, height: picture.cgImage.height))
                 }
@@ -279,7 +317,7 @@ final class LineGuideSession: ReviewOverlay, ViewerPointerResponder {
 
     /// Looks the editor's place up on the page, and has the band go there — or go.
     private func evaluate() async {
-        guard isAutomatic, let layout, let id = layoutID else { return }
+        guard isAutomatic, let layout, let id = layoutID, page.isLive else { return }
         let byEditing = editedSinceEvaluation
         editedSinceEvaluation = false
         // An editor for this page: none for one that is waiting to be read, and for a moment the one of the page before.
@@ -289,7 +327,7 @@ final class LineGuideSession: ReviewOverlay, ViewerPointerResponder {
         }
         let position = controller.readingPosition()
         let match = await Self.locate(position, in: layout)
-        guard !Task.isCancelled, isAutomatic, layoutID == id else { return }
+        guard !Task.isCancelled, isAutomatic, layoutID == id, page.isLive else { return }
         if match == nil {
             considerCloserLook(for: position)
         } else {
@@ -306,7 +344,7 @@ final class LineGuideSession: ReviewOverlay, ViewerPointerResponder {
 
     /// What the editor is at isn't among the lines. If there was enough to go by, and it stays that way, the picture is looked at more closely — once.
     private func considerCloserLook(for position: ReadingPosition) {
-        guard let picture = latestPicture, picture.contentID == layoutID, !lookedAt.contains(picture.contentID),
+        guard let picture = latestPicture, picture.contentID == layoutID, !closerLooks.hasLooked(at: picture.contentID),
               page.recognitionState != .pending, position.evidenceLength >= Self.closerLookMinimum else { return }
         pendingCloserLook?.cancel()
         pendingCloserLook = Task { [weak self] in
@@ -322,7 +360,12 @@ final class LineGuideSession: ReviewOverlay, ViewerPointerResponder {
         if lines == shown {
             pendingChange?.cancel()
             pendingLines = nil
-            if lines != nil { guide?.progress = progress }
+            if lines != nil, isGuideOutdated {
+                // The number is the same, the lines are others: the band as these have it. It isn't going anywhere, so nothing is scrolled to it.
+                show(lines, progress: progress, animation: .smooth(duration: 0.25), reveals: false)
+            } else if lines != nil {
+                guide?.progress = progress
+            }
             return
         }
         guard byEditing else {
@@ -370,7 +413,15 @@ final class LineGuideSession: ReviewOverlay, ViewerPointerResponder {
                 isGuideVisible = true
             }
         }
+        isGuideOutdated = false
         if reveals { revealRequest += 1 }
+        // The band has moved, and the pointer may not have.
+        #if os(macOS)
+        updateHighlight()
+        #else
+        // Where the pointer was last is not where it is once it has left the page, which isn't reported here (`ViewerPointerResponder`): that can take the highlight away, but not bring it on.
+        if isHighlighted { updateHighlight() }
+        #endif
     }
 
     private func hideGuide() {
@@ -401,7 +452,7 @@ final class LineGuideSession: ReviewOverlay, ViewerPointerResponder {
             isAutomatic = false
             cancelPending()
         }
-        guard guide?.lines != line...line || !isGuideVisible else { return }
+        guard guide?.lines != line...line || !isGuideVisible || isGuideOutdated else { return }
         show(line...line, progress: 0.5, animation: animation, reveals: false)
     }
 
@@ -448,23 +499,30 @@ final class LineGuideSession: ReviewOverlay, ViewerPointerResponder {
             ]
         }
         // Anywhere else on the page with a line near: the way to put the band there without dragging it.
-        guard let layout, location.isOnPicture, let line = layout.nearestLine(to: location.point),
-              let band = layout.band(for: line...line),
+        guard let layout, location.isOnPicture, let nearest = layout.nearestLine(to: location.point),
+              let band = layout.band(for: nearest...nearest),
               band.distance(to: layout.pagePoint(location.point)) <= max(layout.typicalHeight, band.size.height) else { return [] }
         return [
             ViewerMenuItem(
                 title: String(localized: "Move Line Guide Here", comment: "Item in the page's context menu while the Line Guide is on: puts the guide on the line under the pointer"),
                 systemImage: "text.line.magnify"
             ) { [weak self] in
-                self?.moveByHand(toLine: line, animation: .smooth(duration: 0.32))
+                // The line there now: a closer look may have numbered the lines anew since the menu was opened.
+                guard let self, let line = self.layout?.nearestLine(to: location.point) else { return }
+                self.moveByHand(toLine: line, animation: .smooth(duration: 0.32))
             }
         ]
     }
 
     func pointerMoved(to location: ViewerPointerLocation?) {
         lastPointer = location
+        updateHighlight()
+    }
+
+    /// The band is highlighted while the pointer is on it — and for as long as it is being dragged.
+    private func updateHighlight() {
         guard !isDragging else { return }
-        let isOn = location.map(isOnGuide) ?? false
+        let isOn = lastPointer.map(isOnGuide) ?? false
         if isOn != isHighlighted {
             withAnimation(.easeOut(duration: 0.15)) { isHighlighted = isOn }
         }
@@ -499,10 +557,7 @@ final class LineGuideSession: ReviewOverlay, ViewerPointerResponder {
     func pointerDragEnded() {
         guard isDragging else { return }
         isDragging = false
-        let isOn = lastPointer.map(isOnGuide) ?? false
-        if isOn != isHighlighted {
-            withAnimation(.easeOut(duration: 0.15)) { isHighlighted = isOn }
-        }
+        updateHighlight()
     }
 }
 
@@ -559,7 +614,7 @@ struct LineGuideOverlay: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .allowsHitTesting(false)
         .task(id: picture.contentID) {
-            await session.prepare(for: picture)
+            session.prepare(for: picture)
         }
         .onChange(of: ObjectIdentifier(picture.cgImage)) {
             session.use(picture)

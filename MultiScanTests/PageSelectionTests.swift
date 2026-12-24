@@ -17,7 +17,7 @@ struct PageSelectionTests {
 
     private func makeState(_ texts: [String]) -> (NavigationState, Document, [Page]) {
         let document = Fixtures.makeProject(texts: texts, in: container.mainContext)
-        let settings = NavigationSettings(defaults: Fixtures.defaults("selection-\(UUID().uuidString)"))
+        let settings = NavigationSettings(defaults: Fixtures.defaults("selection"))
         let state = NavigationState(settings: settings)
         state.setupNavigation(for: document)
         return (state, document, Fixtures.sortedPages(of: document))
@@ -123,6 +123,28 @@ struct PageSelectionTests {
         state.choosePage(pages[4])
         #expect(state.selection.isEmpty)
         #expect(state.currentPage === pages[4])
+    }
+
+    /// While Import Status is showing, no page is on screen, though the project has one that navigation points at.
+    @Test func clicksWhileImportStatusIsShowingPutAPageOnScreen() {
+        let (state, _, pages) = makeState(["A", "B", "C", "D", "E"])
+        state.showImportStatus()
+        state.choosePage(pages[0], modifiers: .command)
+        #expect(state.currentPage === pages[0])
+
+        // A selection doesn't stay behind it.
+        state.choosePage(pages[2], modifiers: .shift)
+        #expect(state.selection.count == 3)
+        state.showImportStatus()
+        #expect(state.selection.isEmpty && state.actionPages.isEmpty)
+
+        state.choosePage(pages[4], modifiers: .shift)
+        #expect(state.currentPage === pages[4])
+
+        state.showImportStatus()
+        state.selectAllPages()
+        #expect(state.selection.count == 5)
+        #expect(state.currentPage === pages[0])
     }
 
     @Test func goingToAnotherPageEndsASelectionButNotSelectMode() {
@@ -518,6 +540,13 @@ struct PageSelectionTests {
         #expect(numbered.rangeDescription(ofPages: [1, 2]) == "i–ii")
         let mixed = numbered.rangeDescription(ofPages: [1, 2, 3, 4, 5])
         #expect(mixed.contains("i–ii") && mixed.contains("1–2") && mixed.contains(String(localized: "import \("5")")))
+
+        // A jump in the printed numbers ends a range: "12–41" would be thirty pages, "42–1" none.
+        let jumping = PageLabels(total: 9, isNumbered: true, printed: [1: "10", 2: "11", 3: "12", 4: "41", 5: "42", 6: "1", 7: "2", 8: "ix", 9: "xii"])
+        #expect(jumping.rangeDescription(ofPages: [3, 4]) == ["12", "41"].formatted(.list(type: .and)))
+        #expect(jumping.rangeDescription(ofPages: [5, 6]) == ["42", "1"].formatted(.list(type: .and)))
+        #expect(jumping.rangeDescription(ofPages: Array(1...7)) == ["10–12", "41–42", "1–2"].formatted(.list(type: .and)))
+        #expect(jumping.rangeDescription(ofPages: [8, 9]) == ["ix", "xii"].formatted(.list(type: .and)))
     }
 
     // MARK: Cache

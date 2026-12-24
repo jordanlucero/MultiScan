@@ -55,9 +55,6 @@ struct PageNumberingTests {
         #expect(plan.label(forProjectPage: 24) == "5")
         #expect(plan.label(forProjectPage: 26) == nil)
         #expect(plan.additionalRanges.map(\.startPage) == [20, 25])
-        // The inverse finds the first Arabic range that prints the value within its span.
-        #expect(plan.projectPage(forPrintedValue: 3, totalPages: 30) == 7)
-        #expect(plan.projectPage(forPrintedValue: 16, totalPages: 30) == nil) // body ends at 15; the appendix never reaches 16
 
         // The one-pass label table agrees with the per-page lookup.
         let labels = plan.labels(pageCount: 30)
@@ -76,14 +73,12 @@ struct PageNumberingTests {
         #expect(pages[2].printedPageLabel == "iii")
         #expect(pages[3].printedPageLabel == "1")
         #expect(pages[11].printedPageLabel == "9")
-        #expect(document.printedPageLabels()[12] == "9")
-        #expect(PageNumbering.projectPage(forPrintedValue: 9, in: document) == 12)
-        #expect(PageNumbering.projectPage(forPrintedValue: 10, in: document) == nil)
+        #expect(document.pageLabels().printed[12] == "9")
 
         document.printedNumbering = nil
         #expect(pages[3].printedPageLabel == nil)
         #expect(document.printedNumberingData == nil)
-        #expect(document.printedPageLabels().isEmpty)
+        #expect(document.pageLabels().printed.isEmpty)
     }
 
     // MARK: Anchoring to pages
@@ -93,7 +88,7 @@ struct PageNumberingTests {
         let document = Fixtures.makeProject(texts: ["front-1", "front-2", "body-1", "body-2", "body-3", "body-4"], in: container.mainContext)
         document.printedNumbering = ResolvedPrintedNumbering.simple(startPage: 3, startValue: 1, frontMatter: .roman)
             .anchored(to: Fixtures.sortedPages(of: document))
-        let state = NavigationState(settings: NavigationSettings(defaults: Fixtures.defaults("numbering-\(UUID().uuidString)")))
+        let state = NavigationState(settings: NavigationSettings(defaults: Fixtures.defaults("numbering")))
         state.setupNavigation(for: document)
         return (document, state)
     }
@@ -139,7 +134,8 @@ struct PageNumberingTests {
         cover.document = document
         document.pages?.append(cover)
         document.totalPages += 1
-        TextExportCacheService.insertEntries(for: [cover], in: document, shiftingFrom: 1, by: 1)
+        TextExportCacheService.shiftEntries(from: 1, by: 1, in: document)
+        TextExportCacheService.replaceEntries(for: [cover], in: document)
         state.refreshPageOrder()
         #expect(label(of: "cover", in: document) == "i")
         #expect(label(of: "front-2", in: document) == "iii")
@@ -156,6 +152,24 @@ struct PageNumberingTests {
         #expect(label(of: "body-2", in: document) == "1")
         #expect(label(of: "body-4", in: document) == "3")
         #expect(label(of: "front-2", in: document) == "ii")
+    }
+
+    /// Without its front matter the body starts on the first page, where the front matter's range is also "from the first page of the project". The body's range stands, in whichever order the two were made.
+    @Test(arguments: [true, false])
+    func theBodyKeepsCountingWhenItsFrontMatterIsGone(bodyFirst: Bool) throws {
+        let document = Fixtures.makeProject(texts: ["front", "body-1", "body-2", "body-3"], in: container.mainContext)
+        let pages = Fixtures.sortedPages(of: document)
+        if bodyFirst { PageNumbering.startNumbering(at: pages[1], style: .arabic, in: document) }
+        PageNumbering.startNumbering(at: pages[0], style: .roman, in: document)
+        if !bodyFirst { PageNumbering.startNumbering(at: pages[1], style: .arabic, in: document) }
+        #expect(pages.map(\.printedPageLabel) == ["i", "1", "2", "3"])
+
+        let state = NavigationState(settings: NavigationSettings(defaults: Fixtures.defaults("numbering")))
+        state.setupNavigation(for: document)
+        state.deletePage(pages[0], modelContext: container.mainContext)
+
+        #expect(Fixtures.sortedPages(of: document).map(\.printedPageLabel) == ["1", "2", "3"])
+        #expect(document.pageLabels().printed == [1: "1", 2: "2", 3: "3"])
     }
 
     @Test func rangeWithMissingAnchorIsSkippedNotLost() throws {
@@ -199,8 +213,6 @@ struct PageNumberingTests {
         var plan = ResolvedPrintedNumbering(ranges: [ResolvedPrintedNumbering.Range(startPage: 1, style: .arabic, startValue: 1)], unnumberedPages: [3])
         #expect((1...5).map { plan.label(forProjectPage: $0) } == ["1", "2", nil, "3", "4"])
         #expect(plan.labels(pageCount: 5) == [1: "1", 2: "2", 4: "3", 5: "4"])
-        // The inverse steps over it too.
-        #expect(plan.projectPage(forPrintedValue: 3, totalPages: 5) == 4)
 
         // Two in a row, and the first page of a range: the count starts on the first page that has a number.
         plan = ResolvedPrintedNumbering(ranges: [ResolvedPrintedNumbering.Range(startPage: 2, style: .roman, startValue: 1)], unnumberedPages: [2, 3])
@@ -262,17 +274,19 @@ struct PageNumberingTests {
         #expect(pages.map(\.printedPageLabel) == ["i", "ii", "1", "2", "3", "4"])
         #expect(document.printedNumbering?.ranges.contains { $0.startPageID == nil && $0.style == .roman } == true)
 
-        // "This page is printed 41" keeps the style in force and counts on from there.
-        PageNumbering.setPrintedValue(41, for: pages[4], in: document)
+        // "This page is printed 41" counts on from there.
+        #expect(PageNumbering.setPrintedLabel("41", for: pages[4], in: document))
         #expect(pages.map(\.printedPageLabel) == ["i", "ii", "1", "2", "41", "42"])
 
-        // Typed: digits are digits, a Roman numeral is Roman, anything else changes nothing.
+        // Digits are digits, a Roman numeral is Roman; anything else changes nothing, and is reported.
         PageNumbering.setPrintedLabel("xii", for: pages[1], in: document)
         #expect(pages.map(\.printedPageLabel) == ["i", "xii", "1", "2", "41", "42"])
         PageNumbering.setPrintedLabel(" 7 ", for: pages[3], in: document)
         #expect(pages[3].printedPageLabel == "7")
-        PageNumbering.setPrintedLabel("seven", for: pages[3], in: document)
-        #expect(pages[3].printedPageLabel == "7")
+        for refused in ["seven", "A-3", "12a", "IIII", "0", " ", ""] {
+            #expect(!PageNumbering.setPrintedLabel(refused, for: pages[3], in: document), "\(refused)")
+            #expect(pages[3].printedPageLabel == "7")
+        }
 
         // Starting a range on a page replaces the one that started there, and un-marks the page.
         PageNumbering.setUnnumbered(true, page: pages[2], in: document)
@@ -310,7 +324,119 @@ struct PageNumberingTests {
         #expect(labels[3] == .unnumbered(number: 3, total: 4))
         #expect(labels[3].short == "Import Page 3 of 4")
         #expect(labels[4].short == "Page 1")
-        #expect(document.printedPageLabels() == [1: "i", 2: "ii", 4: "1"])
+        #expect(document.pageLabels().printed == [1: "i", 2: "ii", 4: "1"])
+    }
+
+    /// A page number is a name: 1234, never 1,234 — whatever the language puts between thousands.
+    @Test func pageNumbersHaveNoThousandsSeparator() {
+        let plain = PageDisplayLabel.plain(number: 1234, total: 1500)
+        #expect(plain.short.contains("1234"))
+        #expect(plain.full.contains("1234") && plain.full.contains("1500"))
+        let unnumbered = PageDisplayLabel.unnumbered(number: 1234, total: 1500)
+        #expect(unnumbered.short.contains("1234") && unnumbered.short.contains("1500"))
+        #expect(plain.bare == "1234" && unnumbered.bare == "1234")
+        #expect(PageDisplayLabel.printed("vii", number: 7, total: 9).bare == "vii")
+    }
+
+    // MARK: The Page Numbering sheet
+
+    /// A plan the sheet's controls can't express (Roman numerals only) is previewed as it is and saved as it is.
+    @Test func theSheetPreviewsThePlanItWouldSave() {
+        let document = Fixtures.makeProject(texts: ["cover", "blank", "a", "b", "c"], in: container.mainContext)
+        PageNumbering.startNumbering(at: Fixtures.sortedPages(of: document)[2], style: .roman, in: document)
+
+        var draft = PageNumberingDraft(document: document)
+        #expect((1...5).map { draft.plan.label(forProjectPage: $0) } == [nil, nil, "i", "ii", "iii"])
+        #expect(!draft.isChanged)
+
+        // Touching a control is what replaces it, and the preview follows.
+        draft.startPage = 3
+        #expect(draft.isChanged)
+        #expect(draft.plan.label(forProjectPage: 3) == "1")
+        // Back where it was: the stored plan again.
+        draft.startPage = 1
+        #expect(!draft.isChanged)
+        #expect(draft.plan.label(forProjectPage: 3) == "i")
+    }
+
+    /// The page numbers in the sheet are those of the moment it opened: what is set on "page 3" belongs to the page that was the third then, wherever it is on Save.
+    @Test func theSheetAnchorsToThePagesItWasOpenedWith() throws {
+        let (document, _) = numberedProject()
+        PageNumbering.setUnnumbered(true, page: try #require(document.unwrappedPages.first { $0.plainText == "body-3" }), in: document)
+        var draft = PageNumberingDraft(document: document)
+        draft.startPage = 4 // "body-2"
+        draft.startValue = 10
+
+        // Two pages arrive at the front while the sheet is open.
+        for page in document.unwrappedPages { page.pageNumber += 2 }
+        for number in 1...2 {
+            let page = Page(pageNumber: number, text: "new-\(number)", imageData: nil)
+            page.document = document
+            document.pages?.append(page)
+        }
+        document.totalPages += 2
+        document.printedNumbering = draft.planToStore(replacing: document.printedNumbering)
+
+        #expect(label(of: "body-1", in: document) == "v")
+        #expect(label(of: "body-2", in: document) == "10")
+        #expect(label(of: "body-3", in: document) == nil)
+        #expect(label(of: "body-4", in: document) == "11")
+    }
+
+    /// A range and a mark whose page hasn't arrived aren't in the sheet, and aren't lost by saving it.
+    @Test func theSheetKeepsWhatBelongsToMissingPages() throws {
+        let (document, _) = numberedProject()
+        let missingStart = UUID(), missingPlate = UUID()
+        var stored = try #require(document.printedNumbering)
+        stored.ranges.append(PrintedNumberingRange(startPageID: missingStart, style: .arabic, startValue: 100))
+        stored.unnumberedPageIDs = [missingPlate, try #require(document.unwrappedPages.first { $0.plainText == "body-4" }?.uuid)]
+        document.printedNumbering = stored
+
+        // Nothing changed: there is nothing to write.
+        var draft = PageNumberingDraft(document: document)
+        #expect(!draft.isChanged)
+
+        // Only the marks cleared: the ranges stay to the letter, and so does the mark that wasn't shown.
+        draft.unnumberedPages = []
+        #expect(draft.isChanged)
+        let unmarked = try #require(draft.planToStore(replacing: stored))
+        #expect(unmarked.ranges == stored.ranges)
+        #expect(unmarked.unnumberedPageIDs == [missingPlate])
+
+        // The ranges changed: what the sheet couldn't show is carried over.
+        draft.startValue = 7
+        let renumbered = try #require(draft.planToStore(replacing: stored))
+        #expect(renumbered.ranges.contains { $0.startPageID == missingStart && $0.startValue == 100 })
+        #expect(renumbered.unnumberedPageIDs == [missingPlate])
+        document.printedNumbering = renumbered
+        #expect(label(of: "body-1", in: document) == "7")
+
+        // Switched off: all of it goes.
+        draft.isEnabled = false
+        #expect(draft.isChanged)
+        #expect(draft.planToStore(replacing: stored) == nil)
+    }
+
+    /// A range the start of counting has moved past is marked as not in effect in the sheet, exactly when Save leaves it out.
+    @Test func aRangeBeforeTheStartOfCountingIsNotInEffect() throws {
+        let document = Fixtures.makeProject(texts: Array(repeating: "x", count: 12), in: container.mainContext)
+        let pages = Fixtures.sortedPages(of: document)
+        PageNumbering.startNumbering(at: pages[4], style: .arabic, in: document)
+        PageNumbering.startNumbering(at: pages[7], style: .arabic, in: document)
+
+        var draft = PageNumberingDraft(document: document)
+        let appendix = try #require(draft.additionalRanges.first)
+        #expect(appendix.startPage == 8)
+        #expect(draft.isInEffect(appendix))
+        for start in [8, 9] {
+            draft.startPage = start
+            #expect(!draft.isInEffect(appendix))
+            #expect(draft.planToStore(replacing: document.printedNumbering)?.ranges.count { $0.style == .arabic } == 1)
+        }
+        // It is still there when the start moves back.
+        draft.startPage = 6
+        #expect(draft.isInEffect(appendix))
+        #expect(draft.plan.label(forProjectPage: 8) == "1")
     }
 
     @Test func aStartValueNoBookHasIsKeptInRange() {

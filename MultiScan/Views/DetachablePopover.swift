@@ -39,10 +39,6 @@ final class DetachablePopoverPresenter: NSObject, NSPopoverDelegate {
         anchors.allObjects.first { $0.window?.isVisible == true && !$0.isHiddenOrHasHiddenAncestor }
     }
 
-    var isShown: Bool {
-        popover?.isShown == true
-    }
-
     /// Shows the popover, or closes it when it is showing.
     /// - Returns: `false` when there is nothing on screen to hang it from — the button is in the toolbar's overflow menu, say — and nothing was shown.
     @discardableResult

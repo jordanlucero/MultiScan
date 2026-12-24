@@ -67,7 +67,7 @@ struct PageSelectionBar: View {
     var body: some View {
         let pages = navigationState.selectedPages
         let listed = navigationState.listedPageIDs
-        let allSelected = !listed.isEmpty && pages.count >= listed.count
+        let allSelected = !listed.isEmpty && navigationState.selection.ids.isSuperset(of: listed)
 
         HStack(spacing: 8) {
             Group {

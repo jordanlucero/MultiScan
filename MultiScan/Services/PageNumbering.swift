@@ -8,9 +8,11 @@
 //
 //  ## Two forms of the same plan
 //  - **`PrintedNumberingPlan`** is what is *stored* (`Document.printedNumberingData`, JSON). Each range is anchored to the **page it starts on**, by `Page.uuid` — "this physical page is printed 1" is a fact about that page, so it has to survive the page moving. Position-based anchors (the first implementation) silently shifted every label whenever a page was inserted, deleted, reordered, or split by Smart Separate. A range may instead have *no* anchor page, meaning "from the first page of the project, whichever page that is" — the front-matter case, where a page added at the front should simply become "i".
-//  - **`ResolvedPrintedNumbering`** is the plan *placed* against the project's current page order: every range knows the project page number it currently starts on. Labels, the inverse lookup, and the settings sheet (which talks to the user in project page numbers) all work on this form. `plan.resolved(positions:)` goes one way, `resolved.anchored(to:)` the other.
+//  - **`ResolvedPrintedNumbering`** is the plan *placed* against the project's current page order: every range knows the project page number it currently starts on. Labels and the settings sheet (which talks to the user in project page numbers) all work on this form. `plan.resolved(positions:)` goes one way, `resolved.anchored(to:)` the other.
 //
-//  A range whose anchor page isn't in the project (deleted on another device, or its record hasn't synced yet) is skipped while resolving and left in storage, so it comes back by itself if the page arrives. Deleting an anchor page locally hands the range to the page that takes its place (`PageNumbering.pageWillBeDeleted`) — every remaining page keeps counting from the same value, exactly as when a non-anchor page is deleted.
+//  A range whose anchor page isn't in the project (deleted on another device, or its record hasn't synced yet) is skipped while resolving and left in storage, so it comes back by itself if the page arrives. Deleting an anchor page locally hands the range to the page that takes its place (`PrintedNumberingPlan.reanchoring(deleted:to:)`, called by whatever removes the page: `NavigationState.removePages`, and rejoining separated pages) — every remaining page keeps counting from the same value, exactly as when a non-anchor page is deleted.
+//
+//  Two ranges can end up starting on the same page: the last front-matter page is deleted, or the body's first page is moved to the front, and "from the first page of the project" now names the page the body is anchored to. **The range anchored to the page wins**, whichever was made first: it is a statement about that page. The front-matter range stays in storage and applies again to a page added at the front.
 //
 //  ## Stored versions
 //  Plan version 1 (schema-3 development builds only, never shipped) stored `startPage` positions. `decode(_:pages:)` reads it and anchors each range to the page currently at that position; `ProjectMaintenance` rewrites such blobs at launch. Same field, same SwiftData/CloudKit schema — no schema version bump.
@@ -19,10 +21,10 @@
 //  A single page can be marked as carrying no printed number (`PrintedNumberingPlan.unnumberedPageIDs`) — a plate, an insert, a scan that was imported twice. Such a page is **left out of the count**: 12, (unnumbered), 13. It is a fact about that page, so it is stored by `Page.uuid` like a range's anchor, and it follows the page through reorders.
 //
 //  ## What a page is called on screen
-//  `PageDisplayLabel` is the one answer to "what is this page called": its printed number when the project has numbering ("Page vii"), its place in the project when it has none ("Page 7"), and "Import Page 7 of 180" for a page the numbering leaves out. The sidebar, the page grid, the text panel's header, the page menus, and export separators all show it, through `Document.pageLabels()`.
+//  `PageDisplayLabel` is the one answer to "what is this page called": its printed number when the project has numbering ("Page vii"), its place in the project when it has none ("Page 7"), and "Import Page 7 of 180" for a page the numbering leaves out. The sidebar, the page grid, the text panel's header, the page menus, and export separators all show it, through `Document.pageLabels()`, and the page search looks for it. Several pages are named together by `PageLabels.rangeDescription(ofPages:)`. Page numbers are written without a thousands separator (`PageDisplayLabel.numeral(_:)`): it is a name, not an amount, and no book prints "page 1,234".
 //
 //  ## Quick edits
-//  `PageNumbering.startNumbering(at:…)`, `setPrintedValue(_:for:…)`, and `setUnnumbered(_:page:…)` back the page-number submenu of the page context menu: "this page is printed 1", "this page is printed 41", "this page has no number" — without opening the numbering sheet.
+//  `PageNumbering.startNumbering(at:…)`, `setPrintedLabel(_:for:…)`, and `setUnnumbered(_:page:…)` back the page-number submenu of the page context menu: "this page is printed 1", "this page is printed 41", "this page has no number" — without opening the numbering sheet.
 //
 //  Labels show up in the thumbnail sidebar, the page grid, the Digest, context-menu headers, and in draft-capture reminders ("revisit printed page 7"), where the physical number is the one the user actually needs.
 //
@@ -82,10 +84,10 @@ nonisolated struct PrintedNumberingPlan: Sendable, Equatable {
         self.unnumberedPageIDs = unnumberedPageIDs
     }
 
-    /// Places every range at its anchor page's current position. `positions` maps `Page.uuid` → project page number (`PageNumbering.positions(of:)`). Ranges whose anchor page is missing are skipped; if two ranges land on the same page the later one in `ranges` wins. Unnumbered pages that aren't in the project (yet) are skipped the same way.
+    /// Places every range at its anchor page's current position. `positions` maps `Page.uuid` → project page number (`PageNumbering.positions(of:)`). Ranges whose anchor page is missing are skipped; if two ranges land on the same page, one anchored to that page wins over the one for "the first page of the project" (see the file comment), and otherwise the later one in `ranges`. Unnumbered pages that aren't in the project (yet) are skipped the same way.
     func resolved(positions: [UUID: Int]) -> ResolvedPrintedNumbering {
         var byStartPage: [Int: ResolvedPrintedNumbering.Range] = [:]
-        for range in ranges {
+        for range in ranges.filter({ $0.startPageID == nil }) + ranges.filter({ $0.startPageID != nil }) {
             let startPage: Int
             if let anchor = range.startPageID {
                 guard let position = positions[anchor] else { continue }
@@ -258,21 +260,6 @@ nonisolated struct ResolvedPrintedNumbering: Sendable, Equatable {
         return result
     }
 
-    /// The first project page whose printed label is `printedValue` in an Arabic range (the inverse of `label`, for "go to printed page" affordances). `nil` when no range prints it.
-    func projectPage(forPrintedValue printedValue: Int, totalPages: Int) -> Int? {
-        for (index, range) in ranges.enumerated() where range.style == .arabic && range.startPage <= totalPages {
-            guard printedValue >= range.startValue else { continue }
-            let end = index + 1 < ranges.count ? min(ranges[index + 1].startPage - 1, totalPages) : totalPages
-            guard range.startPage <= end else { continue }
-            var value = range.startValue
-            for page in range.startPage...end where !unnumberedPages.contains(page) {
-                if value == printedValue { return page }
-                value += 1
-            }
-        }
-        return nil
-    }
-
     // MARK: Simple-shape decomposition (for the settings sheet)
 
     /// The Arabic range the simple controls edit: the first `.arabic` range.
@@ -298,10 +285,11 @@ nonisolated struct ResolvedPrintedNumbering: Sendable, Equatable {
     ///
     /// A range that starts on page 1 *counting from 1* is anchored to "the first page of the project" rather than to that particular page — it means "numbering begins at the beginning", so a page later added at the front becomes 1 / i. A range on page 1 with any other start value ("this scan begins at printed page 41") is a statement about that page and is anchored to it. Ranges past the last page, or on a page without a `uuid`, are dropped.
     func anchored(to pages: [Page]) -> PrintedNumberingPlan {
-        var idsByPosition: [Int: UUID] = [:]
-        for page in pages {
-            if let uuid = page.uuid { idsByPosition[page.pageNumber] = uuid }
-        }
+        anchored(toPageIDs: PageNumbering.pageIDs(of: pages))
+    }
+
+    /// The same, for a page order that was noted down earlier (`PageNumbering.pageIDs(of:)`): `idsByPosition` is `Page.uuid` by project page number.
+    func anchored(toPageIDs idsByPosition: [Int: UUID]) -> PrintedNumberingPlan {
         let stored: [PrintedNumberingRange] = ranges.compactMap { range in
             if range.startPage == 1, range.startValue == 1 || range.style == .none {
                 return PrintedNumberingRange(id: range.id, startPageID: nil, style: range.style, startValue: range.startValue)
@@ -342,13 +330,21 @@ nonisolated enum PageDisplayLabel: Equatable, Sendable {
         return nil
     }
 
+    /// A page number as it is written everywhere in the app: digits alone, no thousands separator. **Never put the number itself into a localized string**: there 1234 becomes "1,234" (or "1.234"), which isn't what the page is called anywhere else, and a search for "page 1234" doesn't find it.
+    static func numeral(_ pageNumber: Int) -> String {
+        String(pageNumber)
+    }
+
+    /// The page's number and nothing else, for a sentence or a range of pages: "7", "vii". For a page the numbering leaves out it is the place in the project, which the sentence around it has to say.
+    var bare: String {
+        printedLabel ?? Self.numeral(number)
+    }
+
     /// Under a thumbnail: "Page 7", "Page vii", "Import Page 7 of 180".
     var short: String {
         switch self {
-        case .plain(let number, _):
-            String(localized: "Page \(number)", comment: "Thumbnail label with page number")
-        case .printed(let label, _, _):
-            String(localized: "Page \(label)", comment: "Page label showing the number printed on the physical page, e.g. Page vii")
+        case .plain, .printed:
+            String(localized: "Page \(bare)", comment: "What a page is called, under its thumbnail and elsewhere: its number in the project, or the number printed on the physical page, e.g. Page 7, Page vii")
         case .unnumbered:
             importOrder
         }
@@ -358,7 +354,7 @@ nonisolated enum PageDisplayLabel: Equatable, Sendable {
     var full: String {
         switch self {
         case .plain(let number, let total):
-            String(localized: "Page \(number) of \(total)", comment: "Page number indicator in export separator")
+            String(localized: "Page \(Self.numeral(number)) of \(Self.numeral(total))", comment: "Page number indicator in export separator: the page's number and the number of pages")
         case .printed, .unnumbered:
             short
         }
@@ -366,7 +362,23 @@ nonisolated enum PageDisplayLabel: Equatable, Sendable {
 
     /// The page's place in the project, always: "Import Page 7 of 180".
     var importOrder: String {
-        String(localized: "Import Page \(number) of \(total)", comment: "A page's position in the project, as opposed to the number printed on it")
+        String(localized: "Import Page \(Self.numeral(number)) of \(Self.numeral(total))", comment: "A page's position in the project, as opposed to the number printed on it")
+    }
+
+    /// Whether a search for `query` (already lowercased) is a search for this page by what it is called.
+    ///
+    /// Only what the lists show counts: in a project with printed numbering "page 12" is the page printed 12, not the twelfth one. A query with a digit in it may be the beginning of a number (1 finds 1, 10 and 21); one without has to be the whole name ("vii", "page vii"), because the letters of "Page" are in every page's label — a search for "age" used to list the whole project.
+    func matches(lowercasedQuery query: String) -> Bool {
+        guard query.contains(where: \.isNumber) else {
+            return printedLabel != nil && (query == bare.lowercased() || query == short.lowercased())
+        }
+        switch self {
+        case .plain, .printed:
+            return short.lowercased().contains(query)
+        case .unnumbered:
+            // From its start: "import page 7" is this page, but "180" and "of 180" would be all of them.
+            return bare.contains(query) || importOrder.lowercased().hasPrefix(query)
+        }
     }
 }
 
@@ -386,38 +398,37 @@ nonisolated struct PageLabels: Sendable, Equatable {
 }
 
 nonisolated extension PageLabels {
-    /// Several pages named together, for a sentence: "10", "3–7 and 12", "vii–ix and 4", "import 9" — each page by what it is called on screen, consecutive pages as a range.
+    /// Several pages named together, for a sentence: "10", "3–7 and 12", "vii–ix and 4", "import 9" — each page by what it is called on screen, consecutive pages as a range. A range never runs over a jump in the printed numbers: pages printed 12 and 41 that follow each other in the project are "12 and 41".
     ///
     /// A page the numbering leaves out goes by its place in the project and says so ("import 9"), so that it can't be read as a printed number. Past `maximumRuns` runs the rest are counted ("1, 3, 5, and 37 more").
     /// - Parameter pageNumbers: project page numbers, in any order.
     func rangeDescription(ofPages pageNumbers: [Int], maximumRuns: Int = 4) -> String {
-        /// What keeps two neighboring pages in one run: the same kind of name.
-        enum Kind: Equatable { case plain, printedDigits, printedOther, unnumbered }
-        struct Run { var kind: Kind; var first: Int; var last: Int }
+        /// What keeps two neighboring pages in one run: the same kind of name…
+        enum Kind: Equatable { case plain, printedDigits, printedRoman, unnumbered }
+        struct Run { var kind: Kind; var first: Int; var last: Int; var lastValue: Int? }
 
-        func kind(of number: Int) -> Kind {
+        /// …and a number that is one more than the last page's.
+        func place(of number: Int) -> (kind: Kind, value: Int?) {
             switch self[number] {
-            case .plain: .plain
-            case .printed(let label, _, _): Int(label) != nil ? .printedDigits : .printedOther
-            case .unnumbered: .unnumbered
+            case .plain: (.plain, number)
+            case .printed(let label, _, _): Int(label).map { (.printedDigits, $0) } ?? (.printedRoman, PageNumbering.value(ofRomanNumeral: label))
+            case .unnumbered: (.unnumbered, number)
             }
-        }
-        func name(of number: Int) -> String {
-            self[number].printedLabel ?? String(number)
         }
 
         var runs: [Run] = []
         for number in Set(pageNumbers).sorted() {
-            let kind = kind(of: number)
-            if let last = runs.last, last.kind == kind, last.last == number - 1 {
+            let (kind, value) = place(of: number)
+            if let last = runs.last, last.kind == kind, last.last == number - 1, let value, last.lastValue == value - 1 {
                 runs[runs.count - 1].last = number
+                runs[runs.count - 1].lastValue = value
             } else {
-                runs.append(Run(kind: kind, first: number, last: number))
+                runs.append(Run(kind: kind, first: number, last: number, lastValue: value))
             }
         }
 
         func text(of run: Run) -> String {
-            let range = run.first == run.last ? name(of: run.first) : "\(name(of: run.first))–\(name(of: run.last))"
+            let range = run.first == run.last ? self[run.first].bare : "\(self[run.first].bare)–\(self[run.last].bare)"
             return run.kind == .unnumbered
                 ? String(localized: "import \(range)", comment: "Names pages by their place in the import rather than a printed number, inside a list of pages: “pages vii–ix and import 12”")
                 : range
@@ -452,11 +463,6 @@ nonisolated enum PageNumbering {
         resolvedPlan(for: document)?.label(forProjectPage: projectPage)
     }
 
-    /// The project page that carries printed number `printedValue` (Arabic ranges only), or `nil` if none does.
-    static func projectPage(forPrintedValue printedValue: Int, in document: Document) -> Int? {
-        resolvedPlan(for: document)?.projectPage(forPrintedValue: printedValue, totalPages: document.totalPages)
-    }
-
     /// The document's plan placed against its current page order, or `nil` when printed numbering is off.
     static func resolvedPlan(for document: Document) -> ResolvedPrintedNumbering? {
         let pages = document.sortedPages
@@ -473,18 +479,19 @@ nonisolated enum PageNumbering {
         return positions
     }
 
-    /// Keeps the numbering plan intact when `page` is about to leave `document` (delete, or the second half going away when separated pages are rejoined): a range anchored to it moves to the page that will take its place. Call **before** removing the page or renumbering the others.
-    static func pageWillBeDeleted(_ page: Page, from document: Document) {
-        guard let deleted = page.uuid, let plan = document.printedNumbering,
-              plan.ranges.contains(where: { $0.startPageID == deleted }) || plan.unnumberedPageIDs.contains(deleted) else { return }
-        let successor = document.unwrappedPages.first { $0.pageNumber == page.pageNumber + 1 }?.uuid
-        let updated = plan.reanchoring(deleted: deleted, to: successor)
-        document.printedNumbering = updated.ranges.isEmpty ? nil : updated
+    /// The other way round: project page number → `Page.uuid`, what `ResolvedPrintedNumbering.anchored(toPageIDs:)` takes.
+    static func pageIDs(of pages: [Page]) -> [Int: UUID] {
+        var ids: [Int: UUID] = [:]
+        for page in pages {
+            if let uuid = page.uuid { ids[page.pageNumber] = uuid }
+        }
+        return ids
     }
 
     // MARK: Quick edits (the page-number submenu)
 
     /// Starts a numbering range on `page`: from here on, pages count from `startValue` in `style`, until the next range begins. Replaces a range already starting on this page; the page is no longer unnumbered.
+    @MainActor
     static func startNumbering(at page: Page, style: PrintedNumberingStyle, startValue: Int = 1, in document: Document) {
         guard let pageID = page.uuid else { return }
         var plan = document.printedNumbering ?? PrintedNumberingPlan(ranges: [])
@@ -500,23 +507,24 @@ nonisolated enum PageNumbering {
         store(plan, in: document)
     }
 
-    /// Says what is printed on `page` ("this page is 41") — for getting the count back on track after a page the scan skipped. Keeps the numbering style in force on the page.
-    static func setPrintedValue(_ value: Int, for page: Page, in document: Document) {
-        let style = resolvedPlan(for: document)?.range(forProjectPage: page.pageNumber)?.style ?? .arabic
-        startNumbering(at: page, style: style == .none ? .arabic : style, startValue: value, in: document)
-    }
-
-    /// `setPrintedValue` from what the user typed: digits ("41") start an Arabic range at that value, a Roman numeral ("xii") a Roman one. Anything else is ignored.
-    static func setPrintedLabel(_ text: String, for page: Page, in document: Document) {
+    /// Says what is printed on `page`, from what the user typed — for getting the count back on track after a page the scan skipped. Digits ("41") start an Arabic range at that value, a Roman numeral ("xii") a Roman one.
+    /// - Returns: `false`, with nothing changed, for anything else ("A-3", "12a", nothing at all): there is no telling what comes after it. The caller has to say so.
+    @MainActor
+    @discardableResult
+    static func setPrintedLabel(_ text: String, for page: Page, in document: Document) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if let value = Int(trimmed), value >= 1 {
             startNumbering(at: page, style: .arabic, startValue: value, in: document)
         } else if let value = value(ofRomanNumeral: trimmed) {
             startNumbering(at: page, style: .roman, startValue: value, in: document)
+        } else {
+            return false
         }
+        return true
     }
 
     /// Marks `page` as carrying no printed number (left out of the count) or takes the mark off. Marking a page in a project without numbering turns numbering on, counting from the first page — the count is what the mark is an exception to.
+    @MainActor
     static func setUnnumbered(_ isUnnumbered: Bool, page: Page, in document: Document) {
         guard let pageID = page.uuid else { return }
         var plan = document.printedNumbering ?? PrintedNumberingPlan(ranges: [])
@@ -537,10 +545,11 @@ nonisolated enum PageNumbering {
         return plan.unnumberedPageIDs.contains(pageID)
     }
 
+    @MainActor
     private static func store(_ plan: PrintedNumberingPlan, in document: Document) {
         document.printedNumbering = plan.ranges.isEmpty ? nil : plan
         document.lastModified = Date()
-        try? document.modelContext?.save()
+        document.modelContext?.saveOrReport()
     }
 
     /// Uppercase Roman numeral for 1…3999 (the range any front matter realistically needs). Values outside it fall back to Arabic digits rather than producing nonsense.
@@ -562,7 +571,7 @@ nonisolated enum PageNumbering {
         return result
     }
 
-    /// Parses a Roman numeral (either case); `nil` for anything that isn't one. Used by `ChapterDetector` when a front-matter page prints "xii".
+    /// Parses a Roman numeral (either case); `nil` for anything that isn't one.
     static func value(ofRomanNumeral text: String) -> Int? {
         let values: [Character: Int] = ["I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000]
         let upper = text.uppercased()

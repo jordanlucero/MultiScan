@@ -26,6 +26,10 @@ struct PageEntity: IndexedEntity, SyncableEntity {
     let id: UUID
     let projectID: UUID
 
+    /// What the page is called in the app (`PageDisplayLabel.short`): the number printed on it, where the project has printed numbering. The title, here and in Spotlight. (Not a `@Property`.)
+    let displayLabel: String
+
+    /// The page's place in the project, whatever is printed on it: what Find Pages filters and sorts by.
     @Property(title: "Page Number")
     var pageNumber: Int
 
@@ -51,6 +55,7 @@ struct PageEntity: IndexedEntity, SyncableEntity {
     nonisolated init(
         id: UUID,
         projectID: UUID,
+        displayLabel: String,
         pageNumber: Int,
         projectName: String,
         isReviewed: Bool,
@@ -62,6 +67,7 @@ struct PageEntity: IndexedEntity, SyncableEntity {
         // Plain stored properties first: in a nonisolated init, assigning a wrapped property counts as a use of `self`, so everything else must be initialized by then.
         self.id = id
         self.projectID = projectID
+        self.displayLabel = displayLabel
         self.thumbnail = thumbnail
         self.pageNumber = pageNumber
         self.projectName = projectName
@@ -74,7 +80,7 @@ struct PageEntity: IndexedEntity, SyncableEntity {
     // MARK: Display
 
     nonisolated var displayRepresentation: DisplayRepresentation {
-        let title = LocalizedStringResource("Page \(_pageNumber.wrappedValue)", comment: "Page title in App Intents/Spotlight")
+        let title = LocalizedStringResource("\(displayLabel)", comment: "Page title in App Intents/Spotlight, already localized")
         let subtitle = _projectName.wrappedValue
         if let thumbnail {
             return DisplayRepresentation(title: title, subtitle: "\(subtitle)", image: .init(data: thumbnail))

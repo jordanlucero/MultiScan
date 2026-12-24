@@ -1,12 +1,33 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "Cancel" : {
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Cancelar"
+          }
+        }
+      }
+    },
+    "File" : {
+      "comment" : "Stands for the name of a shared file that has none",
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Archivo"
+          }
+        }
+      }
+    },
     "Open MultiScan to start scanning." : {
       "localizations" : {
         "es-419" : {
           "stringUnit" : {
-            "state" : "translated",
-            "value" : "Abre MultiScan para comenzar a escanear."
+            "state" : "machine_translated",
+            "value" : "Abra MultiScan para comenzar a escanear."
           }
         }
       }
@@ -27,6 +48,17 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Enviado a MultiScan"
+          }
+        }
+      }
+    },
+    "The app it was shared from didn’t provide the file." : {
+      "comment" : "Why a shared item couldn’t be added, when no other reason is known",
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "La aplicación desde la que se compartió no proporcionó el archivo."
           }
         }
       }

@@ -96,6 +96,67 @@ struct RecognitionTests {
         #expect(merged.allLines.map(\.text) == ["Shared line"])
     }
 
+    @Test("On a page photographed at an angle, the line under a recovered one is not taken for the same line")
+    func slantedNeighborsAreBothRecovered() {
+        func slanted(_ text: String, top: Double) -> VisionDocumentLayout.Line {
+            // Climbing over its length by several times its height, so that the boxes of neighbors lie over one another.
+            let quad = NormalizedQuad(topLeft: CGPoint(x: 0.1, y: top + 0.08), topRight: CGPoint(x: 0.9, y: top), bottomRight: CGPoint(x: 0.9, y: top + 0.03), bottomLeft: CGPoint(x: 0.1, y: top + 0.11))
+            return .init(text: text, box: quad.boundingBox, quad: quad)
+        }
+        let whole = layout([line("Body", y: 0.1)])
+        let band = layout([slanted("note one", top: 0.3), slanted("note two", top: 0.34), slanted("note three", top: 0.38)])
+        let merged = VisionDocumentRecognizer.merging(whole: whole, bands: [(NormalizedBox(x: 0, y: 0.6, width: 1, height: 0.4), band)])
+        #expect(merged.allLines.map(\.text) == ["Body", "note one", "note two", "note three"])
+        #expect(merged.transcript == "Body\nnote one\nnote two\nnote three")
+    }
+
+    /// A page in two columns under a heading, as a band cut from `region` of it reads it: what is left of the first column there, then what is left of the second.
+    private func columnsBand(_ region: NormalizedBox) -> (region: NormalizedBox, layout: VisionDocumentLayout) {
+        func inBand(_ line: VisionDocumentLayout.Line) -> VisionDocumentLayout.Line? {
+            guard line.box.minY >= region.minY, line.box.maxY <= region.maxY else { return nil }
+            var line = line
+            line.box.y = (line.box.y - region.y) / region.height
+            line.box.height /= region.height
+            return line
+        }
+        return (region, layout(columnLines.compactMap(inBand)))
+    }
+
+    private var columnLines: [VisionDocumentLayout.Line] {
+        [line("Heading", y: 0.05)]
+            + (0..<10).map { line("L\($0)", y: 0.1 + Double($0) * 0.08, x: 0.1, width: 0.35) }
+            + (0..<10).map { line("R\($0)", y: 0.1 + Double($0) * 0.08, x: 0.55, width: 0.35) }
+    }
+
+    @Test("The closer look keeps to the columns: with the whole page's order to go by, with half of it, and with none")
+    func theCloserLookReadsColumnsOneAfterTheOther() {
+        let bands = [(0.0, 0.42), (0.3, 0.72), (0.6, 1.0)].map { columnsBand(NormalizedBox(x: 0, y: $0.0, width: 1, height: $0.1 - $0.0)) }
+        let expected = columnLines.map(\.text)
+        for whole in [columnLines, columnLines.enumerated().filter { $0.offset % 3 != 1 }.map(\.element), []] {
+            let lines = VisionDocumentRecognizer.mergingLines(whole: layout(whole), bands: bands)
+            #expect(lines.map(\.text) == expected)
+        }
+    }
+
+    // MARK: Why a page has Vision's text
+
+    @Test func aReasonIsStoredAsACodeAndReadAsASentence() {
+        #expect(RecognitionProblem(ModelTranscriptionError.timedOut(120)).fallbackProvenance == "vision(fallback: timedOut)")
+        #expect(RecognitionProblem(ModelTranscriptionError.suspended(after: "Apple Intelligence isn't available")).fallbackProvenance == "vision(fallback: skipped)")
+        #expect(RecognitionProblem(OCRError.imageLoadError).failureProvenance == "vision(failed: imageUnavailable)")
+        #expect(RecognitionProblem(CocoaError(.fileNoSuchFile)) == .other)
+
+        for problem in RecognitionProblem.allCases {
+            // Nothing recognized a page that failed; one that fell back was recognized by Apple Vision.
+            #expect(RecognitionProblem.failureReason(inProvenance: problem.failureProvenance) == problem.text)
+            #expect(RecognitionProblem.failureReason(inProvenance: problem.fallbackProvenance) == nil)
+            #expect(problem.text != problem.rawValue)
+        }
+        // What pages read earlier have there is shown as it is.
+        #expect(RecognitionProblem.failureReason(inProvenance: "vision(failed: Could not load image file)") == "Could not load image file")
+        #expect(RecognitionProblem.failureReason(inProvenance: "vision") == nil)
+    }
+
     @Test func recognitionLanguagesPutTheUsersLanguagesFirst() {
         let supported = ["en", "fr", "es", "de"].map { Locale.Language(identifier: $0) }
         let preferred = VisionDocumentRecognizer.preferredRecognitionLanguages(supported: supported, preferredIdentifiers: ["es-419", "ja-JP", "en-US"])
@@ -129,8 +190,8 @@ struct RecognitionTests {
         func wordCount(_ layout: VisionDocumentLayout) -> Int {
             layout.transcript.split(whereSeparator: { $0 == " " || $0 == "\n" }).count
         }
-        let single = try await VisionDocumentRecognizer.recognizeSinglePass(image, orientation: .up)
-        let thorough = try await VisionDocumentRecognizer.recognize(image, orientation: .up)
+        let single = try await VisionDocumentRecognizer.recognizeSinglePass(image)
+        let thorough = try await VisionDocumentRecognizer.recognize(image)
         // The detail pass never loses what the whole pass had, and here it recovers the small print.
         #expect(wordCount(thorough) >= wordCount(single))
         #expect(wordCount(thorough) >= 400, "expected nearly all 420 words, got \(wordCount(thorough)) (whole-page pass alone: \(wordCount(single)))")
@@ -159,7 +220,7 @@ struct RecognitionTests {
 
         data: {"choices":[{"delta":{"content":" ignored after DONE"}}]}
         """
-        let completion = try await ModelServerTranscriber.collect(stream(events), contentType: "text/event-stream")
+        let completion = try await ModelServerTranscriber.collect(stream(events))
         #expect(completion.text == "# Title\nBody")
         #expect(completion.finishReason == "stop")
         #expect(!completion.stoppedForRepetition)
@@ -180,7 +241,7 @@ struct RecognitionTests {
 
         data: [DONE]
         """
-        let completion = try await ModelServerTranscriber.collect(stream(events), contentType: "text/event-stream")
+        let completion = try await ModelServerTranscriber.collect(stream(events))
         #expect(completion.text == "# Keeper")
         #expect(completion.reasoningCharacters == "The header reads KEEPER".count)
         #expect(completion.finishReason == "length")
@@ -188,11 +249,34 @@ struct RecognitionTests {
 
         // Ollama calls the field `reasoning`; a buffered answer carries the same parts on `message`.
         let buffered = #"{"choices":[{"message":{"role":"assistant","content":"","reasoning":"thinking"},"finish_reason":"length"}],"usage":{"prompt_tokens":10,"completion_tokens":20}}"#
-        let whole = try await ModelServerTranscriber.collect(stream(buffered), contentType: "application/json")
+        let whole = try await ModelServerTranscriber.collect(stream(buffered))
         #expect(whole.text.isEmpty)
         #expect(whole.reasoningCharacters == 8)
         #expect(whole.finishReason == "length")
         #expect(whole.usage?.completionTokens == 20)
+    }
+
+    @Test func aStreamThatBreaksOffIsNotAnAnswer() async throws {
+        let start = #"data: {"choices":[{"delta":{"content":"The first half of"}}]}"# + "\n\n"
+        // The server went away: the bytes just end.
+        await #expect(throws: ModelTranscriptionError.self) {
+            _ = try await ModelServerTranscriber.collect(stream(start))
+        }
+        // Either sign of an end is enough; not every server sends both.
+        #expect(try await ModelServerTranscriber.collect(stream(start + "data: [DONE]\n")).text == "The first half of")
+        let finished = start + #"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#
+        #expect(try await ModelServerTranscriber.collect(stream(finished)).text == "The first half of")
+    }
+
+    @Test func reasoningThatNothingOpenedIsDropped() {
+        let dropping = ModelServerTranscriber.droppingUnopenedReasoning
+        #expect(dropping("The header reads KEEPER.\n</think>\n\n# Keeper") == "\n\n# Keeper")
+        #expect(dropping("Only thoughts.</think>") == "")
+        // A tag inside a sentence is the page's, and an opened block is `cleanedTranscript`'s.
+        let printed = "The model ends its thoughts with </think> and answers."
+        #expect(dropping(printed) == printed)
+        let opened = "<think>hm</think>\nText"
+        #expect(dropping(opened) == opened)
     }
 
     @Test func anErrorInsideTheStreamIsTheServersError() async {
@@ -202,7 +286,7 @@ struct RecognitionTests {
         data: {"error":{"message":"Context length exceeded","type":"invalid_request_error"}}
         """
         await #expect(throws: ModelTranscriptionError.self) {
-            _ = try await ModelServerTranscriber.collect(stream(events), contentType: "text/event-stream")
+            _ = try await ModelServerTranscriber.collect(stream(events))
         }
     }
 
@@ -231,26 +315,26 @@ struct RecognitionTests {
             events += #"data: {"choices":[{"delta":{"content":"again and again, "}}]}"# + "\n\n"
         }
         events += #"data: {"choices":[{"delta":{"content":"THE END"}}]}"# + "\n\ndata: [DONE]\n"
-        let completion = try await ModelServerTranscriber.collect(stream(events), contentType: "text/event-stream")
+        let completion = try await ModelServerTranscriber.collect(stream(events))
         #expect(completion.stoppedForRepetition)
         #expect(!completion.text.contains("THE END"))
     }
 
     @Test func aServerThatIgnoresStreamingStillWorks() async throws {
         let body = #"{"choices":[{"message":{"role":"assistant","content":"Plain answer"}}]}"#
-        #expect(try await ModelServerTranscriber.collect(stream(body), contentType: "application/json").text == "Plain answer")
+        #expect(try await ModelServerTranscriber.collect(stream(body)).text == "Plain answer")
     }
 
     @Test func serverErrorsAreReportedInTheServersWords() async {
         let body = #"{"error":{"message":"Model does not support images","type":"invalid_request_error"}}"#
         await #expect(throws: ModelTranscriptionError.self) {
-            _ = try await ModelServerTranscriber.collect(stream(body), contentType: "application/json")
+            _ = try await ModelServerTranscriber.collect(stream(body))
         }
         #expect(ModelServerTranscriber.errorMessage(from: Data(body.utf8)) == "Model does not support images")
         #expect(ModelServerTranscriber.errorMessage(from: Data("  plain failure  ".utf8)) == "plain failure")
 
         await #expect(throws: ModelTranscriptionError.self) {
-            _ = try await ModelServerTranscriber.collect(stream("<html>not json</html>"), contentType: "text/html")
+            _ = try await ModelServerTranscriber.collect(stream("<html>not json</html>"))
         }
     }
 
@@ -352,7 +436,7 @@ struct RecognitionTests {
     }
 
     @Test func theServerOptionsAreStoredAndReachTheConfiguration() {
-        let defaults = Fixtures.defaults("engine-options-\(UUID().uuidString)")
+        let defaults = Fixtures.defaults("engine-options")
         let settings = OCREngineSettings(defaults: defaults)
         // Out of the box: room for a page, a bounded answer, no thinking.
         #expect(settings.configuration.serverContextLength == ModelServerTranscriber.defaultContextLength)
@@ -395,7 +479,7 @@ struct RecognitionTests {
         #expect(OCREngineKind(storedValue: "vision") == .vision)
         #expect(OCREngineKind(storedValue: "nonsense") == nil)
 
-        let defaults = Fixtures.defaults("engine-\(UUID().uuidString)")
+        let defaults = Fixtures.defaults("engine")
         defaults.set("lmStudio", forKey: "ocrEngineKind")
         defaults.set("http://localhost:11434", forKey: "ocrLMStudioBaseURL")
         let settings = OCREngineSettings(defaults: defaults)
@@ -415,7 +499,7 @@ struct RecognitionTests {
     private struct FailingTranscriber: PageTranscribing {
         let counter: Counter
         var modelName: String { "broken" }
-        func transcribe(_ image: CGImage, orientation: CGImagePropertyOrientation, prompt: String) async throws -> String {
+        func transcribe(_ image: CGImage, prompt: String, layout: VisionDocumentLayout?) async throws -> String {
             await counter.increment()
             throw ModelTranscriptionError.serverUnreachable(address: "http://localhost:1")
         }
@@ -431,13 +515,13 @@ struct RecognitionTests {
         let guarded = GuardedTranscriber(FailingTranscriber(counter: counter))
         let image = Fixtures.scanImage(width: 64, height: 64, columns: [])
         for _ in 0..<6 {
-            _ = try? await guarded.transcribe(image, orientation: .up, prompt: "")
+            _ = try? await guarded.transcribe(image, prompt: "", layout: nil)
         }
         // Three real attempts, then the breaker answers for the server.
         #expect(await counter.value == GuardedTranscriber.failureLimit)
         #expect(guarded.isSuspended)
         await #expect(throws: ModelTranscriptionError.self) {
-            _ = try await guarded.transcribe(image, orientation: .up, prompt: "")
+            _ = try await guarded.transcribe(image, prompt: "", layout: nil)
         }
     }
 
@@ -450,7 +534,7 @@ struct RecognitionTests {
         let transcriber = GuardedTranscriber(FailingTranscriber(counter: Counter()))
         let recognized = try await OCRService.recognize(image, fileName: "page.jpg", configuration: configuration, transcriber: transcriber)
         #expect(recognized.text.contains("FALLBACK"))
-        #expect(recognized.ocrEngine.hasPrefix("vision(fallback:"))
+        #expect(recognized.ocrEngine == "vision(fallback: modelUnavailable)")
         #expect(recognized.visionLayoutData != nil)
     }
 
@@ -460,7 +544,7 @@ struct RecognitionTests {
     private struct SilentTranscriber: PageTranscribing {
         let counter: Counter
         var modelName: String { "silent" }
-        func transcribe(_ image: CGImage, orientation: CGImagePropertyOrientation, prompt: String) async throws -> String {
+        func transcribe(_ image: CGImage, prompt: String, layout: VisionDocumentLayout?) async throws -> String {
             await counter.increment()
             try await Task.sleep(for: .seconds(120))
             return "never"
@@ -488,16 +572,67 @@ struct RecognitionTests {
         #expect(guarded.isSuspended)
     }
 
+    @Test func theDeadlineCountsOnlyTimeTheAppWasRunning() async throws {
+        // A piece can take hours when the app is suspended in it. It counts as the few seconds it was to take, and the rest is still to come.
+        var pieces: [Duration] = []
+        try await ModelTranscriber.runningTime(.seconds(1000)) { pieces.append($0) }
+        #expect(pieces.reduce(.zero, +) == .seconds(1000))
+        #expect(pieces.allSatisfy { $0 <= .seconds(5) })
+
+        pieces = []
+        try await ModelTranscriber.runningTime(.seconds(0.2)) { pieces.append($0) }
+        #expect(pieces == [.seconds(0.2)])
+    }
+
+    /// Ends quietly when it is cancelled, with whatever it had — what the system model's stream does.
+    private struct QuietTranscriber: PageTranscribing {
+        let counter: Counter
+        var error: ModelTranscriptionError?
+        var modelName: String { "quiet" }
+        func transcribe(_ image: CGImage, prompt: String, layout: VisionDocumentLayout?) async throws -> String {
+            await counter.increment()
+            try? await Task.sleep(for: .seconds(120))
+            if let error { throw error }
+            return "half a page"
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [nil, ModelTranscriptionError.incompleteTranscript])
+    func aModelThatEndsQuietlyAtTheDeadlineOpensTheBreakerToo(error: ModelTranscriptionError?) async throws {
+        var configuration = OCREngineConfiguration.default
+        configuration.kind = .modelServer
+        configuration.transformerTimeout = 0.2
+        let counter = Counter()
+        let guarded = GuardedTranscriber(QuietTranscriber(counter: counter, error: error))
+        let image = Fixtures.scanImage(width: 64, height: 64, columns: [])
+        let layout = VisionDocumentLayout(imageWidth: 64, imageHeight: 64, transcript: "vision text", title: nil, paragraphs: [], tables: [], lists: [], languages: [])
+
+        for _ in 0..<5 {
+            let recognized = try await OCRService.recognize(image, layout: layout, fileName: "page.jpg", configuration: configuration, transcriber: guarded)
+            #expect(recognized.text == "vision text")
+        }
+        #expect(await counter.value == GuardedTranscriber.failureLimit)
+        #expect(guarded.isSuspended)
+    }
+
+    @Test func aCancelledCallHasNoAnswer() async {
+        let guarded = GuardedTranscriber(QuietTranscriber(counter: Counter()))
+        let image = Fixtures.scanImage(width: 64, height: 64, columns: [])
+        let task = Task { try await guarded.transcribe(image, prompt: "", layout: nil) }
+        task.cancel()
+        await #expect(throws: CancellationError.self) { _ = try await task.value }
+    }
+
     @Test func aResponseThatIsNeitherAStreamNorADocumentIsNotBufferedWithoutLimit() async throws {
         // No events, no JSON, no end in sight: given up on at the limit, not held until the page's deadline.
         let noise = String(repeating: "x", count: 5000)
         await #expect(throws: ModelTranscriptionError.self) {
-            _ = try await ModelServerTranscriber.collect(stream(noise), contentType: "text/plain", maximumBufferedBytes: 1024)
+            _ = try await ModelServerTranscriber.collect(stream(noise), maximumBufferedBytes: 1024)
         }
         // One endless line inside a stream is bounded the same way.
         let runaway = #"data: {"choices":[{"delta":{"content":"ok"}}]}"# + "\n\n" + noise
         await #expect(throws: ModelTranscriptionError.self) {
-            _ = try await ModelServerTranscriber.collect(stream(runaway), contentType: "text/event-stream", maximumBufferedBytes: 1024)
+            _ = try await ModelServerTranscriber.collect(stream(runaway), maximumBufferedBytes: 1024)
         }
         // An ordinary stream longer than the limit is fine: nothing of it is kept once it is known to be one.
         var events = ""
@@ -505,7 +640,7 @@ struct RecognitionTests {
             events += #"data: {"choices":[{"delta":{"content":"word\#(index) "}}]}"# + "\n\n"
         }
         events += "data: [DONE]\n"
-        let completion = try await ModelServerTranscriber.collect(stream(events), contentType: "text/event-stream", maximumBufferedBytes: 1024)
+        let completion = try await ModelServerTranscriber.collect(stream(events), maximumBufferedBytes: 1024)
         #expect(completion.text.hasPrefix("word0 word1 "))
         #expect(completion.text.contains("word199"))
     }

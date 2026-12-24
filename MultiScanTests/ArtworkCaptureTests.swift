@@ -314,7 +314,7 @@ struct ArtworkCaptureTests {
 
         // And one that has been moved since is left alone.
         let moved = ArtworkCaptureSession(page: try makePage(), seedPoint: CGPoint(x: 0.5, y: 0.4))
-        moved.resizeSelection(to: CGRect(x: 0.4, y: 0.35, width: 0.2, height: 0.1))
+        moved.resizeSelection { _ in CGRect(x: 0.4, y: 0.35, width: 0.2, height: 0.1) }
         moved.show([ArtworkCaptureSamples.photograph])
         #expect(moved.selection?.rect == CGRect(x: 0.4, y: 0.35, width: 0.2, height: 0.1))
     }
@@ -394,6 +394,10 @@ struct ArtworkCaptureTests {
         let pinched = SelectionHandle.right.resized(start, dx: -1, dy: 0)
         #expect(pinched.minX == 0.2)
         #expect(abs(pinched.width - SelectionHandle.minimumSize) < 0.0001)
+
+        // Dragged while another finger has the opposite edge: each moves its own, from where that one was when it was taken hold of.
+        let widened = CGRect(x: 0.1, y: 0.2, width: 0.5, height: 0.3)
+        #expect(isClose(SelectionHandle.right.resized(widened, from: start, dx: 0.2, dy: 0), CGRect(x: 0.1, y: 0.2, width: 0.7, height: 0.3)))
 
         #expect(isClose(SelectionHandle.moved(start, dx: 5, dy: -5), CGRect(x: 0.6, y: 0, width: 0.4, height: 0.3)))
 
@@ -476,6 +480,111 @@ struct ArtworkCaptureTests {
         #expect(stored.normalizedRect == ArtworkCaptureSamples.diagram)
         #expect(stored.isDraft)
         #expect(page.unwrappedCaptures.count == 1)
+    }
+
+    /// A session on `page` with `image` on screen, as after `look(at:)` — which it is, with the search for pictures called off.
+    private func sessionShowing(_ image: CGImage, of page: Page, recapturing capture: PageCapture? = nil) async -> ArtworkCaptureSession {
+        let session = ArtworkCaptureSession(page: page, existingCapture: capture)
+        let looking = Task { await session.look(at: picture(image, of: page)) }
+        looking.cancel()
+        await looking.value
+        return session
+    }
+
+    private func waitUntilCaptured(_ session: ArtworkCaptureSession) async throws {
+        for _ in 0..<600 where session.isCapturing { try await Task.sleep(for: .milliseconds(50)) }
+        try #require(!session.isCapturing, "the capture never ended")
+    }
+
+    @Test(.timeLimit(.minutes(10)))
+    func cancellingLeavesTheIllustrationAsItWas() async throws {
+        let image = ArtworkCaptureSamples.page()
+        let page = try makePage(image: image)
+        let rect = CGRect(x: 0.2, y: 0.3, width: 0.4, height: 0.2)
+        let pixels = Data([1, 2, 3])
+        let illustration = PageCapture(page: page, imageData: pixels, thumbnailData: nil, normalizedRect: rect, pixelSize: CGSize(width: 40, height: 20), isDraft: false)
+        container.mainContext.insert(illustration)
+
+        // Cancel while the new picture is being cut.
+        let session = await sessionShowing(image, of: page, recapturing: illustration)
+        var reported = false
+        session.onCapture = { _, _ in reported = true }
+        session.onFailure = { _ in reported = true }
+        session.capture(ArtworkCaptureSamples.diagram)
+        #expect(session.isCapturing)
+        session.cancel()
+        try await waitUntilCaptured(session)
+        #expect(!reported)
+        #expect(illustration.imageData == pixels)
+        #expect(illustration.normalizedRect == rect)
+
+        // A new one: nothing is added.
+        let adding = await sessionShowing(image, of: page)
+        let before = page.unwrappedCaptures.count
+        adding.capture(ArtworkCaptureSamples.diagram)
+        adding.cancel()
+        try await waitUntilCaptured(adding)
+        #expect(page.unwrappedCaptures.count == before)
+    }
+
+    @Test(.timeLimit(.minutes(10)))
+    func aPageRotatedDuringACaptureTurnsItsPlaceToo() async throws {
+        let image = ArtworkCaptureSamples.page()
+        let page = try makePage(image: image)
+        let area = ArtworkCaptureSamples.diagram
+
+        // Rotated while the area is being cut.
+        let session = await sessionShowing(image, of: page)
+        var first: PageCapture?
+        session.onCapture = { capture, _ in first = capture }
+        session.capture(area)
+        page.rotateDisplay(by: 90)
+        try await waitUntilCaptured(session)
+        #expect(try #require(first).normalizedRect == NormalizedGeometry.rotated(area, clockwise: 90))
+
+        // Rotated before that: the picture on screen is still the one from before the turn, and the area was chosen on it.
+        page.rotation = 0
+        let early = await sessionShowing(image, of: page)
+        var second: PageCapture?
+        early.onCapture = { capture, _ in second = capture }
+        page.rotateDisplay(by: 270)
+        early.capture(area)
+        try await waitUntilCaptured(early)
+        #expect(try #require(second).normalizedRect == NormalizedGeometry.rotated(area, clockwise: 270))
+    }
+
+    @Test(.timeLimit(.minutes(10)))
+    func otherPixelsOfThePageDoNotEndTheSearch() async throws {
+        let image = ArtworkCaptureSamples.page()
+        let page = try makePage(image: image)
+        let session = ArtworkCaptureSession(page: page)
+        let looking = Task { await session.look(at: picture(image, of: page)) }
+        // Once the search has begun: contrast or black point is changed, and the page's picture made anew.
+        await Task.yield()
+        session.use(picture(ArtworkCaptureSamples.page(), of: page))
+        await looking.value
+        #expect(!session.isLooking)
+        expectClose(try #require(session.regions.first).rect, to: ArtworkCaptureSamples.photograph)
+    }
+
+    @Test(.timeLimit(.minutes(10)))
+    func anIllustrationRemovedMeanwhileIsNotLookedFor() async throws {
+        let image = ArtworkCaptureSamples.page()
+        let page = try makePage(image: image)
+        let illustration = PageCapture(page: page, imageData: nil, thumbnailData: nil, normalizedRect: ArtworkCaptureSamples.photograph, pixelSize: CGSize(width: 40, height: 20), isDraft: false)
+        container.mainContext.insert(illustration)
+        try container.mainContext.save()
+        let session = await sessionShowing(image, of: page, recapturing: illustration)
+        #expect(session.selection?.source == .existing)
+
+        // Removed from the text, and then the page is rotated under the overlay.
+        container.mainContext.delete(illustration)
+        try container.mainContext.save()
+        page.rotateDisplay(by: 90)
+        let looking = Task { await session.look(at: picture(image, of: page)) }
+        looking.cancel()
+        await looking.value
+        #expect(session.selection == nil)
     }
 
     // MARK: Perspective

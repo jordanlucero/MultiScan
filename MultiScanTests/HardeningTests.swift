@@ -97,27 +97,27 @@ struct HardeningTests {
             }
         }
         let reason = "model 'page-reader' not found"
-        let responses: [(body: String, contentType: String)] = [
+        let responses = [
             // In a stream, as a bare string (Ollama) and in the OpenAI shape. The string form used to be skipped, and the page reported as "the model returned no text".
-            ("data: {\"error\":\"\(reason)\"}\n\n", "text/event-stream"),
-            ("data: {\"error\":{\"message\":\"\(reason)\",\"type\":\"invalid_request_error\"}}\n\n", "text/event-stream"),
+            "data: {\"error\":\"\(reason)\"}\n\n",
+            "data: {\"error\":{\"message\":\"\(reason)\",\"type\":\"invalid_request_error\"}}\n\n",
             // As one JSON document.
-            ("{\"error\":\"\(reason)\"}", "application/json"),
+            "{\"error\":\"\(reason)\"}",
         ]
         for response in responses {
             do {
-                _ = try await ModelServerTranscriber.collect(stream(response.body), contentType: response.contentType)
-                Issue.record("No error for \(response.body)")
+                _ = try await ModelServerTranscriber.collect(stream(response))
+                Issue.record("No error for \(response)")
             } catch ModelTranscriptionError.server(_, let message) {
                 #expect(message == reason)
             } catch {
-                Issue.record("\(error) for \(response.body)")
+                Issue.record("\(error) for \(response)")
             }
         }
         // And as the body of a failed request.
         #expect(ModelServerTranscriber.errorMessage(from: Data("{\"error\":\"\(reason)\"}".utf8)) == reason)
         // A null error is no error.
-        let fine = try? await ModelServerTranscriber.collect(stream("data: {\"error\":null,\"choices\":[{\"delta\":{\"content\":\"text\"}}]}\n\ndata: [DONE]\n\n"), contentType: "text/event-stream")
+        let fine = try? await ModelServerTranscriber.collect(stream("data: {\"error\":null,\"choices\":[{\"delta\":{\"content\":\"text\"}}]}\n\ndata: [DONE]\n\n"))
         #expect(fine?.text == "text")
     }
 
@@ -159,7 +159,7 @@ struct HardeningTests {
     }
 
     @Test func thePerPageDeadlineStaysWithinReason() {
-        let settings = OCREngineSettings(defaults: Fixtures.defaults("hardening-\(UUID().uuidString)"))
+        let settings = OCREngineSettings(defaults: Fixtures.defaults("hardening"))
         settings.transformerTimeout = 0
         #expect(settings.configuration.transformerTimeout == 5)
         // Too large for `Duration`: this trapped on the first page.
@@ -181,10 +181,27 @@ struct HardeningTests {
         #expect(ModelServerCredentialStore.displayAddress(of: URL(string: "http://user:secret@host.local:8080/v1")!) == "http://host.local:8080/v1")
     }
 
+    @Test func aPasswordInTheServersAddressIsNotStored() {
+        let key = "ocrLMStudioBaseURL"
+        let defaults = Fixtures.defaults("hardening")
+        // Left by a build that stored any address: gone from the preferences as soon as they are read.
+        defaults.set("http://user:secret@host.local:8080/v1", forKey: key)
+        let settings = OCREngineSettings(defaults: defaults)
+        #expect(settings.serverBaseURL.absoluteString == "http://host.local:8080/v1")
+        #expect(settings.configuration.serverBaseURL.absoluteString == "http://host.local:8080/v1")
+        #expect(defaults.string(forKey: key) == "http://host.local:8080/v1")
+
+        settings.serverBaseURL = URL(string: "http://user:secret@other.local:1234")!
+        #expect(defaults.string(forKey: key) == "http://other.local:1234")
+
+        #expect(ModelServerCredentialStore.hasCredentials(URL(string: "http://user@host.local")!))
+        #expect(!ModelServerCredentialStore.hasCredentials(URL(string: "http://host.local:8080/v1")!))
+    }
+
     // MARK: Imports
 
     @Test func theJournalKnowsWhetherAnImportsPagesAllWentIn() throws {
-        let defaults = Fixtures.defaults("hardening-\(UUID().uuidString)")
+        let defaults = Fixtures.defaults("hardening")
         let project = UUID()
         var entry = ImportJournal.Entry(configuration: .default, smartSeparate: false, optimize: false, isNewProject: true, placeholderName: nil)
         entry.expectedPageCount = 300
@@ -255,12 +272,12 @@ struct HardeningTests {
         let router = AppRouter()
         router.open(project: UUID())
         let request = router.openRequest!
-        #expect(router.claim(request))
+        #expect(router.claim(request, by: UUID(), isInBackground: false))
         // Every window observes the router; the others leave the request to the first.
-        #expect(!router.claim(request))
+        #expect(!router.claim(request, by: UUID(), isInBackground: false))
 
         router.open(project: request.projectUUID)
-        #expect(router.claim(router.openRequest!))
+        #expect(router.claim(router.openRequest!, by: UUID(), isInBackground: false))
     }
 
     @Test func aDeletionWaitsForTheWindowToLetGo() async {
@@ -288,7 +305,7 @@ struct HardeningTests {
         let page = Fixtures.sortedPages(of: document)[0]
         // A blob this build can't decode.
         page.richTextData = Data([0x00, 0x01, 0x02, 0x03])
-        #expect(page.attributedText.length == 0)
+        #expect(RichTextArchiver.decodedText(from: page.richTextData) == nil)
 
         // An empty editor here looks like an empty page, and the first keystroke would save over the plain-text mirror too.
         let controller = PageTextController(page: page)
@@ -418,7 +435,6 @@ struct HardeningTests {
         #expect(pages.map(\.pageNumber).sorted() == [1, 2, 3])
         #expect(pages.count(where: \.isDone) == 1)
         #expect(other.lightweightPages().count == 1)
-        #expect(document.completionPercentage == 33)
         #expect(document.lastModifiedPage != nil)
     }
 
@@ -477,7 +493,8 @@ struct HardeningTests {
         typography.fontSize = 26
         typography.showsPageMarkers = true
 
-        let digest = await DigestComposer.compose(from: snapshots, typography: typography).attributedText
+        let content = await DigestComposer.content(from: snapshots, showsChapterHeadings: true, showsPageMarkers: true)
+        let digest = await DigestComposer.typeset(content, typography: typography).attributedText
         let string = digest.string as NSString
         func size(at needle: String) throws -> CGFloat {
             let range = string.range(of: needle)
@@ -493,12 +510,12 @@ struct HardeningTests {
         #expect(abs(try size(at: " ⟨2⟩") - 26) < 0.01)
         #expect(digest.attribute(DigestComposer.pageMarkerAttribute, at: string.range(of: "⟨2⟩").location, effectiveRange: nil) == nil)
 
-        // The view keeps the joined text and only typesets it again: the same result as composing from scratch.
-        let content = await DigestComposer.content(from: snapshots, showsChapterHeadings: true, showsPageMarkers: true)
+        // The view keeps the joined text and only typesets it again: the same result as from scratch.
         typography.fontSize = 14
         typography.kerning = 0.5
         let restyled = await DigestComposer.typeset(content, typography: typography).attributedText
-        let fresh = await DigestComposer.compose(from: snapshots, typography: typography).attributedText
+        let joinedAgain = await DigestComposer.content(from: snapshots, showsChapterHeadings: true, showsPageMarkers: true)
+        let fresh = await DigestComposer.typeset(joinedAgain, typography: typography).attributedText
         #expect(restyled.isEqual(to: fresh))
         #expect(restyled.attribute(.kern, at: 0, effectiveRange: nil) as? Double == 0.5)
     }
@@ -515,16 +532,16 @@ struct HardeningTests {
         let ids = try captures.map { try #require($0.uuid) }
         let store = CaptureImageStore.shared
 
-        let borrowed = await store.registerForReading(captures)
+        let borrowed = await store.holdForReading(captures)
         #expect(borrowed == Set(ids))
-        // Known already: nothing to lend a second time.
-        #expect(await store.registerForReading(captures).isEmpty)
+        #expect(store.info(for: ids[1]) != nil)
 
-        // The editor opens the first page meanwhile; that illustration is now its own.
-        store.register(captures[0])
-        store.endReading(borrowed)
+        // The editor opens the first page meanwhile, and keeps that illustration when the Digest closes.
+        store.hold(captures[0])
+        store.release(borrowed)
         #expect(store.info(for: ids[0]) != nil)
         #expect(store.info(for: ids[1]) == nil)
-        store.remove(ids[0])
+        store.release([ids[0]])
+        #expect(store.info(for: ids[0]) == nil)
     }
 }

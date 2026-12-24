@@ -9,7 +9,7 @@
 //  1. Project every recognized line's horizontal extent onto a 1-D histogram (200 bins across the image width).
 //  2. Find the widest run of empty bins whose center falls in the middle band (30 %–70 % of the width).
 //  3. Accept it as a gutter only if it is wide enough (≥ 4 % of the width; ≥ 8 % overrides the aspect-ratio check), the image is landscape-ish (w/h ≥ 1.05), and *both* sides carry real text (≥ 3 lines each, ≥ 25 % of the lines each, spanning ≥ 30 % of the image height).
-//  4. The two crops are the union of each side's line boxes, grown by a buffer (5 % of each dimension) so margins, drop caps, and marginalia survive — but never across the gutter center, so no text leaks to the wrong page.
+//  4. Cut down the middle of the gutter, and nowhere else: each page is its whole side of the scan. Only the text's place is known here, so a page cut closer to its text loses what isn't text — a photograph over a short paragraph fell outside its page, and the user was never told.
 //
 //  Pure, `nonisolated`, and unit-tested (`PageSplitterTests`). Tuning constants are the `static let`s below.
 //
@@ -37,7 +37,6 @@ nonisolated enum PageSplitter {
     static let minimumGutterWidth = 0.04
     static let aspectOverrideGutterWidth = 0.08
     static let minimumLandscapeAspect = 1.05
-    static let cropBuffer = 0.05
 
     /// Decides for `layout` (whose boxes are normalized to an image of aspect `imageAspect` = width ÷ height).
     static func decide(layout: VisionDocumentLayout) -> Decision {
@@ -95,17 +94,9 @@ nonisolated enum PageSplitter {
         guard let leftUnion = NormalizedBox.union(of: leftLines), let rightUnion = NormalizedBox.union(of: rightLines) else { return .keep }
         guard leftUnion.height >= minimumSideHeightSpan, rightUnion.height >= minimumSideHeightSpan else { return .keep }
 
-        // 4. Buffered crops, clamped to the image and to the gutter center.
-        let first = buffered(leftUnion, clampX: 0...gutterCenter)
-        let second = buffered(rightUnion, clampX: gutterCenter...1)
+        // 4. Everything on either side of the gutter.
+        let first = NormalizedBox(x: 0, y: 0, width: gutterCenter, height: 1)
+        let second = NormalizedBox(x: gutterCenter, y: 0, width: 1 - gutterCenter, height: 1)
         return .split(first: first, second: second, gutterCenterX: gutterCenter)
-    }
-
-    private static func buffered(_ box: NormalizedBox, clampX: ClosedRange<Double>) -> NormalizedBox {
-        let minX = max(clampX.lowerBound, box.minX - cropBuffer)
-        let maxX = min(clampX.upperBound, box.maxX + cropBuffer)
-        let minY = max(0, box.minY - cropBuffer)
-        let maxY = min(1, box.maxY + cropBuffer)
-        return NormalizedBox(x: minX, y: minY, width: max(0.01, maxX - minX), height: max(0.01, maxY - minY))
     }
 }

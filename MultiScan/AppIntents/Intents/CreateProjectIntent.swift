@@ -2,7 +2,7 @@
 //  CreateProjectIntent.swift
 //  MultiScan
 //
-//  "Start New Project": builds a project from images/PDFs handed in by Shortcuts or Siri and runs OCR through the same pipeline the Home screen uses. OCR of a long PDF easily exceeds the default intent time limit, so this is a `LongRunningIntent` reporting per-page progress.
+//  "Start New Project": builds a project from images/PDFs handed in by Shortcuts or Siri and runs OCR through the same pipeline the Home screen uses. OCR of a long PDF easily exceeds the default intent time limit, so this is a `LongRunningIntent` reporting progress. The system can end it when the progress stands still, so everything there is to do counts and not only the pages read (`NewProjectProgress`).
 //
 
 import AppIntents
@@ -27,7 +27,7 @@ struct CreateProjectIntent: AppIntent, LongRunningIntent, CancellableIntent {
     )
     var files: [IntentFile]
 
-    @Parameter(title: "Name", description: "Project name. Defaults to the folder or file name.")
+    @Parameter(title: "Name", description: "Project name. When empty, a single file gives the project its name.")
     var name: String?
 
     /// Which model reads the pages. Its menu in Shortcuts lists what this device offers at that moment (`RecognitionModelQuery.suggestedEntities`); left empty, the action uses the engine chosen in Settings.
@@ -69,13 +69,13 @@ struct CreateProjectIntent: AppIntent, LongRunningIntent, CancellableIntent {
         guard AppModelContainer.isStoreUsable else { throw CreateProjectError.libraryUnavailable }
         let stagingDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("intent-import-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: stagingDirectory) }
+        defer { ImportScratch.remove(stagingDirectory) }
 
         let files = self.files
         let requestedName = self.name
-        let progress = self.progress
+        let progress = NewProjectProgress(self.progress)
 
-        // No one to ask "which model?" here: the engine is the one the shortcut names, or what Settings says. A model the shortcut names is used or the action fails — before anything is imported — so a project is never quietly read by something else. (Once it is running, a model that stops answering is handled as in any import: those pages keep Apple Vision's text and say why.)
+        // No one to ask "which model?" here, nor for another one when it doesn't respond (`EngineChoice.isAttended`): the engine is the one the shortcut names, or what Settings says. A model the shortcut names is used or the action fails — before anything is imported — so a project is never quietly read by something else. (Once it is running, a model that stops answering is handled as in any import: those pages keep Apple Vision's text and say why.)
         let settings = OCREngineSettings.shared
         var configuration = settings.configuration
         if let model {
@@ -84,41 +84,34 @@ struct CreateProjectIntent: AppIntent, LongRunningIntent, CancellableIntent {
             }
             configuration = settings.configuration(choosing: option)
         }
-        let engine = EngineChoice(configuration: configuration)
+        let engine = EngineChoice(configuration: configuration, isAttended: false)
 
         let (projectID, omissions): (UUID, [String]) = try await performBackgroundTask { @MainActor @Sendable in
+            let watch = Task { await progress.followImports() }
+            defer { watch.cancel() }
+
             // `stageFiles` is `@concurrent`, so the copy/write loop runs off the main actor.
             let urls = try await Self.stageFiles(files, in: stagingDirectory)
 
             let pipeline = ProjectImportPipeline.shared
-            let trimmedName = requestedName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let (projectName, allowsAutomaticTitle) = Self.projectName(given: requestedName, files: urls)
             var omissions: [String] = []
-            var total: Int64 = 1
 
             // The files are read — a PDF rendered — when this project's turn in the import queue comes, like every other import: rendered on arrival, a Shortcut's PDF went through beside whatever was already importing.
             let projectID = try await pipeline.importQueuedProject(
-                placeholderName: trimmedName.isEmpty ? nil : trimmedName,
+                placeholderName: projectName,
                 engine: engine,
-                onPageProgress: { fraction in
-                    progress.completedUnitCount = Int64((fraction * Double(total)).rounded(.down))
-                }
+                onPageProgress: { progress.pagesRead($0) }
             ) {
-                let prepared = try await pipeline.prepare(urls: urls) { estimate in
-                    progress.totalUnitCount = Int64(max(estimate, 1))
-                }
+                let prepared = try await pipeline.prepare(urls: urls)
                 guard !prepared.images.isEmpty else { throw CreateProjectError.nothingToScan }
                 // A PDF that came in without some of its pages: said in the result, as it is in the app.
                 omissions = prepared.failures.map { "\($0.fileName): \($0.message)" }
 
-                total = Int64(prepared.images.count)
-                progress.totalUnitCount = total
-
-                // Only a placeholder name may be replaced by the model's suggestion; a Shortcut that named the project keeps its name.
-                let chosenName = trimmedName.isEmpty ? prepared.suggestedName : trimmedName
                 return ProjectImportPipeline.QueuedInput(
-                    name: chosenName ?? ProjectImportPipeline.defaultProjectName(),
+                    name: projectName ?? ProjectImportPipeline.defaultProjectName(),
                     images: prepared.images,
-                    allowsAutomaticTitle: chosenName == nil
+                    allowsAutomaticTitle: allowsAutomaticTitle
                 )
             }
             guard let projectID else { throw CreateProjectError.nothingToScan }
@@ -138,8 +131,18 @@ struct CreateProjectIntent: AppIntent, LongRunningIntent, CancellableIntent {
         }
         return .result(
             value: entity,
-            dialog: IntentDialog("Created “\(entity.name)” with \(entity.pageCount) pages. \(omissions.joined(separator: " "))")
+            dialog: IntentDialog("Created “\(entity.name)” with \(entity.pageCount) pages.\n\(omissions.joined(separator: "\n"))")
         )
+    }
+
+    /// What the project is called: the name the shortcut gives it, or that of its one file, as when a PDF is imported on Home. `nil` when neither says anything; the project then goes by the date.
+    ///
+    /// The on-device model may only replace a name that says nothing: the date, or what a scanner calls every file. A shortcut that named the project keeps its name.
+    static func projectName(given name: String?, files: [URL]) -> (name: String?, allowsAutomaticTitle: Bool) {
+        if let name = name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty { return (name, false) }
+        guard files.count == 1, let file = files.first else { return (nil, true) }
+        let fileName = ProjectImportPipeline.projectName(forPDF: file)
+        return (fileName, ProjectImportPipeline.isGenericFileName(fileName))
     }
 
     /// Copies the incoming `IntentFile`s into a staging directory. Plain disk I/O — `@concurrent` so a large PDF handed in by Shortcuts doesn't block the main actor.
@@ -150,11 +153,7 @@ struct CreateProjectIntent: AppIntent, LongRunningIntent, CancellableIntent {
         var stagedNames: [String] = []
         for (index, file) in files.enumerated() {
             // The filename is whatever the shortcut made it. It becomes one path component of the staging directory (never a way out of it), and its own: two files that share a name — two photos called "image.jpg" is ordinary in Shortcuts — used to fail the run with "file exists", or, handed over as data, quietly replace one another and come in as the same page twice.
-            var safeName = SharedImportInbox.safeFileName(file.filename, fallback: "file-\(index + 1)")
-            // The import goes by what a file *is*, which on disk is its extension. A file handed over without one ("Scan") was passed by as unsupported.
-            if (safeName as NSString).pathExtension.isEmpty, let fileExtension = file.type?.preferredFilenameExtension {
-                safeName += "." + fileExtension
-            }
+            let safeName = SharedImportInbox.fileName(SharedImportInbox.safeFileName(file.filename, fallback: "file-\(index + 1)"), ofType: file.type)
             let fileName = SharedImportInbox.uniqueFileName(for: safeName, among: stagedNames)
             stagedNames.append(fileName)
             let destination = directory.appendingPathComponent(fileName)
@@ -168,5 +167,73 @@ struct CreateProjectIntent: AppIntent, LongRunningIntent, CancellableIntent {
             urls.append(destination)
         }
         return urls
+    }
+}
+
+/// Drives the intent's `Progress`.
+///
+/// Reading the pages is most of the work and the only part whose size is known. Before it, the intent may wait for other imports to finish, and has its own PDF rendered. That can take minutes, and iOS withdraws the time it gave a long-running intent when the progress isn't updated regularly. So in that part anything an import gets done, this one or the one it waits for, moves the bar on: by less each time, so that it never uses up the part reserved for it. Reading then goes from where the bar is to the end. It never goes back.
+final class NewProjectProgress {
+    /// Small enough units that even the thousandth step is a step.
+    static let total: Int64 = 1_000_000_000
+    /// How far the bar gets before the first page is read.
+    private static let shareBeforeReading = 0.3
+
+    private let progress: Progress
+    private var steps = 0.0
+    private var readingStart: Double?
+
+    init(_ progress: Progress) {
+        self.progress = progress
+        progress.totalUnitCount = Self.total
+        show(0)
+    }
+
+    /// Something got done that isn't a page of this project being read.
+    func somethingMoved() {
+        guard readingStart == nil else { return }
+        steps += 1
+        show(Self.shareBeforeReading * steps / (steps + 60))
+    }
+
+    /// - Parameter fraction: how many of the project's pages have been read, 0…1.
+    func pagesRead(_ fraction: Double) {
+        let start = readingStart ?? progress.fractionCompleted
+        readingStart = start
+        show(max(progress.fractionCompleted, start + (1 - start) * fraction))
+    }
+
+    private func show(_ fraction: Double) {
+        progress.completedUnitCount = Int64(fraction * Double(Self.total))
+        // Left to itself, this would be "300,000,000 of 1,000,000,000".
+        progress.localizedAdditionalDescription = fraction.formatted(.percent.precision(.fractionLength(0)))
+    }
+
+    /// Watches the imports of this app until it is cancelled.
+    func followImports() async {
+        var last = Work.done
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(1))
+            let now = Work.done
+            if now != last { somethingMoved() }
+            last = now
+        }
+    }
+
+    /// What changes whenever an import gets something done.
+    struct Work: Equatable {
+        let pagesRendered: Int
+        let pagesRead: Double
+        /// Pages put into their projects.
+        let insertions: Int
+
+        static var done: Work {
+            let pipeline = ProjectImportPipeline.shared
+            return Work(
+                pagesRendered: PDFImportService.renderedPageCount,
+                pagesRead: pipeline.progress,
+                insertions: pipeline.activities.values.reduce(0) { $0 + $1.structureVersion }
+            )
+        }
     }
 }

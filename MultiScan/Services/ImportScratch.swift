@@ -11,6 +11,8 @@
 //  - `contents(of:)` is for a file someone else owns (a picked or dropped file, a photo the picker hands over, a share batch). **The file itself is never mapped**: a mapping reads from the file as it is *now*, and a file that is truncated underneath one takes the app down the next time a page of it is touched. The file is copied into the scratch file first — on the volumes this runs on that is an APFS clone, which costs neither time nor space and stays as it was whatever happens to the original — and the copy is what is mapped.
 //  - `spilled(_:)` is for bytes that were *made* in memory (a rendered PDF page, a photo handed over as data): written to the scratch file and mapped the same way.
 //
+//  **The copy of a locked file is locked too.** `copyItem` brings along the Finder's lock and the access list, and either can forbid deleting the copy, which then stayed in the temporary folder for good. So copies are deleted with `remove(_:)`, here and wherever else the app copies someone's file (a drop, a shortcut's files). What an import that never got to its end leaves behind is cleared at the next launch (`removeLeftovers`).
+//
 //  Both fall back to plain bytes in memory — the scratch file can't be written, the address space for another mapping has run out — because an import must not fail over a missing optimization.
 //
 //  `nonisolated`: called from the `@concurrent` scan and PDF rendering.
@@ -28,10 +30,10 @@ nonisolated enum ImportScratch {
         let scratch = scratchURL()
         do {
             try FileManager.default.copyItem(at: source, to: scratch)
-            defer { try? FileManager.default.removeItem(at: scratch) }
+            defer { remove(scratch) }
             return try Data(contentsOf: scratch, options: .alwaysMapped)
         } catch {
-            try? FileManager.default.removeItem(at: scratch)
+            remove(scratch)
             return try Data(contentsOf: source)
         }
     }
@@ -50,9 +52,66 @@ nonisolated enum ImportScratch {
         }
     }
 
+    // MARK: Deleting copies
+
+    /// Deletes a file or folder the app made as a copy, locked or not (see the file comment).
+    static func remove(_ url: URL) {
+        let fileManager = FileManager.default
+        guard (try? fileManager.removeItem(at: url)) == nil else { return }
+        // Deleting an item takes an unlocked item in a folder that may be changed, so everything in it is unlocked, and each folder before what it holds.
+        unlock(url)
+        if let contents = fileManager.enumerator(at: url, includingPropertiesForKeys: nil) {
+            for case let item as URL in contents { unlock(item) }
+        }
+        try? fileManager.removeItem(at: url)
+    }
+
+    /// Takes the lock and the access list off one item and lets its owner change it. The calls for links, because the copy of a link still leads to the original.
+    private static func unlock(_ url: URL) {
+        url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return }
+            _ = lchflags(path, 0)
+            if let emptyList = acl_init(0) {
+                _ = acl_set_link_np(path, ACL_TYPE_EXTENDED, emptyList)
+                acl_free(UnsafeMutableRawPointer(emptyList))
+            }
+            _ = lchmod(path, S_IRWXU)
+        }
+    }
+
+    /// Clears out what imports of an earlier run left in the temporary folder, because the app ended in the middle of one: scratch files, dropped files, the files of a shortcut. They are full copies of someone's scans.
+    ///
+    /// **Call it at launch, before anything can be imported.** What there is to delete is settled in the call itself, and only the deleting happens later, so nothing an import of this run makes is ever among it.
+    static func removeLeftovers() {
+        let found = leftovers(in: FileManager.default.temporaryDirectory)
+        guard !found.isEmpty else { return }
+        Task(priority: .utility) { await remove(found) }
+    }
+
+    @concurrent
+    private static func remove(_ urls: [URL]) async {
+        for url in urls { remove(url) }
+    }
+
+    /// The copies in `directory` that an import made.
+    static func leftovers(in directory: URL) -> [URL] {
+        func contents(of url: URL) -> [URL] {
+            (try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)) ?? []
+        }
+        return contents(of: directory).flatMap { url in
+            let name = url.lastPathComponent
+            // The folder all drops share stays, and with it a drop made while this is being cleared.
+            if name == DroppedFiles.stagingFolderName { return contents(of: url) }
+            // The second is what `CreateProjectIntent` names its folders.
+            return name.hasPrefix(scratchPrefix) || name.hasPrefix("intent-import-") ? [url] : []
+        }
+    }
+
+    private static let scratchPrefix = "ImportScratch-"
+
     private static func scratchURL() -> URL {
         FileManager.default.temporaryDirectory
-            .appending(path: "ImportScratch-\(UUID().uuidString)", directoryHint: .notDirectory)
+            .appending(path: scratchPrefix + UUID().uuidString, directoryHint: .notDirectory)
     }
 
     /// Below this a mapping saves nothing (mappings are whole pages) and costs a file.

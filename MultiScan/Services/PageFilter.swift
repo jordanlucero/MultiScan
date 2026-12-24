@@ -7,8 +7,8 @@
 //  ## Three filters, applied together
 //  - **Status** (`PageFilterOption`): `NavigationState.activeStatusFilter`.
 //  - **Chapters** (`ChapterFilterKey`): which chapters' pages are listed (`NavigationState.chapterFilter`). **Nothing selected means every chapter** — checking a chapter in the panel narrows the list to it, checking more adds them; that is the direct way to "search within just this chapter".
-//  - **Text**: the search field.
-//  A page is listed when it passes all three. **All three belong to the open project**: they are session state of its `NavigationState` (the text is typed in each list and mirrored there), gone when the project closes, and never carried into another project.
+//  - **Text**: the search field. It looks in a page's text, in its file name, and at what the page is called in the lists (`PageDisplayLabel`): the printed number where the project has printed numbering.
+//  A page is listed when it passes all three. **All three belong to the open project**: they are session state of its `NavigationState`, which has the only copy of each, gone when the project closes, and never carried into another project.
 //
 //  ## A chapter filter never hides everything by being out of date
 //  A chapter is known by the page that opens it, and that page can stop opening one (its mark removed, the page deleted). `NavigationState` moves the filter along where a chapter's mark moves; whatever is left pointing at no chapter is ignored here (`ChapterFilter.effective`), and a filter that then names nothing — or names everything — narrows nothing.
@@ -25,11 +25,12 @@ enum PageFilterOption: String, CaseIterable, Sendable {
     case done
     case notDone
 
+    /// Keys of their own, not the English words: these are said of several pages, while "Reviewed" elsewhere is said of one, and other languages need a different form for each.
     var label: LocalizedStringResource {
         switch self {
-        case .all: "All"
-        case .done: "Reviewed"
-        case .notDone: "Not Reviewed"
+        case .all: LocalizedStringResource("PageFilter.all", defaultValue: "All", comment: "Page filter: show all pages")
+        case .done: LocalizedStringResource("PageFilter.reviewed", defaultValue: "Reviewed", comment: "Page filter: show the reviewed pages only. Said of several pages")
+        case .notDone: LocalizedStringResource("PageFilter.notReviewed", defaultValue: "Not Reviewed", comment: "Page filter: show the pages that aren't reviewed only. Said of several pages")
         }
     }
 
@@ -43,18 +44,42 @@ enum PageFilterOption: String, CaseIterable, Sendable {
 }
 
 extension Page {
-    /// Whether this page matches a free-text query. Matches the page number (either as a bare numeral or via the localized "Page N" label), the original filename, and the recognized text — all case-insensitively.
+    /// Whether this page matches a free-text query. Matches what the page is called (`label`: its number, alone or as "Page N"), the original filename, and the recognized text — all case-insensitively.
     ///
     /// `query` must already be lowercased; callers filtering a whole document lowercase once.
-    func matches(lowercasedQuery query: String) -> Bool {
+    /// - Parameter textSearch: remembers what was found in the pages' text, for a list that is filtered again and again.
+    func matches(lowercasedQuery query: String, label: PageDisplayLabel, textSearch: PageTextSearch? = nil) -> Bool {
         guard !query.isEmpty else { return true }
 
-        if String(pageNumber).contains(query) { return true }
-        if String(localized: "Page \(pageNumber)").lowercased().contains(query) { return true }
-        if let fileName = originalFileName?.lowercased(), fileName.contains(query) { return true }
+        if label.matches(lowercasedQuery: query) { return true }
+        if let fileName = originalFileName, !PageFilter.isMadeUpName(fileName), fileName.lowercased().contains(query) { return true }
 
-        // `plainText` is a stored column, so this never touches external storage.
-        return plainText.lowercased().contains(query)
+        return textSearch?.finds(query, in: self) ?? textContains(query)
+    }
+
+    /// `plainText` is a stored column, so this never touches external storage. (Compared like this and not by lowercasing the text first, which took four times as long.)
+    fileprivate func textContains(_ query: String) -> Bool {
+        plainText.localizedCaseInsensitiveContains(query)
+    }
+}
+
+/// Which pages the search text was found in. Looking through the text of a whole project takes tens of milliseconds for a few hundred pages, and with a search on it was done half a dozen times for every page turned: for Previous and Next, in the toolbar and in the menu bar, and for the list itself. A page is looked through again when its text has been written since.
+nonisolated final class PageTextSearch {
+    private var query = ""
+    private var results: [PersistentIdentifier: (written: Date, isFound: Bool)] = [:]
+
+    func finds(_ query: String, in page: Page) -> Bool {
+        if query != self.query {
+            self.query = query
+            results = [:]
+        }
+        // Read every time, also so that a view that asks is updated when the text is written.
+        guard let written = page.plainTextUpdatedAt else { return page.textContains(query) }
+        let id = page.persistentModelID
+        if let result = results[id], result.written == written { return result.isFound }
+        let isFound = page.textContains(query)
+        results[id] = (written, isFound)
+        return isFound
     }
 }
 
@@ -145,21 +170,34 @@ nonisolated enum ChapterFilter {
 // MARK: - Applying the filters
 
 enum PageFilter {
+    /// Whether a page's file name is only the one the import gives the pages of a PDF, which have none: "Page 12", its place in that PDF. Searching for a page doesn't look at it: "page" would find every page of the project, and "page 12" pages that are called something else here.
+    nonisolated static func isMadeUpName(_ fileName: String) -> Bool {
+        // "Page " in the app's language, from the same string the import uses.
+        let beginning = PageDisplayLabel.plain(number: 0, total: 0).short.prefix { !$0.isNumber }
+        guard !beginning.isEmpty, fileName.hasPrefix(beginning), fileName.dropFirst(beginning.count).first?.isNumber == true else { return false }
+        // Earlier imports wrote a thousands separator. After the number comes nothing, or which half of a separated scan it is ("Page 12 (1 of 2)"); a file of that name has its extension there ("Page 12.jpg").
+        let rest = fileName.dropFirst(beginning.count).drop { $0.isNumber || $0 == "," || $0 == "." }
+        return rest.isEmpty || rest.hasPrefix(" (")
+    }
+
     /// Sorts a project's pages by page number and applies the chapter filter, the status filter and the search text.
     ///
-    /// `pages` must be the whole project when `chapters` isn't empty: which chapter a page is in is a matter of the pages in front of it.
+    /// `pages` must be the whole project when `chapters` isn't empty: which chapter a page is in is a matter of the pages in front of it. `labels` is what those pages are called (`Document.pageLabels()`), only asked for when there is something to search for; without it they go by their place in the project. Every caller with a project passes it, or the search finds other pages than the ones the list names.
     static func apply(
         to pages: [Page],
         option: PageFilterOption = .all,
         chapters: Set<ChapterFilterKey> = [],
-        searchText: String = ""
+        searchText: String = "",
+        labels: @autoclosure () -> PageLabels? = nil,
+        textSearch: PageTextSearch? = nil
     ) -> [Page] {
-        let sorted = pages.sorted { $0.pageNumber < $1.pageNumber }
+        let sorted = pages.inPageOrder()
         let inChapters = ChapterFilter.pages(of: sorted, in: chapters)
         let byStatus = option == .all ? inChapters : inChapters.filter { option.matches($0) }
 
         let query = searchText.lowercased()
         guard !query.isEmpty else { return byStatus }
-        return byStatus.filter { $0.matches(lowercasedQuery: query) }
+        let labels = labels() ?? PageLabels(total: pages.count, isNumbered: false, printed: [:])
+        return byStatus.filter { $0.matches(lowercasedQuery: query, label: labels[$0.pageNumber], textSearch: textSearch) }
     }
 }

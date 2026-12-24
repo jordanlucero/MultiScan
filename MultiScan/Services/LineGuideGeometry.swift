@@ -221,10 +221,16 @@ nonisolated enum PageLineReader {
     /// - Parameter turn: how far the page has been turned clockwise since Vision read it (`Page.rotation` less `recognizedAtRotation`). The corners go with it, names and all — a line read left to right on a page since turned a quarter runs down it.
     static func lines(of layout: VisionDocumentLayout, turnedClockwise turn: Int) -> [PageLine] {
         var lines: [VisionDocumentLayout.Line] = layout.allLines
-        // A table's cells are lines of the layout's paragraphs as a rule (macOS 27.3); where one isn't, it is a line here all the same.
+        // A table's cells are lines of the layout's paragraphs as a rule (macOS 27.3); where one isn't, it is a line here all the same. A cell of a ruled table is the whole space between the rules and its text only a part of that, so what says that it is there already is a line with its middle in the cell — or, where Vision ran several cells together into one, a line that runs through the cell. That is asked of each direction on its own: the text need not be at the middle of the cell's height, and a short last cell ("4s." in a wide column) ends before the middle of its width, where the words have to say it.
         for cell in layout.tables.flatMap(\.rows).flatMap({ $0 }) {
-            let middle = CGPoint(x: cell.box.midX, y: cell.box.midY)
-            if !lines.contains(where: { $0.box.cgRect.contains(middle) }) {
+            let area = cell.box.cgRect
+            let isThere = lines.contains { line in
+                let box = line.box.cgRect
+                let sharesHeight = (area.minY...area.maxY).contains(box.midY) || (box.minY...box.maxY).contains(area.midY)
+                let sharesWidth = (area.minX...area.maxX).contains(box.midX) || (box.minX...box.maxX).contains(area.midX)
+                return sharesHeight && (sharesWidth || (area.intersects(box) && line.text.contains(cell.text)))
+            }
+            if !isThere {
                 lines.append(VisionDocumentLayout.Line(text: cell.text, box: cell.box))
             }
         }

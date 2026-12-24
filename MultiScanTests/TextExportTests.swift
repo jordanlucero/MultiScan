@@ -53,13 +53,16 @@ struct TextExportCacheTests {
         let cache = try #require(TextExportCacheService.loadCache(from: document))
         #expect(TextExportCacheService.isFresh(cache, against: TextExportCacheService.fingerprints(of: document)))
 
+        // Nothing can be told without fingerprints, which is what two pages with one number come to.
+        #expect(!TextExportCacheService.isFresh(TextExportCache(pages: []), against: [:]))
+
         // A write that bypassed the cache (another device, via CloudKit) leaves the entry's fingerprint behind
         Fixtures.sortedPages(of: document)[1].lastModified = Date().addingTimeInterval(5)
         #expect(!TextExportCacheService.isFresh(cache, against: TextExportCacheService.fingerprints(of: document)))
         #expect(TextExportCacheService.loadFreshCache(from: document) == nil)
 
-        let rebuilt = try #require(TextExportCacheService.loadFreshCache(from: document, rebuildIfStale: true))
-        #expect(TextExportCacheService.isFresh(rebuilt, against: TextExportCacheService.fingerprints(of: document)))
+        TextExportCacheService.rebuildCache(for: document)
+        #expect(TextExportCacheService.loadFreshCache(from: document)?.pages.count == 2)
     }
 
     @Test func unverifiableEntriesAreAcceptedAndCountMismatchIsNot() {
@@ -85,30 +88,75 @@ struct TextExportCacheTests {
         #expect(entry.wordCount == 2)
     }
 
-    @Test func removeEntryRenumbersTheRest() throws {
-        let document = Fixtures.makeProject(texts: ["A", "B", "C"], in: container.mainContext)
-        TextExportCacheService.removeEntry(pageNumber: 2, from: document)
+    @Test func removeEntriesRenumbersTheRest() throws {
+        let document = Fixtures.makeProject(texts: ["A", "B", "C", "D", "E"], in: container.mainContext)
+        TextExportCacheService.removeEntries(pageNumbers: [2, 4], from: document)
 
         let cache = try #require(TextExportCacheService.loadCache(from: document))
-        #expect(cache.pages.map(\.pageNumber) == [1, 2])
-        #expect(cache.pages.map(\.plainText) == ["A", "C"])
+        #expect(cache.pages.map(\.pageNumber) == [1, 2, 3])
+        #expect(cache.pages.map(\.plainText) == ["A", "C", "E"])
     }
 
-    @Test func insertEntriesShiftsLaterPages() throws {
-        let document = Fixtures.makeProject(texts: ["A", "B", "C"], in: container.mainContext)
-        let inserted = Page(pageNumber: 2, text: "inserted", imageData: nil)
-        TextExportCacheService.insertEntries(for: [inserted], in: document, shiftingFrom: 2, by: 1)
+    // MARK: Two pages with one number
 
-        let cache = try #require(TextExportCacheService.loadCache(from: document))
-        #expect(cache.pages.map(\.pageNumber) == [1, 2, 3, 4])
-        #expect(cache.pages.map(\.plainText) == ["A", "inserted", "B", "C"])
+    /// Two devices each added a page while offline: both are number 3, and the cache that survived the merge is the one of the device whose page is newer.
+    private func projectWithTwoThirdPages() -> Document {
+        let document = Fixtures.makeProject(texts: ["A", "B", "newer"], in: container.mainContext)
+        let older = Page(pageNumber: 3, text: "older", imageData: nil, originalFileName: "older.jpg")
+        older.lastModified = Date(timeIntervalSinceNow: -60)
+        older.plainTextUpdatedAt = older.lastModified
+        older.sectionTitle = "Its own chapter"
+        older.document = document
+        document.pages?.append(older)
+        document.totalPages = 4
+        return document
     }
 
-    @Test func addEntriesAppends() throws {
-        let document = Fixtures.makeProject(texts: ["A"], in: container.mainContext)
-        TextExportCacheService.addEntries(for: [Page(pageNumber: 2, text: "B", imageData: nil)], to: document)
-        let cache = try #require(TextExportCacheService.loadCache(from: document))
-        #expect(cache.pages.map(\.plainText) == ["A", "B"])
+    @Test func aCacheIsNeverFreshWhileTwoPagesHaveTheSameNumber() {
+        let document = projectWithTwoThirdPages()
+        #expect(TextExportCacheService.fingerprints(of: document).isEmpty)
+        #expect(TextExportCacheService.loadFreshCache(from: document) == nil)
+        // Nor after building it anew: its two entries for page 3 can't be told apart, and a cleanup would write one page's text into the other.
+        TextExportCacheService.rebuildCache(for: document)
+        #expect(TextExportCacheService.loadFreshCache(from: document) == nil)
+    }
+
+    @Test func bothPagesWithTheSameNumberAreExported() {
+        let document = projectWithTwoThirdPages()
+        let snapshots = TextExporter.snapshots(for: document)
+        #expect(snapshots.map(\.pageNumber) == [1, 2, 3, 3])
+        #expect(Set(snapshots.map(\.fileName)) == ["page-1.jpg", "page-2.jpg", "page-3.jpg", "older.jpg"])
+        // Each with what belongs to it, not with what belongs to the other.
+        #expect(snapshots.filter { $0.sectionTitle != nil }.map(\.fileName) == ["older.jpg"])
+        // And one of them alone, when it is the one selected.
+        let older = document.unwrappedPages.filter { $0.originalFileName == "older.jpg" }
+        #expect(TextExporter.snapshots(for: document, only: Set(older.map(\.persistentModelID))).map(\.fileName) == ["older.jpg"])
+    }
+
+    @Test func aCacheWithOneNumberTwiceIsNotFresh() {
+        let date = Date()
+        func entry(_ number: Int) -> PageCacheEntry {
+            PageCacheEntry(pageNumber: number, fileName: nil, attributedText: NSAttributedString(string: "x"), pageLastModified: date)
+        }
+        #expect(TextExportCacheService.isFresh(TextExportCache(pages: [entry(1), entry(2)]), against: [1: date, 2: date]))
+        #expect(!TextExportCacheService.isFresh(TextExportCache(pages: [entry(1), entry(1)]), against: [1: date, 2: date]))
+    }
+
+    // MARK: Tables
+
+    @Test func tablesCountInTheStatisticsAndNotInTheAnalyzedText() throws {
+        let text = NSMutableAttributedString(string: "Two words", attributes: [.font: PageTextStyle.storageFont])
+        let table = try #require(InlineAttachments.makeTableAttachment(TextTableModel(rows: [["Bolts", "twelve"], ["Nuts", "nine"]])))
+        text.append(InlineAttachments.attributedString(for: table, font: PageTextStyle.storageFont))
+        let page = Page(pageNumber: 1, text: "", imageData: nil)
+        page.attributedText = text
+
+        let entry = PageCacheEntry(from: page)
+        #expect(entry.wordCount == 6)
+        // What the text panel and the page menu say about the page.
+        #expect(entry.wordCount == TextStatistics.wordCount(of: page.plainText))
+        #expect(entry.charCount == TextStatistics.characterCount(of: page.plainText))
+        #expect(entry.plainText == "Two words")
     }
 
     @Test func renumberEntriesAppliesMapping() throws {
@@ -213,5 +261,49 @@ struct TextExporterTests {
         #expect(fallback.map(\.wordCount) == [nil, nil])
         let fallbackResult = await TextExporter.export(document, options: .simple(separatePages: false))
         #expect(fallbackResult.plainText == "Alpha Beta")
+    }
+
+    @Test func statisticsAreTheSameWithAndWithoutAFreshCache() async throws {
+        let document = Fixtures.makeProject(texts: ["Two words"], in: container.mainContext)
+        let page = document.sortedPages[0]
+        let capture = PageCapture(page: page, imageData: nil, thumbnailData: nil, normalizedRect: CGRect(x: 0.1, y: 0.1, width: 0.5, height: 0.4), pixelSize: CGSize(width: 100, height: 80), isDraft: true)
+        container.mainContext.insert(capture)
+        page.captures?.append(capture)
+        let text = NSMutableAttributedString(attributedString: page.attributedText)
+        let table = try #require(InlineAttachments.makeTableAttachment(TextTableModel(rows: [["Bolts", "twelve"]])))
+        for attachment in [table, InlineAttachments.makeCaptureAttachment(captureID: try #require(capture.uuid))] {
+            text.append(InlineAttachments.attributedString(for: attachment, font: PageTextStyle.storageFont))
+        }
+        page.attributedText = text
+        TextExportCacheService.rebuildCache(for: document)
+
+        let options = ExportOptions(createVisualSeparation: true, separatorStyle: .hyphenatedDivider, includePageNumber: false, includeFilename: false, includeStatistics: true, includeCaptures: false, includeDraftReminders: true)
+        #expect(TextExporter.snapshots(for: document).map(\.wordCount) == [4])
+        let cached = await TextExporter.export(document, options: options)
+        document.textExportCache = nil
+        #expect(TextExporter.snapshots(for: document).map(\.wordCount) == [nil])
+        let direct = await TextExporter.export(document, options: options)
+
+        // The notes are in the text, and not in the counts.
+        #expect(direct.draftReminders.count == 1)
+        #expect(direct.plainText == cached.plainText)
+    }
+
+    @Test(arguments: [nil, Data("garbage".utf8)])
+    func aPageWhoseFormattedTextIsGoneIsExportedAsPlainText(data: Data?) async throws {
+        let document = Fixtures.makeProject(texts: ["Alpha", "The last copy", "Gamma"], in: container.mainContext)
+        document.sortedPages[1].richTextData = data
+        document.textExportCache = nil
+
+        let snapshots = TextExporter.snapshots(for: document)
+        let result = await TextExporter.buildResult(from: snapshots, options: .simple(separatePages: false))
+        #expect(result.plainText == "Alpha The last copy Gamma")
+        let digest = await DigestComposer.content(from: snapshots, showsChapterHeadings: false, showsPageMarkers: false)
+        #expect(digest.attributedText.string == "Alpha The last copy Gamma")
+
+        // As it is in the cache, once there is one.
+        TextExportCacheService.rebuildCache(for: document)
+        let cached = await TextExporter.export(document, options: .simple(separatePages: false))
+        #expect(cached.plainText == result.plainText)
     }
 }

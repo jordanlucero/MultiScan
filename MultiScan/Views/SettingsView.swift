@@ -147,7 +147,7 @@ struct EditorSettingsView: View {
             } header: {
                 Text("Project Navigation")
             } footer: {
-                Text("When a filter is active, the previous and next page buttons will skip pages that don't match the filter.")
+                Text("When a filter is active, the previous and next page buttons will skip pages that don’t match the filter.")
             }
 
             Section {
@@ -236,9 +236,9 @@ private enum DeviceCategory {
 
     var appleIntelligenceUnavailableNote: LocalizedStringKey {
         switch self {
-        case .mac: "Apple Intelligence isn't available on your Mac."
-        case .iPad: "Apple Intelligence isn't available on your iPad."
-        case .iPhone: "Apple Intelligence isn't available on your iPhone."
+        case .mac: "Apple Intelligence isn’t available on your Mac."
+        case .iPad: "Apple Intelligence isn’t available on your iPad."
+        case .iPhone: "Apple Intelligence isn’t available on your iPhone."
         }
     }
 }
@@ -307,6 +307,16 @@ private struct OCREngineDebugSections: View {
     @State private var connectionStatus: String?
     @State private var isTestingConnection = false
     @State private var showModelFolderPicker = false
+    /// Why the folder chosen last isn't the model's.
+    @State private var modelFolderProblem: String?
+    /// The address in the field has a user name or password in it, and wasn't taken.
+    @State private var addressHasCredentials = false
+    #if os(macOS)
+    /// The server's address while it is being typed. It is saved when editing ends and not at every key: "http://user:1234", on the way to "http://user:1234@host", is an address with a port, and would leave the password in the preferences.
+    @State private var addressDraft: String?
+    @FocusState private var isAddressFocused: Bool
+    @Environment(\.appearsActive) private var appearsActive
+    #endif
 
     var body: some View {
         @Bindable var settings = settings
@@ -336,8 +346,7 @@ private struct OCREngineDebugSections: View {
                         // On this one row: a modifier on the group would be handed to every section.
                         .fileImporter(isPresented: $showModelFolderPicker, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
                             if case .success(let urls) = result, let url = urls.first {
-                                // The folder is copied into Application Support so the app keeps access without a security-scoped bookmark.
-                                settings.coreAIModelURL = Self.installModelFolder(from: url) ?? url
+                                installModelFolder(url)
                             }
                         }
                 } header: {
@@ -349,6 +358,10 @@ private struct OCREngineDebugSections: View {
                         Label("The CoreAILanguageModels module isn't linked yet; imports will fall back to Vision. Add the apple/coreai-models package to the MultiScan target.", systemImage: "exclamationmark.triangle")
                             .foregroundStyle(.orange)
                         #endif
+                        if let modelFolderProblem {
+                            Label { Text(verbatim: modelFolderProblem) } icon: { Image(systemName: "exclamationmark.triangle") }
+                                .foregroundStyle(.orange)
+                        }
                     }
                 }
             }
@@ -382,18 +395,23 @@ private struct OCREngineDebugSections: View {
                 }
             }
             TextField("Address", text: Binding(
-                get: { settings.serverBaseURL.absoluteString },
-                // An http(s) address with a host, nothing else: "localhost:1234" parses as a URL whose *scheme* is "localhost", and a file: URL is not a server.
+                get: { addressDraft ?? settings.serverBaseURL.absoluteString },
                 set: {
-                    if let url = URL(string: $0.trimmingCharacters(in: .whitespaces)),
-                       let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
-                       let host = url.host(), !host.isEmpty {
-                        settings.serverBaseURL = url
-                    }
+                    addressDraft = $0
+                    addressHasCredentials = serverAddress(from: $0).map(ModelServerCredentialStore.hasCredentials) ?? false
+                    if !isAddressFocused { saveAddress() }
                 }
             ))
             .textFieldStyle(.roundedBorder)
             .autocorrectionDisabled()
+            .focused($isAddressFocused)
+            .onSubmit { saveAddress() }
+            .onChange(of: isAddressFocused) { if !isAddressFocused { saveAddress() } }
+            // The field keeps the focus when another window comes to the front, where an import could be started.
+            .onChange(of: appearsActive) { if !appearsActive { saveAddress() } }
+            .onDisappear { saveAddress() }
+            // Another server chosen in the picker replaces what was being typed.
+            .onChange(of: settings.serverBaseURL) { addressDraft = nil }
 
             if let models = catalog?.transcriptionModels, !models.isEmpty {
                 Picker("Model", selection: $settings.serverModelID) {
@@ -420,9 +438,10 @@ private struct OCREngineDebugSections: View {
                 .disabled(isTestingConnection)
                 // On one row, not on the Section: a Section hands its modifiers to every row, which would ask the server once per row.
                 .task(id: settings.serverBaseURL) {
-                    // A different server has different models. Wait out the typing of an address before asking.
+                    // A different server has different models. The pause is for someone going through the presets.
                     catalog = nil
                     connectionStatus = nil
+                    addressHasCredentials = false
                     try? await Task.sleep(for: .milliseconds(400))
                     guard !Task.isCancelled else { return }
                     await refreshCatalog(announcing: false)
@@ -432,6 +451,10 @@ private struct OCREngineDebugSections: View {
         } footer: {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Any server with an OpenAI-style chat API works. Make sure you are using a vision-capable model.")
+                if addressHasCredentials {
+                    Label("The address can't contain a user name or password. If the server needs a key, enter it as the API key.", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                }
                 if let connectionStatus {
                     Text(connectionStatus)
                         .lineLimit(3)
@@ -440,7 +463,27 @@ private struct OCREngineDebugSections: View {
         }
     }
 
+    /// The server address `text` is, or `nil`. An http(s) address with a host, nothing else: "localhost:1234" parses as a URL whose *scheme* is "localhost", and a file: URL is not a server.
+    private func serverAddress(from text: String) -> URL? {
+        guard let url = URL(string: text.trimmingCharacters(in: .whitespaces)),
+              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = url.host(), !host.isEmpty else { return nil }
+        return url
+    }
+
+    /// Takes the typed address, when it is one and has no user name or password in it; those would be stored in plain text. Otherwise the field goes back to the address there was. Returns whether what was typed is now the address.
+    @discardableResult
+    private func saveAddress() -> Bool {
+        guard let draft = addressDraft else { return true }
+        addressDraft = nil
+        guard let url = serverAddress(from: draft), !ModelServerCredentialStore.hasCredentials(url) else { return false }
+        if url != settings.serverBaseURL { settings.serverBaseURL = url }
+        return true
+    }
+
     private func testConnection() {
+        // A click on the button leaves the focus, and the typed address, in the field.
+        guard saveAddress() else { return }
         isTestingConnection = true
         connectionStatus = nil
         Task {
@@ -475,21 +518,41 @@ private struct OCREngineDebugSections: View {
 
     #endif
 
-    /// Copies an exported model folder into `Application Support/MultiScan/Models/<name>` and returns the new location.
-    private static func installModelFolder(from url: URL) -> URL? {
+    /// The folder is copied into Application Support so the app keeps access without a security-scoped bookmark. When that fails, the model that was set stays set.
+    private func installModelFolder(_ url: URL) {
+        modelFolderProblem = nil
+        Task {
+            do {
+                settings.coreAIModelURL = try await ModelFolder.install(from: url, into: .applicationSupportDirectory.appending(path: "MultiScan/Models", directoryHint: .isDirectory))
+            } catch {
+                modelFolderProblem = error.localizedDescription
+            }
+        }
+    }
+}
+
+nonisolated enum ModelFolder {
+    /// Copies an exported model folder into `models`, in place of one with the same name, and returns the copy. A folder that is already there is left as it is: the one to replace and the one to copy are then the same.
+    ///
+    /// The old copy goes only once the new one is complete.
+    @concurrent
+    static func install(from url: URL, into models: URL) async throws -> URL {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-        guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return nil }
-        let destination = support.appending(path: "MultiScan/Models/\(url.lastPathComponent)", directoryHint: .isDirectory)
+        let destination = models.appending(path: url.lastPathComponent, directoryHint: .isDirectory)
+        guard url.resolvingSymlinksInPath().standardizedFileURL.path != destination.resolvingSymlinksInPath().standardizedFileURL.path else { return destination }
+
+        let files = FileManager.default
+        try files.createDirectory(at: models, withIntermediateDirectories: true)
+        let copy = models.appending(path: ".\(UUID().uuidString)", directoryHint: .isDirectory)
         do {
-            try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if FileManager.default.fileExists(atPath: destination.path) { try FileManager.default.removeItem(at: destination) }
-            try FileManager.default.copyItem(at: url, to: destination)
-            return destination
+            try files.copyItem(at: url, to: copy)
+            _ = try files.replaceItemAt(destination, withItemAt: copy)
         } catch {
-            print("Model install failed: \(error)")
-            return nil
+            try? files.removeItem(at: copy)
+            throw error
         }
+        return destination
     }
 }
 #endif
@@ -514,9 +577,17 @@ private struct CloudKitDebugSection: View {
                     .foregroundStyle(iCloudSyncEnabled ? .green : .secondary)
             }
 
+            // What this process opened the store with. The setting above only counts from the next launch on.
             LabeledContent("Container Active") {
-                Text(SchemaVersioning.isICloudSyncEnabled ? "Yes" : "No (restart required)")
-                    .foregroundStyle(SchemaVersioning.isICloudSyncEnabled ? .green : .orange)
+                let needsRestart = AppModelContainer.isSyncing != iCloudSyncEnabled
+                Group {
+                    if AppModelContainer.isSyncing {
+                        Text(needsRestart ? "Yes (restart required)" : "Yes")
+                    } else {
+                        Text(needsRestart ? "No (restart required)" : "No")
+                    }
+                }
+                .foregroundStyle(needsRestart ? .orange : AppModelContainer.isSyncing ? .green : .secondary)
             }
 
             LabeledContent("iCloud Services") {
@@ -539,7 +610,7 @@ private struct CloudKitDebugSection: View {
             Button("Attempt Force Sync") {
                 forceSyncNow()
             }
-            .disabled(!SchemaVersioning.isICloudSyncEnabled)
+            .disabled(!AppModelContainer.isSyncing)
 
             Button("Test CloudKit Access") {
                 Task { await testCloudKitAccess() }
@@ -662,8 +733,10 @@ private struct CloudKitDebugSection: View {
 #if os(macOS)
 // MARK: - macOS Settings window
 //
-// ⚠️ WORKAROUND: a custom `Window` scene stands in for SwiftUI's `Settings` scene, which (last tested in 26.3) breaks with `NavigationSplitView`. The window follows the HIG for settings windows: opened with ⌘, via `OpenSettingsCommand`, non-resizable (`.windowResizability(.contentSize)` in `MultiScanApp`), minimize/zoom disabled below, title tracks the pane.
-// If a future release fixes the native scene: replace the `Window` in `MultiScanApp` with `Settings { SettingsView() }`, delete `OpenSettingsCommand` and its `CommandGroup(replacing: .appSettings)`, and drop the `onAppear` button-disabling block.
+// ⚠️ WORKAROUND: a custom `Window` scene stands in for SwiftUI's `Settings` scene, which is made for tabs along the top and not for a sidebar. The window follows the HIG for settings windows: opened with ⌘, via `OpenSettingsCommand`, non-resizable (`.windowResizability(.contentSize)` in `MultiScanApp`), minimize/zoom disabled below, title tracks the pane.
+//
+// Tried again on macOS 27.4, in a small app of its own. The native scene gives the window the toolbar style of a preferences window whatever the content (`.windowToolbarStyle(.unified)` changes nothing), so a sidebar's title bar is 88 points high instead of 52. That is so with `NavigationSplitView` and with a `TabView` in the `.sidebarAdaptable` style; with the tab view the title doesn't follow the pane either.
+// If a future release fixes it: replace the `Window` in `MultiScanApp` with `Settings { SettingsView() }`, delete `OpenSettingsCommand` and its `CommandGroup(replacing: .appSettings)`, and drop the two window behaviors below.
 
 enum SettingsPane: String, CaseIterable, Identifiable {
     case importAndStorage
@@ -717,13 +790,9 @@ struct SettingsView: View {
             }
         }
         .navigationTitle(selectedPane.wrappedValue.displayName)
-        .onAppear {
-            // ⚠️ WORKAROUND: the native Settings scene disables these itself.
-            if let window = NSApp.windows.first(where: { $0.identifier?.rawValue == "settings" }) {
-                window.standardWindowButton(.miniaturizeButton)?.isEnabled = false
-                window.standardWindowButton(.zoomButton)?.isEnabled = false
-            }
-        }
+        // ⚠️ WORKAROUND: the native Settings scene does this itself.
+        .windowMinimizeBehavior(.disabled)
+        .windowResizeBehavior(.disabled)
     }
 }
 

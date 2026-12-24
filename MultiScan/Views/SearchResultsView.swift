@@ -2,7 +2,7 @@
 //  SearchResultsView.swift
 //  MultiScan
 //
-//  App-wide search results (projects by name, pages by recognized text) shown in place of the Home grid while the search field has a query. Queries run on `ProjectStore` (off the main actor, SQLite `#Predicate` over the stored `Page.plainText` column) and are debounced per keystroke.
+//  App-wide search results (projects by name, pages by recognized text) shown in place of the Home grid while the search field has a query. Queries run on `ProjectStore` (off the main thread, SQLite `#Predicate` over the stored `Page.plainText` column) and are debounced per keystroke.
 //
 
 import SwiftUI
@@ -11,6 +11,7 @@ struct SearchResultsView: View {
     let term: String
 
     @Environment(AppRouter.self) private var router
+    @Environment(\.routerWindow) private var window
     @State private var results: SearchResults = .empty
     @State private var isSearching = false
 
@@ -23,8 +24,8 @@ struct SearchResultsView: View {
                     results: results,
                     term: term,
                     isSearching: isSearching,
-                    onOpenProject: { router.open(project: $0) },
-                    onOpenPage: { router.open(project: $0, page: $1, pageID: $2) }
+                    onOpenProject: { router.open(project: $0, in: window) },
+                    onOpenPage: { router.open(project: $0, page: $1, pageID: $2, in: window) }
                 )
             }
         }
@@ -77,6 +78,11 @@ struct SearchResultsList: View {
                         }
                         .buttonStyle(.plain)
                     }
+                    if results.hasMorePages {
+                        Text("More pages match than are shown here. Open a project to search all of its pages, or search for something more specific.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
         }
@@ -128,9 +134,9 @@ struct PageSearchRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
-                Text("Page \(hit.pageNumber)")
+                Text(hit.label)
                     .font(.headline)
-                Text("·")
+                Text(verbatim: "·")
                     .foregroundStyle(.secondary)
                 Text(projectTitle)
                     .font(.subheadline)

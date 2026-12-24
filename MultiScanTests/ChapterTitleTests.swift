@@ -17,7 +17,7 @@ struct ChapterTitleTests {
 
     private func makeState(texts: [String] = ["a", "b", "c", "d", "e", "f", "g", "h"]) -> (NavigationState, Document, [Page]) {
         let document = Fixtures.makeProject(named: "The Great Book", texts: texts, in: container.mainContext)
-        let state = NavigationState(settings: NavigationSettings(defaults: Fixtures.defaults("chapter-titles-\(UUID().uuidString)")))
+        let state = NavigationState(settings: NavigationSettings(defaults: Fixtures.defaults("chapter-titles")))
         state.setupNavigation(for: document)
         return (state, document, Fixtures.sortedPages(of: document))
     }

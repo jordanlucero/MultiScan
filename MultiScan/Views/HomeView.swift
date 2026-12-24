@@ -4,6 +4,8 @@ import UniformTypeIdentifiers
 import PhotosUI
 
 struct HomeView: View {
+    /// App-wide search, as this window has it (`HomeSearch`).
+    @Binding var search: HomeSearch
     var onDocumentSelected: (Document) -> Void
 
     @Environment(\.modelContext) private var modelContext
@@ -31,7 +33,6 @@ struct HomeView: View {
     /// An alert was just dismissed and is still animating away.
     @State private var isDismissingNotice = false
     @State private var isDragOver = false
-    @State private var isOptimizing = false
 
     // Selecting several projects (see ProjectSelection.swift)
     /// The projects selected for a command to act on together. Session state: gone when a project is opened.
@@ -44,8 +45,10 @@ struct HomeView: View {
     @State private var exportRequest: ProjectGroup?
     /// The projects the delete confirmation asks about.
     @State private var projectsToDelete: [Document] = []
+    /// The projects the Optimize Images confirmation asks about.
+    @State private var projectsToOptimize: [Document] = []
     @State private var combineError: String?
-    @AppStorage(SchemaVersioning.iCloudSyncEnabledKey) private var iCloudSyncEnabled = false
+    @State private var deleteError: String?
 
     /// Share-sheet imports are prepared outside this view; they show the same placeholder card.
     private let sharedImports = SharedImportCoordinator.shared
@@ -79,7 +82,7 @@ struct HomeView: View {
 
     /// Whether the app-wide search results replace the project grid.
     private var isShowingSearchResults: Bool {
-        router.isSearchPresented && !router.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        search.isPresented && !search.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     #if os(iOS)
@@ -109,7 +112,7 @@ struct HomeView: View {
                     guard projects.count > 1 else { return }
                     combineRequest = ProjectGroup(projects)
                 },
-                optimize: { projects in optimizeImages(for: projects) },
+                optimize: { projects in projectsToOptimize = projects },
                 delete: { projects in projectsToDelete = projects }
             )
         )
@@ -130,11 +133,9 @@ struct HomeView: View {
     }
 
     private var homeContent: some View {
-        @Bindable var router = router
-
-        return Group {
+        Group {
             if isShowingSearchResults {
-                SearchResultsView(term: router.searchText.trimmingCharacters(in: .whitespacesAndNewlines))
+                SearchResultsView(term: search.text.trimmingCharacters(in: .whitespacesAndNewlines))
             } else if documents.isEmpty && placeholders.isEmpty {
                 HomeEmptyState()
             } else {
@@ -145,7 +146,7 @@ struct HomeView: View {
                     home: selectionContext,
                     onSelect: onDocumentSelected,
                     onDelete: { document in deleteDocuments([document]) },
-                    onOptimize: { document in optimizeImages(for: [document]) }
+                    onOptimize: { document in ImageOptimizer.shared.optimize([document]) }
                 )
             }
         }
@@ -153,6 +154,10 @@ struct HomeView: View {
         .onChange(of: documents.map(\.persistentModelID)) { _, ids in
             selection.prune(to: Set(ids))
             if documents.isEmpty { selection.end() }
+            // A sheet about projects that are all gone has nothing left to be about.
+            for request in [$combineRequest, $exportRequest] {
+                if let group = request.wrappedValue, !group.projects.contains(where: { ids.contains($0.persistentModelID) }) { request.wrappedValue = nil }
+            }
         }
         .onChange(of: isShowingSearchResults) { _, searching in
             if searching { selection.end() }
@@ -170,6 +175,11 @@ struct HomeView: View {
             Button("OK") { }
         } message: {
             Text(combineError ?? "")
+        }
+        .alert("Couldn’t Delete", isPresented: Binding(get: { deleteError != nil }, set: { if !$0 { deleteError = nil } })) {
+            Button("OK") { }
+        } message: {
+            Text(deleteError ?? "")
         }
         .onDrop(of: DroppedFiles.acceptedTypes, isTargeted: $isDragOver) { providers in
             handleDrop(providers: providers)
@@ -216,8 +226,8 @@ struct HomeView: View {
         .engineChoicePrompt()
         // App-wide search: projects by name, pages by recognized text. The system `searchInApp` intent lands here with the field presented and populated.
         .searchable(
-            text: $router.searchText,
-            isPresented: $router.isSearchPresented,
+            text: $search.text,
+            isPresented: $search.isPresented,
             prompt: Text("Search")
         )
         .toolbar { toolbarContent }
@@ -259,7 +269,7 @@ struct HomeView: View {
         if selection.isSelecting {
             ToolbarItem(placement: .topBarTrailing) {
                 // The title already says how many are selected.
-                confirmingDeletion(ProjectSelectionToolbarMenu(context: selectionContext, showsCount: false))
+                confirmingCommands(ProjectSelectionToolbarMenu(context: selectionContext, showsCount: false))
             }
             ToolbarItem(placement: .confirmationAction) {
                 ProjectSelectModeButton(selection: selection)
@@ -280,7 +290,7 @@ struct HomeView: View {
         // What can be done with the selected projects — there only while some are selected.
         if !selection.isEmpty, !isShowingSearchResults {
             ToolbarItem(placement: .primaryAction) {
-                confirmingDeletion(ProjectSelectionToolbarMenu(context: selectionContext))
+                confirmingCommands(ProjectSelectionToolbarMenu(context: selectionContext))
             }
         }
 
@@ -301,36 +311,28 @@ struct HomeView: View {
 
     // MARK: - Document Actions
 
-    /// Deletes projects — one from its card, or the selection. Everything after the wait happens in one main-actor turn, as stopping an import requires.
+    /// Deletes projects — one from its card, or the selection (`ProjectMaintenance.delete`).
     private func deleteDocuments(_ projects: [Document]) {
-        let uuids = projects.compactMap(\.uuid)
         Task {
-            // Another window may have one of these projects open: it goes back to Home first. (No wait at all when none does.)
-            await router.closeWindows(showing: uuids)
-            let live = projects.filter(Self.isLive)
-            guard !live.isEmpty else { return }
-
-            for document in live {
-                // A project that is still importing: stop the reading first (this is how an import is cancelled), then delete it in the same turn.
-                pipeline.cancelImport(of: document)
-                modelContext.delete(document)
-            }
-            // Select mode has done what it was entered for (as in Photos).
-            if projects.count > 1 || selection.isSelecting { selection.end() }
             do {
-                try modelContext.save()
+                _ = try await ProjectMaintenance.delete(projects, context: modelContext)
+                // Select mode has done what it was entered for (as in Photos).
+                if projects.count > 1 || selection.isSelecting { selection.end() }
                 MultiScanShortcuts.updateAppShortcutParameters()
-                // Donations outlive the data they point at unless we prune them.
-                ProjectMaintenance.deleteDonations(forProjects: uuids)
             } catch {
-                print("Failed to delete projects: \(error)")
+                deleteError = error.localizedDescription
             }
         }
     }
 
-    /// "Delete 3 Projects?" — attached to the toolbar's "…" button, which is on screen whenever there is a selection to delete, so that on iPad and iPhone the dialog points at the control the deletion was chosen from (attached to the grid it pointed into the middle of the cards).
-    private func confirmingDeletion(_ content: some View) -> some View {
-        content
+    /// The questions asked before the selected projects are deleted ("Delete 3 Projects?") or their images optimized — attached to the toolbar's "…" button, which is on screen whenever there is a selection to delete, so that on iPad and iPhone the dialog points at the control the command was chosen from (attached to the grid it pointed into the middle of the cards).
+    private func confirmingCommands(_ content: some View) -> some View {
+        // Captured for the action, like the projects below.
+        let toOptimize = projectsToOptimize
+        return content
+        .optimizeImagesConfirmation(isPresented: Binding(get: { !projectsToOptimize.isEmpty }, set: { if !$0 { projectsToOptimize = [] } })) {
+            ImageOptimizer.shared.optimize(toOptimize)
+        }
         .confirmationDialog(
             deleteConfirmationTitle,
             isPresented: Binding(get: { !projectsToDelete.isEmpty }, set: { if !$0 { projectsToDelete = [] } }),
@@ -355,30 +357,29 @@ struct HomeView: View {
     }
 
     private var deleteConfirmationTitle: Text {
-        if projectsToDelete.count == 1, let project = projectsToDelete.first, Self.isLive(project) {
+        if projectsToDelete.count == 1, let project = projectsToDelete.first, project.existsInStore {
             return Text("Delete \"\(project.name)\"?")
         }
         return Text("Delete \(projectsToDelete.count) Projects?")
     }
 
     private var deleteConfirmationMessage: Text {
-        switch (projectsToDelete.count == 1, iCloudSyncEnabled) {
-        case (true, true): Text("Are you sure you want to delete this project? It will also be removed from your other iCloud devices. This cannot be undone.")
-        case (true, false): Text("Are you sure you want to delete this project? This cannot be undone.")
-        case (false, true): Text("Are you sure you want to delete these projects? They will also be removed from your other iCloud devices. This cannot be undone.")
-        case (false, false): Text("Are you sure you want to delete these projects? This cannot be undone.")
+        switch (projectsToDelete.count == 1, AppModelContainer.isSyncing) {
+        case (true, true): Text("Are you sure you want to delete this project? It will also be removed from your other iCloud devices. This can’t be undone.")
+        case (true, false): Text("Are you sure you want to delete this project? This can’t be undone.")
+        case (false, true): Text("Are you sure you want to delete these projects? They will also be removed from your other iCloud devices. This can’t be undone.")
+        case (false, false): Text("Are you sure you want to delete these projects? This can’t be undone.")
         }
     }
 
     /// Combines the projects, in this order, into the first of them (`ProjectCombiner`).
     private func combine(_ ordered: [Document], named name: String) {
-        let uuids = ordered.compactMap(\.uuid)
         Task {
             // A window showing one of them goes back to Home first: a review view holds the page order of the project it shows.
-            await router.closeWindows(showing: uuids)
-            let live = ordered.filter(Self.isLive)
+            await router.closeWindows(showing: ordered.filter(\.existsInStore).compactMap(\.uuid))
             do {
-                let outcome = try withAnimation { try ProjectCombiner.combine(live, named: name, context: modelContext) }
+                // All of them, one that has just been deleted elsewhere included: the combiner then says so and combines nothing.
+                let outcome = try withAnimation { try ProjectCombiner.combine(ordered, named: name, context: modelContext) }
                 selection.end()
                 MultiScanShortcuts.updateAppShortcutParameters()
                 ProjectMaintenance.deleteDonations(forProjects: outcome.removedProjects)
@@ -386,56 +387,6 @@ struct HomeView: View {
                 combineError = error.localizedDescription
             }
         }
-    }
-
-    /// Still in the store. A model that was deleted — and saved — must not be read again: SwiftData traps.
-    private static func isLive(_ model: any PersistentModel) -> Bool {
-        model.modelContext != nil && !model.isDeleted
-    }
-
-    /// Re-encodes every page image of `projects` as HEIC, keeping the smaller of the two — one project after another. Encoding runs on the cooperative pool; the model writes stay here on the main actor.
-    private func optimizeImages(for projects: [Document]) {
-        guard !isOptimizing else { return }
-        isOptimizing = true
-
-        Task {
-            defer { isOptimizing = false }
-            for document in projects where Self.isLive(document) && !pipeline.isImporting(document) {
-                await optimizeImages(of: document)
-            }
-        }
-    }
-
-    private func optimizeImages(of document: Document) async {
-        // ⚠️ Each re-encode is a wait, and the project stays usable meanwhile: it can be deleted (Delete… is enabled on its card), a page of it can be deleted, a scan separated or rejoined. So after every wait the model is checked before it is touched — a deleted one traps — and the image is only replaced if it is still the one that was re-encoded.
-        var unsaved = 0
-        for page in document.unwrappedPages {
-            guard Self.isLive(document) else { return }
-            guard Self.isLive(page), let imageData = page.imageData else { continue }
-            guard let compressed = await PlatformImage.heicReencodingInBackground(imageData),
-                  compressed.count < imageData.count else { continue }
-            guard Self.isLive(page), page.imageData?.count == imageData.count else { continue }
-            page.imageData = compressed
-            // Saved as it goes: a long project's re-encoded images otherwise sit in memory as unsaved changes until the last page, and quitting before then throws the work away.
-            unsaved += 1
-            if unsaved >= 16 {
-                try? modelContext.save()
-                unsaved = 0
-            }
-        }
-        guard Self.isLive(document) else { return }
-        // Scans shared by separated pages are stored once, on their own records.
-        for scan in document.unwrappedSharedScans {
-            guard Self.isLive(document) else { return }
-            guard Self.isLive(scan), let imageData = scan.imageData else { continue }
-            guard let compressed = await PlatformImage.heicReencodingInBackground(imageData),
-                  compressed.count < imageData.count else { continue }
-            guard Self.isLive(scan), scan.imageData?.count == imageData.count else { continue }
-            scan.imageData = compressed
-        }
-        guard Self.isLive(document) else { return }
-        document.recalculateStorageSize()
-        try? modelContext.save()
     }
 
     // MARK: - Import Handling
@@ -475,8 +426,11 @@ struct HomeView: View {
     private func handleDrop(providers: [NSItemProvider]) {
         // Option held as the files were dropped: read now, before the files are loaded.
         let asksForModel = ModelQuestionKey.isHeldNow
+        // Asked for now: once the drop's closure has returned, the system no longer gives out what was dropped.
+        let delivery = DroppedFiles.begin(loading: providers)
         Task {
-            let dropped = await DroppedFiles.load(from: providers)
+            let dropped = await delivery.finished()
+            pipeline.report(dropped.failures)
             await pipeline.importProjects(from: dropped.urls, asksForModel: asksForModel)
             dropped.cleanUp()
         }
@@ -612,8 +566,10 @@ struct DocumentGridItem: View {
         } action: { frame in
             geometry.setFrame(frame, for: id)
         }
+        .onAppear { geometry.cardAppeared(id) }
+        .onDisappear { geometry.cardDisappeared(id) }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(accessibilityLabel)
+        .modifier(DocumentCardAccessibilityLabel(document: document))
         .accessibilityHint(accessibilityHint(isImporting: activity != nil, isSelecting: isSelecting))
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction(.default) {
@@ -629,18 +585,27 @@ struct DocumentGridItem: View {
         if isSelecting { return Text("Selects this project") }
         return isImporting ? Text("Importing. Activate to open the pages that are ready.") : Text("Activate to open project")
     }
+}
 
-    private var accessibilityLabel: String {
+/// What VoiceOver says for a project card. Apart from `DocumentGridItem`, and given nothing but the project, because it looks at every page: that view is evaluated for every card on screen each time the selection changes, and a selection rectangle stalled for a tenth of a second at each card it reached.
+private struct DocumentCardAccessibilityLabel: ViewModifier {
+    let document: Document
+
+    func body(content: Content) -> some View {
+        content.accessibilityLabel(label)
+    }
+
+    private var label: String {
         let emoji = document.emoji ?? ""
         let emojiPrefix = emoji.isEmpty ? "" : "\(emoji), "
         let pageCount = document.totalPages == 1
             ? String(localized: "1 page")
             : String(localized: "\(document.totalPages) pages")
-        // One read of the pages' small columns for both figures (each of `lastModifiedDate` and `completionPercentage` reads the pages on its own).
+        // One read of the pages' small columns for both figures.
         let pages = document.lightweightPages()
         let modified = [pages.lazy.map(\.lastModified).max(), document.lastModified, document.createdAt].compactMap { $0 }.max() ?? document.createdAt
         let dateString = modified.formatted(date: .abbreviated, time: .shortened)
-        let percentage = document.totalPages > 0 ? Int(Double(pages.count(where: \.isDone)) / Double(document.totalPages) * 100) : 0
+        let percentage = Document.percentReviewed(pages.count(where: \.isDone), of: document.totalPages)
 
         return String(localized: "\(emojiPrefix)\(document.name), \(pageCount), \(percentage.formatted(.percent)) reviewed, last modified \(dateString)", comment: "VoiceOver label for a project card: emoji, name, page count, percent reviewed, last-modified date")
     }
@@ -752,14 +717,14 @@ private struct OCRProgressAnnouncer: ViewModifier {
 }
 
 #Preview("English") {
-    HomeView(onDocumentSelected: { _ in })
+    HomeView(search: .constant(HomeSearch()), onDocumentSelected: { _ in })
         .modelContainer(previewContainer())
         .environment(AppRouter.shared)
         .environment(\.locale, Locale(identifier: "en"))
 }
 
 #Preview("es-419") {
-    HomeView(onDocumentSelected: { _ in })
+    HomeView(search: .constant(HomeSearch()), onDocumentSelected: { _ in })
         .modelContainer(previewContainer())
         .environment(AppRouter.shared)
         .environment(\.locale, Locale(identifier: "es-419"))

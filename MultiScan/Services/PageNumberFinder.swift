@@ -11,7 +11,7 @@
 //  1. Every number near the top or the bottom of a page is a **candidate** (`collect`), weighted by how much it looks like one: alone on the outermost line, at the end of a header, somewhere in the middle. Also Roman numerals, "3-12", "Page 4 of 20", 第12頁, and other scripts' digits. On a scan of two pages they are looked for in the middle as well.
 //  2. A **numbering** (`Key`) is one way of counting: the series, the step — one per page, or two on scans of facing pages — and the difference. `runs(of:)` finds the sequence of numberings that together explain the most candidates: a dynamic program with a price on every new numbering, so that a few numbers agreeing by chance don't make one, and a small price on every page without its number. Missing and doubled scans shift the difference; that is a new run at a reduced price.
 //  3. Runs that aren't credible are thrown out and the search is made again without them (`isCredible`), and what is one numbering is put together (`joined`).
-//  4. On each page of a run, the number standing **where the run prints its numbers** is taken (`resolve`). Where there is none, the number that must be there is looked for in what looks like it: "1O3", "l2", "7°", "1 6", or 108 for 103 (`misreadNumber`).
+//  4. On each page of a run, the number standing **where the run prints its numbers** is taken (`resolve`). Where there is none, the number that must be there is looked for in what looks like it: "1O3", "l2", "7°", "1 6", or 108 for 103 (`misreadNumber`). A chapter's number can agree by chance as well, and then the title under it would pass for a header: where the run never prints otherwise, and at the top where the likeness is a poor one, a number is only likely (`isCertain`).
 //
 //  The words around a number can say that it counts something else ("Lesson 4", "January 5", "#401"; `countsSomethingElse`). Such a number may continue a count that other pages have established — "APPENDIX 563" is page 563 — but never makes one.
 //
@@ -29,18 +29,8 @@ nonisolated struct FoundPageNumber: Sendable, Equatable {
     var isWholeLine: Bool
     /// The text there doesn't say `value`: the number was misread, and the pages around it say what it is.
     var isMisread: Bool
-    /// Part of a count that several pages confirm, or written the way only page numbers are ("Page 42", "- 42 -").
+    /// Part of a count that several pages confirm, in a place where that count is printed, or written the way only page numbers are ("Page 42", "- 42 -").
     var isCertain = true
-}
-
-/// A stretch of pages numbered in one go.
-nonisolated struct FoundNumbering: Sendable, Equatable {
-    enum Style: Sendable, Equatable { case arabic, lowercaseRoman, uppercaseRoman, prefixed(String) }
-    var style: Style
-    var pages: ClosedRange<Int>
-    /// How many pages of `pages` show their number.
-    var matched: Int
-    var isSpread: Bool
 }
 
 nonisolated struct PageNumberFinder {
@@ -226,9 +216,9 @@ nonisolated struct PageNumberFinder {
         var sawPageWord = false
         for (index, word) in words.enumerated() where index != position {
             if word.isNumber {
-                // "of 300": a second number is only fine behind the first.
+                // "of 300": a second number is only fine behind the first, and doesn't make a page number by itself — "7 1,250" is a row of a table, "44    45" the foot of a scan of two pages. "4 / 9" needs no word.
                 guard index > position, index == words.count - 1 else { return false }
-                sawPageWord = true
+                if index == position + 1, page.units[words[position].coreEnd..<word.coreStart].contains(0x2F) { sawPageWord = true }
                 continue
             }
             guard word.letters <= 7, pageWords.contains(page.string(word.core).lowercased()) else { return false }
@@ -245,7 +235,7 @@ nonisolated struct PageNumberFinder {
 
     /// Words that say a number counts something other than pages. One of these on every page — an invoice number, a lesson, the date in a diary — goes up just as page numbers do, and is what the page is about.
     static let counterWords: Set<String> = [
-        "no", "nr", "num", "number", "número", "numero", "núm", "nº", "n°", "numéro", "nummer", "invoice", "order", "receipt", "case", "docket", "ref", "id",
+        "no", "nr", "num", "number", "número", "numero", "núm", "nº", "numéro", "nummer", "invoice", "order", "receipt", "case", "docket", "ref", "id",
         "chapter", "chap", "lesson", "section", "exercise", "problem", "question", "figure", "fig", "table", "step", "day", "week", "month", "item", "sonnet", "psalm",
         "canto", "hymn", "appendix", "part", "volume", "vol", "book", "act", "scene", "article", "art", "rule", "unit", "test", "quiz", "letter", "verse", "poem",
         "factura", "pedido", "recibo", "capítulo", "capitulo", "cap", "lección", "leccion", "sección", "seccion", "ejercicio", "problema", "pregunta", "figura", "tabla", "paso", "día", "dia", "semana", "artículo", "articulo", "unidad", "parte", "acto", "escena", "tomo", "libro", "salmo", "himno",
@@ -258,6 +248,13 @@ nonisolated struct PageNumberFinder {
         "januar", "februar", "märz", "juni", "juli", "oktober", "dezember"
     ]
 
+    /// Whether a word is one of those. The French "N°" is usually typed with a degree sign, which is no letter and so not part of the word's core.
+    static func isCounterWord(_ word: ScannedWord, on page: ScannedPage) -> Bool {
+        guard word.digits == 0, word.letters <= 11 else { return false }
+        if word.letters == 1, word.coreEnd < word.end, page.units[word.coreStart] | 0x20 == 0x6E, page.units[word.coreEnd] == 0xB0 { return true }
+        return counterWords.contains(page.string(word.core).lowercased())
+    }
+
     /// Whether the words around a number say that it isn't a page's: "Lesson 4", "Invoice No. 1001", "January 5", "5 de enero", "#401", "3. What did she say?".
     static func countsSomethingElse(_ words: [ScannedWord], at position: Int, on page: ScannedPage) -> Bool {
         let word = words[position]
@@ -266,7 +263,7 @@ nonisolated struct PageNumberFinder {
         // The first of a line that goes on: a numbered item.
         if position == 0, words.count > 1, word.coreEnd < word.end, [0x2E, 0x29].contains(page.units[word.coreEnd]) { return true }
         func isCounter(_ index: Int) -> Bool {
-            words.indices.contains(index) && words[index].digits == 0 && words[index].letters <= 11 && counterWords.contains(page.string(words[index].core).lowercased())
+            words.indices.contains(index) && isCounterWord(words[index], on: page)
         }
         // Right behind such a word, with little in front of that: "THE GREAT BOOK 43" ends in one as well, and 43 is the page.
         if isCounter(position - 1), position <= 2 { return true }
@@ -344,7 +341,7 @@ nonisolated struct PageNumberFinder {
     private static let missCost: Float = 0.3
 
     /// What it costs to say "a new numbering starts here". High, so that a few numbers agreeing by chance don't make one; lower for what is common — counting from the first page, front matter before page 1, and picking the count up again a page or two out after a skipped or doubled scan.
-    private static func startCost(_ key: Key, value: Int32, page: Int32, after previous: Key?) -> Float {
+    private static func startCost(_ key: Key, value: Int32, after previous: Key?) -> Float {
         if let previous, previous.series == key.series, previous.step == key.step, abs(previous.offset - key.offset) <= 6 {
             return 2.2 + 0.2 * Float(abs(previous.offset - key.offset))
         }
@@ -411,7 +408,7 @@ nonisolated struct PageNumberFinder {
             let bestBefore = best, bestNodeBefore = bestNode
             let previousKey = bestNodeBefore >= 0 ? nodes[Int(bestNodeBefore)].key : nil
             for match in matches {
-                var score = bestBefore - startCost(match.key, value: match.value, page: page, after: previousKey) + match.weight
+                var score = bestBefore - startCost(match.key, value: match.value, after: previousKey) + match.weight
                 var node = Node(key: match.key, page: page, previous: bestNodeBefore, continues: false)
                 if let tail = tails[match.key] {
                     let continued = tail.score - missCost * Float(page - tail.page - 1) + match.weight
@@ -450,7 +447,6 @@ nonisolated extension PageNumberFinder {
     struct Result: Sendable {
         /// Per page (by index), ascending by position.
         var numbers: [[FoundPageNumber]]
-        var numberings: [FoundNumbering]
         /// Per page: the number it should carry by the numbering it lies in, whether or not it was found there.
         var expected: [[Int]]
     }
@@ -466,7 +462,7 @@ nonisolated extension PageNumberFinder {
         }
         firstCandidate[pages.count] = candidates.count
 
-        var result = Result(numbers: Array(repeating: [], count: pages.count), numberings: [], expected: Array(repeating: [], count: pages.count))
+        var result = Result(numbers: Array(repeating: [], count: pages.count), expected: Array(repeating: [], count: pages.count))
         func candidatesOn(_ page: Int32) -> ArraySlice<Candidate> { candidates[firstCandidate[Int(page)]..<firstCandidate[Int(page) + 1]] }
         // Explanations that hold up are kept; those that don't are taken out and the search is made again for the pages that are left, a few times at most: what they stood in front of may be the real one.
         var accepted: [Run] = [], rejected: [Run] = []
@@ -482,11 +478,11 @@ nonisolated extension PageNumberFinder {
         for run in runs { for page in Int(run.pages.first!)...Int(run.pages.last!) { claimed[page] = true } }
 
         for run in runs {
-            resolve(run, pages: pages, candidates: candidates, firstCandidate: firstCandidate, prefixes: prefixes, claimed: &claimed, into: &result)
+            resolve(run, pages: pages, candidates: candidates, firstCandidate: firstCandidate, claimed: &claimed, into: &result)
         }
         findStragglers(pages: pages, runs: runs, candidates: candidates, firstCandidate: firstCandidate, claimed: &claimed, into: &result)
         if runs.isEmpty {
-            findUnsequenced(pages: pages, candidates: candidates, firstCandidate: firstCandidate, into: &result)
+            findUnsequenced(pages: pages, candidates: candidates, into: &result)
         }
         for index in result.numbers.indices where result.numbers[index].count > 1 {
             result.numbers[index].sort { $0.range.lowerBound < $1.range.lowerBound }
@@ -626,6 +622,8 @@ nonisolated extension PageNumberFinder {
         var totals = [0, 0]
 
         mutating func add(_ slot: Int, value: Int32) { counts[Int(value & 1)][slot] += 1 }
+        /// Whether the numbering prints in `slot` at all, and not just this once. A few pages can't say: every one of them may be another case (left, right, a chapter's first).
+        func isUsual(_ slot: Int) -> Bool { totals[0] + totals[1] < 5 || counts[0][slot] + counts[1][slot] >= 2 }
         /// The share of pages that have their number in `slot`; both sides count, the number's own side more.
         func share(_ slot: Int, value: Int32) -> Float {
             let side = Int(value & 1), other = 1 - side
@@ -635,7 +633,7 @@ nonisolated extension PageNumberFinder {
         }
     }
 
-    private static func resolve(_ run: Run, pages: [ScannedPage], candidates: [Candidate], firstCandidate: [Int], prefixes: [String: Int32], claimed: inout [Bool], into result: inout Result) {
+    private static func resolve(_ run: Run, pages: [ScannedPage], candidates: [Candidate], firstCandidate: [Int], claimed: inout [Bool], into result: inout Result) {
         let step = run.key.step, series = run.key.series
 
         func matching(_ page: Int32, _ value: Int32) -> [Candidate] {
@@ -659,7 +657,6 @@ nonisolated extension PageNumberFinder {
         let isSpread = bothOnOnePage * 5 >= run.pages.count * 2
 
         let first = Int(run.pages.first!), last = Int(run.pages.last!)
-        var matched = 0
         // A little past both ends as well: the first and last pages of a run are the ones whose number was misread, or they would have been in it.
         var low = first, high = last
         while low > 0, first - low < 3, !claimed[low - 1] { low -= 1 }
@@ -685,41 +682,48 @@ nonisolated extension PageNumberFinder {
                     }
                     .sorted { ($0.share, $0.candidate.weight) > ($1.share, $1.candidate.weight) }
                 guard let best = options.first else { continue }
+                var number = found(best.candidate, on: pages[page], value: Int(value))
+                number.isCertain = isCertain(best.candidate.slot, slots: slots)
+                guard Self.add(number, to: &result.numbers[page]) else { continue }
                 foundAny = true
                 claimed[page] = true
-                result.numbers[page].append(found(best.candidate, on: pages[page], value: Int(value)))
                 // Printed twice — at the top and again at the bottom — when that is what this numbering does. Never in the middle of a line: a text that mentions the page's own number, page after page, is still a text.
                 if let again = options.dropFirst().first(where: { $0.candidate.zone != best.candidate.zone && $0.candidate.line != best.candidate.line && $0.candidate.form != .inner && $0.share >= 0.3 }) {
-                    result.numbers[page].append(found(again.candidate, on: pages[page], value: Int(value)))
+                    _ = Self.add(found(again.candidate, on: pages[page], value: Int(value)), to: &result.numbers[page])
                 }
             }
             if series < 3, !foundAny || (isSpread && result.numbers[page].count < values.count) {
                 for value in values where !result.numbers[page].contains(where: { $0.value == Int(value) }) {
-                    guard let misread = misreadNumber(value, series: series, on: page, pages: pages, slots: slots) else { continue }
+                    guard let misread = misreadNumber(value, of: run, on: page, pages: pages, slots: slots), Self.add(misread, to: &result.numbers[page]) else { continue }
                     foundAny = true
                     claimed[page] = true
-                    result.numbers[page].append(misread)
                     if !isSpread { break }
                 }
             }
-            if foundAny { matched += 1 }
             if (first...last).contains(page) || foundAny { result.expected[page] = isSpread ? values.map(Int.init) : values.first.map { [Int($0)] } ?? [] }
         }
+    }
 
-        let style: FoundNumbering.Style = switch series {
-        case 0: .arabic
-        case 1: .lowercaseRoman
-        case 2: .uppercaseRoman
-        default: .prefixed(prefixes.first { $0.value == series }?.key ?? "")
+    /// Puts a number to those of its page, unless its place is taken: the pages of one run can lie among those of another, and the two numbers of a spread be read from the same digits. What says its number goes before what was misread.
+    private static func add(_ number: FoundPageNumber, to numbers: inout [FoundPageNumber]) -> Bool {
+        if let taken = numbers.firstIndex(where: { $0.range.overlaps(number.range) }) {
+            guard numbers[taken].isMisread, !number.isMisread else { return false }
+            numbers.remove(at: taken)
         }
-        result.numberings.append(FoundNumbering(style: style, pages: min(pages[first].pageNumber, pages[last].pageNumber)...max(pages[first].pageNumber, pages[last].pageNumber), matched: matched, isSpread: isSpread))
+        numbers.append(number)
+        return true
+    }
+
+    /// Whether a number that agrees with the count is certain where it stands. One in a place the numbering never uses otherwise may agree by chance: the "1" over chapter 1, on page 1 of a book numbered at the foot, or a table's row "7 1,250" at the end of page 7. (Alone at the foot it is certain anyway: that is where the first page of a chapter or an article has its number when the others have it at the top.)
+    private static func isCertain(_ slot: Int, slots: Slots) -> Bool {
+        slot == Int(Zone.bottom.rawValue) * 4 + Int(Form.alone.rawValue) || slots.isUsual(slot)
     }
 
     // MARK: Misread numbers
 
     /// The number a page should carry, found as something that *looks* like it: "1O3", "l2", "7°", "1 6" — or one digit off ("108" where 103 belongs).
-    private static func misreadNumber(_ value: Int32, series: Int32, on index: Int, pages: [ScannedPage], slots: Slots) -> FoundPageNumber? {
-        let page = pages[index]
+    private static func misreadNumber(_ value: Int32, of run: Run, on index: Int, pages: [ScannedPage], slots: Slots) -> FoundPageNumber? {
+        let page = pages[index], series = run.key.series
         let expected = series == 0 ? String(value) : (series == 1 ? PageNumbering.romanNumeral(Int(value)).lowercased() : PageNumbering.romanNumeral(Int(value)))
         let expectedDigits = Array(expected.utf16)
         let count = page.lines.count
@@ -742,7 +746,9 @@ nonisolated extension PageNumberFinder {
                 let score = closeness + share - 0.05 * Float(rank)
                 guard best == nil || score > best!.score else { return }
                 let whole = form == .alone
-                best = (FoundPageNumber(line: lineIndex, range: whole ? line.range : range, value: Int(value), isWholeLine: whole, isMisread: true), score)
+                // At the top, a number that is a digit off or a digit short is often a chapter's: 19 on page 190, 21 on page 211.
+                let isCertain = isCertain(slot, slots: slots) && (closeness >= 0.8 || zone == .bottom)
+                best = (FoundPageNumber(line: lineIndex, range: whole ? line.range : range, value: Int(value), isWholeLine: whole, isMisread: true, isCertain: isCertain), score)
             }
 
             // One piece, or two neighbors that a space came between ("1 6").
@@ -752,10 +758,12 @@ nonisolated extension PageNumberFinder {
                     let range = pieces[start].lowerBound..<pieces[start + width - 1].upperBound
                     guard let closeness = likeness(of: range, on: page, to: expectedDigits, isArabic: series == 0) else { continue }
                     let form: Form = pieces.count == width ? .alone : (start == 0 ? .leading : .trailing)
+                    // "II" at the top of page 11 looks like the number, and is the chapter's. (At the foot no chapter has its number.)
+                    if series == 0, zone == .top, isCapitalNumeral(range, on: page) { continue }
                     // One wrong digit is a different number unless the page is known to print its number right there — and a number that its neighbors carry too belongs to the header ("CHAPTER 22" on page 23).
                     if closeness < 0.8 {
                         guard slots.share(Int(zone.rawValue) * 4 + Int(form.rawValue), value: value) >= 0.25,
-                              !repeats(range, line: lineIndex, on: index, pages: pages) else { continue }
+                              !repeats(range, atTop: zone == .top, on: index, pages: pages, run: run) else { continue }
                     }
                     consider(range, form: form, closeness: closeness)
                 }
@@ -778,13 +786,22 @@ nonisolated extension PageNumberFinder {
         return result
     }
 
-    /// Whether the same characters stand in the same line of a neighboring page.
-    private static func repeats(_ range: Range<Int>, line: Int, on index: Int, pages: [ScannedPage]) -> Bool {
+    /// Whether a piece is a Roman numeral in capitals, whatever punctuation is around it, without a digit in it.
+    private static func isCapitalNumeral(_ range: Range<Int>, on page: ScannedPage) -> Bool {
+        guard let word = page.word(from: range.lowerBound, limit: range.upperBound), word.digits == 0, word.end == range.upperBound else { return false }
+        let text = page.string(word.core)
+        return text.utf8.allSatisfy { $0 & 0x20 == 0 } && PageNumbering.value(ofRomanNumeral: text) != nil
+    }
+
+    /// Whether the same characters stand at the same edge of a neighboring page, and are not that page's own number: a 105 read as 106 comes right before 106.
+    private static func repeats(_ range: Range<Int>, atTop: Bool, on index: Int, pages: [ScannedPage], run: Run) -> Bool {
         let text = pages[index].units[range]
         for other in [index - 2, index - 1, index + 1, index + 2] where pages.indices.contains(other) {
-            for candidate in pages[other].lines where candidate.length <= longestHeadLine {
+            let own = run.key.step.values(offset: run.key.offset, page: Int32(other)).map { Array(String($0).utf16) }
+            if own.contains(where: { $0.elementsEqual(text) }) { continue }
+            let lines = pages[other].lines
+            for candidate in atTop ? lines.prefix(edgeDepth) : lines.suffix(edgeDepth) where candidate.length <= longestHeadLine {
                 if pieces(of: candidate, on: pages[other]).contains(where: { pages[other].units[$0] == text }) { return true }
-                if candidate.start > 400 { break }
             }
         }
         return false
@@ -864,7 +881,19 @@ nonisolated extension PageNumberFinder {
     // MARK: Beside a header
 
     /// The page number next to a header that turned out to be stuck to the page's text ("THE WIND IN THE WILLOWS 43 to be resting…"): it stands at neither end of a line, so nothing looked at it. Only the number the page should have counts.
+    ///
+    /// And a number that was in doubt because of where it stands (`isCertain`) isn't any more when a header is beside it: Vision reads one page's header in three lines and the next one's in one. A number with something else beside it has to be on the header's own line, and that no chapter's ("CHAPTER 19").
     static func addNumbers(besides heads: [[FoundHead]], on pages: [ScannedPage], to result: inout Result) {
+        for index in pages.indices where !heads[index].isEmpty {
+            for position in result.numbers[index].indices where !result.numbers[index][position].isCertain && !result.expected[index].isEmpty {
+                let number = result.numbers[index][position]
+                result.numbers[index][position].isCertain = heads[index].contains { head in
+                    guard head.evidence != .placed, abs(head.line - number.line) <= (number.isWholeLine ? 1 : 0) else { return false }
+                    let words = pages[index].words(in: head.range, maximum: 3)
+                    return words.count > 2 || !words.contains { isCounterWord($0, on: pages[index]) }
+                }
+            }
+        }
         for index in pages.indices where !heads[index].isEmpty && !result.expected[index].isEmpty {
             let page = pages[index]
             for value in result.expected[index] where !result.numbers[index].contains(where: { $0.value == value }) {
@@ -921,13 +950,14 @@ nonisolated extension PageNumberFinder {
     // MARK: Without a sequence
 
     /// Numbers that nothing confirms: a single page, or pages picked from all over a book (12, 45, 78). A number alone on the outermost line counts when it is written as page numbers are ("Page 42", "- 42 -"), when there is next to nothing else to compare with, or when most pages have one in the same place and they go up.
-    private static func findUnsequenced(pages: [ScannedPage], candidates: [Candidate], firstCandidate: [Int], into result: inout Result) {
+    private static func findUnsequenced(pages: [ScannedPage], candidates: [Candidate], into result: inout Result) {
         guard !pages.isEmpty else { return }
-        var bySlot: [Int: [Candidate]] = [:]
+        var foot: [Candidate] = [], top: [Candidate] = []
         for candidate in candidates where !candidate.isOther && candidate.form == .alone && candidate.rank <= 1 && candidate.zone != .interior && candidate.series != 2 {
-            bySlot[candidate.zone == .top ? 0 : 1, default: []].append(candidate)
+            if candidate.zone == .top { top.append(candidate) } else { foot.append(candidate) }
         }
-        for slot in bySlot.values.sorted(by: { $0.count > $1.count }) {
+        // The edge that has more of them first; with as many at both, the foot: what stands at the top may be a chapter's.
+        for slot in top.count > foot.count ? [top, foot] : [foot, top] {
             // One per page, the outermost.
             var perPage: [Candidate] = []
             for candidate in slot.sorted(by: { ($0.page, $0.rank) < ($1.page, $1.rank) }) where perPage.last?.page != candidate.page { perPage.append(candidate) }

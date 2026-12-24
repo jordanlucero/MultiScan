@@ -18,7 +18,9 @@
 //
 //  ## Attachments in the output
 //  - Capture references → a real image attachment (JPEG bytes, bounds scaled to ≤ 400 pt wide) when `includeCaptures`; otherwise an `[Illustration]` note. Drafts additionally get an inline `[Draft — rescan page N]` marker and a list at the end when `includeDraftReminders`.
-//  - Table references → native `NSTextTable` paragraphs on macOS (`TextTableRendering`), tab-separated text on iOS/iPadOS, which has no text tables.
+//  - Table references → native `NSTextTable` paragraphs on macOS (`TextTableRendering`), tab-separated text on iOS/iPadOS, which has no text tables. In the plain text a table is tab-separated on every system (`RichText.plainText(of:)`).
+//
+//  A table has to start a paragraph. Pages that flow into each other are joined with a space, and with that in front of it the first cell became the end of the previous page's last sentence and was missing from the table; beside a table the pages are therefore joined with a line break.
 //
 
 import SwiftUI
@@ -58,7 +60,6 @@ nonisolated enum TextExporter {
         /// Encoded image bytes (HEIC as stored); nil when `includeCaptures` is off or the asset hasn't synced.
         let imageData: Data?
         let isDraft: Bool
-        let caption: String?
         let reminder: String
     }
 
@@ -71,6 +72,8 @@ nonisolated enum TextExporter {
         /// Pre-computed statistics when coming from the cache; computed after decode otherwise.
         let wordCount: Int?
         let charCount: Int?
+        /// The page's words without formatting, for when `textData` is missing or can't be decoded.
+        var plainText: String = ""
         /// Chapter title when this page begins one.
         var sectionTitle: String? = nil
         /// Printed page label ("iv", "17") when the project has printed numbering configured.
@@ -78,6 +81,11 @@ nonisolated enum TextExporter {
         /// What the page is called in a separator — the same label the sidebar shows, at full length (`PageDisplayLabel.full`): "Page 7 of 180", "Page vii", "Import Page 7 of 180". `nil` (snapshots built without a project) falls back to "Page N of M".
         var displayLabel: String? = nil
         var captures: [CaptureSnapshot] = []
+
+        /// The page's text. Decodes on every call.
+        func decodedText() -> NSAttributedString {
+            RichTextArchiver.text(from: textData, orPlainText: plainText)
+        }
     }
 
     // MARK: - Export
@@ -126,8 +134,9 @@ nonisolated enum TextExporter {
             let names = uniqueNames(inputs.map(\.name))
             var results: [TextExportResult] = []
             for (input, name) in zip(inputs, names) {
-                guard let built = combinedText(from: input.snapshots, options: options) else { return [] }
-                results.append(result(from: built, pageCount: input.snapshots.count, documentName: name))
+                guard let built = combinedText(from: input.snapshots, options: options),
+                      let result = result(from: built, pageCount: input.snapshots.count, documentName: name) else { return [] }
+                results.append(result)
             }
             return results
         }
@@ -149,7 +158,7 @@ nonisolated enum TextExporter {
             all.hasImages = all.hasImages || built.hasImages
         }
         let pageCount = inputs.reduce(0) { $0 + $1.snapshots.count }
-        return [result(from: all, pageCount: pageCount, documentName: combinedName(of: inputs.map(\.name)))]
+        return result(from: all, pageCount: pageCount, documentName: combinedName(of: inputs.map(\.name))).map { [$0] } ?? []
     }
 
     /// What a text of several projects is called: "Ledger and Receipts", "Ledger and 3 more".
@@ -179,71 +188,72 @@ nonisolated enum TextExporter {
     /// Per-page inputs, from the export cache when it is fresh (one read) and from the pages otherwise (N reads). Chapter/printed-number/capture metadata always comes from the models (stored columns; capture images read only when requested).
     /// - Parameter pageIDs: when given, only these pages (still in page order).
     static func snapshots(for document: Document, options: ExportOptions = .simple(separatePages: false), only pageIDs: Set<PersistentIdentifier>? = nil) -> [PageSnapshot] {
-        // By page number from here on: that is what a cache entry knows of its page.
-        let wanted = pageIDs.map { ids in Set(document.unwrappedPages.lazy.filter { ids.contains($0.persistentModelID) }.map(\.pageNumber)) }
-        func isWanted(_ pageNumber: Int) -> Bool { wanted?.contains(pageNumber) ?? true }
-
-        let pages = document.sortedPages
-        let pagesByNumber = Dictionary(pages.map { ($0.pageNumber, $0) }, uniquingKeysWith: { first, _ in first })
+        // The project's pages and illustrations as they are in the store: one that another device has deleted is still in this object's list, and what it holds can't be read any more.
+        let pages = document.pagesInStore().inPageOrder().filter { pageIDs?.contains($0.persistentModelID) ?? true }
         // The numbering plan is resolved once for the whole export. (Asking each page for its own label resolves the plan — and sorts the project's pages — once per page.)
         let labels = document.pageLabels()
 
-        func decorate(_ snapshot: PageSnapshot) -> PageSnapshot {
+        func decorate(_ snapshot: PageSnapshot, from page: Page) -> PageSnapshot {
             var result = snapshot
-            guard let page = pagesByNumber[snapshot.pageNumber] else { return result }
             let label = labels[page.pageNumber]
             result.sectionTitle = page.sectionTitle
             result.printedLabel = label.printedLabel
             result.displayLabel = label.full
-            result.captures = page.unwrappedCaptures.compactMap { capture in
-                guard let id = capture.uuid else { return nil }
-                return CaptureSnapshot(
-                    id: id,
-                    imageData: options.includeCaptures ? capture.imageData : nil,
-                    isDraft: capture.isDraft,
-                    caption: capture.caption,
-                    reminder: PageCapture.reminderDescription(pageNumber: page.pageNumber, printedLabel: label.printedLabel)
-                )
-            }
+            result.captures = captures(of: page, withImages: options.includeCaptures, reminder: PageCapture.reminderDescription(for: label))
             return result
         }
 
         if let data = document.textExportCache,
            let cache = TextExportCacheService.decodeCache(from: data),
            TextExportCacheService.isFresh(cache, against: TextExportCacheService.fingerprints(of: document)) {
-            return cache.pages
-                .filter { isWanted($0.pageNumber) }
-                .sorted { $0.pageNumber < $1.pageNumber }
-                .map {
+            // An entry knows its page by the number, and in a fresh cache each number is there once.
+            let entries = Dictionary(cache.pages.map { ($0.pageNumber, $0) }, uniquingKeysWith: { first, _ in first })
+            return pages.compactMap { page in
+                entries[page.pageNumber].map {
                     decorate(PageSnapshot(
                         pageNumber: $0.pageNumber,
                         fileName: $0.fileName,
                         textData: $0.rtfData,
                         wordCount: $0.wordCount,
-                        charCount: $0.charCount
-                    ))
+                        charCount: $0.charCount,
+                        plainText: $0.plainText
+                    ), from: page)
                 }
+            }
         }
-        // Fallback path: raw Data only — decode happens off-main.
-        return pages.filter { isWanted($0.pageNumber) }.map {
+        // Fallback path: raw Data only — decode happens off-main. Each page by itself: two can have the same number here, and both are exported.
+        return pages.map {
             decorate(PageSnapshot(
                 pageNumber: $0.pageNumber,
                 fileName: $0.originalFileName,
                 textData: $0.richTextData,
                 wordCount: nil,
-                charCount: nil
-            ))
+                charCount: nil,
+                plainText: $0.plainText
+            ), from: $0)
+        }
+    }
+
+    /// A page's illustrations that are still in the store. Each is asked about by itself: a page with a change that isn't saved yet goes on listing one that another device has deleted, and remembers the old picture of one that was captured again, however often the page is looked up. Reading either ends the app (ModelLiveness.swift).
+    /// - Parameter reminder: for the list at the end of a whole export.
+    static func captures(of page: Page, withImages: Bool = true, reminder: String = "") -> [CaptureSnapshot] {
+        page.unwrappedCaptures.compactMap { capture in
+            guard capture.existsInStore else { return nil }
+            if withImages { capture.refetch() }
+            guard let id = capture.uuid else { return nil }
+            return CaptureSnapshot(id: id, imageData: withImages ? capture.imageData : nil, isDraft: capture.isDraft, reminder: reminder)
         }
     }
 
     /// One page's text ready to leave the app (share, copy): capture references become real images, tables become native tables (macOS) or tab text. Main actor — reads the page's captures.
+    ///
+    /// The page may have been on screen for a while, so it is looked up again first: another device can have deleted it or its illustrations, or captured one again, and what the objects here remember of them can't be read any more. Of a page that is gone, only `liveText` is left.
     @MainActor
     static func exportableText(for page: Page, liveText: NSAttributedString? = nil, options: ExportOptions = ExportSettings.currentOptions) -> NSAttributedString {
-        let text = liveText ?? page.attributedText
-        let captures = page.unwrappedCaptures.compactMap { capture -> CaptureSnapshot? in
-            guard let id = capture.uuid else { return nil }
-            return CaptureSnapshot(id: id, imageData: capture.imageData, isDraft: capture.isDraft, caption: capture.caption, reminder: capture.reminderDescription)
-        }
+        let exists = page.existsInStore
+        if exists { page.refetch() }
+        let text = liveText ?? (exists ? page.attributedText : NSAttributedString())
+        let captures = exists ? captures(of: page) : []
         var hasImages = false
         return resolveAttachments(in: text, captures: captures, options: options, baseFont: PageTextStyle.storageFont, hasImages: &hasImages)
     }
@@ -253,7 +263,7 @@ nonisolated enum TextExporter {
     @concurrent
     static func buildResult(from snapshots: [PageSnapshot], options: ExportOptions, documentName: String = "") async -> TextExportResult {
         guard let built = combinedText(from: snapshots, options: options) else { return .empty }
-        return result(from: built, pageCount: snapshots.count, documentName: documentName)
+        return result(from: built, pageCount: snapshots.count, documentName: documentName) ?? .empty
     }
 
     /// A text as it is being put together. A class only so that it can be built up in place; it never leaves the task that made it.
@@ -263,14 +273,15 @@ nonisolated enum TextExporter {
         var hasImages = false
     }
 
-    /// Encodes a finished text for sharing.
-    private static func result(from built: Built, pageCount: Int, documentName: String) -> TextExportResult {
+    /// Encodes a finished text for sharing. `nil` when the task has been cancelled: this is the longest step, and nobody is waiting for it then.
+    private static func result(from built: Built, pageCount: Int, documentName: String) -> TextExportResult? {
+        guard !Task.isCancelled else { return nil }
         let attributedText = NSAttributedString(attributedString: built.text)
         return TextExportResult(
             attributedText: attributedText,
             rtfData: RichTextArchiver.rtfData(from: attributedText),
             rtfdData: built.hasImages ? RichTextArchiver.rtfdData(from: attributedText) : nil,
-            plainText: InlineAttachments.searchablePlainText(of: attributedText),
+            plainText: RichText.plainText(of: attributedText),
             draftReminders: built.draftReminders,
             documentName: documentName,
             pageCount: pageCount
@@ -286,40 +297,49 @@ nonisolated enum TextExporter {
         let totalPages = snapshots.count
         var draftReminders: [String] = []
         var hasImages = false
+        var previousEndsWithTable = false
 
         for (index, snapshot) in snapshots.enumerated() {
-            if index > 0 && index % 50 == 0 && Task.isCancelled {
-                return nil
-            }
+            if Task.isCancelled { return nil }
 
-            let decoded = RichTextArchiver.attributedString(from: snapshot.textData)
+            let decoded = snapshot.decodedText()
             let pageText = resolveAttachments(in: decoded, captures: snapshot.captures, options: options, baseFont: baseFont, hasImages: &hasImages)
+            let startsWithTable = InlineAttachments.tableAttachment(at: 0, in: decoded) != nil
+            // A chapter heading comes between the pages, on a paragraph of its own.
+            let heading = options.includeChapterHeadings ? snapshot.sectionTitle.flatMap { $0.isEmpty ? nil : $0 } : nil
 
             if index > 0 || options.createVisualSeparation {
-                let separator = separatorString(
+                // The page's own words, counted as the cache counts them: not the notes written in place of illustrations.
+                let counted = InlineAttachments.searchablePlainText(of: decoded)
+                var separator = separatorString(
                     pageNumber: snapshot.pageNumber,
                     pageLabel: snapshot.displayLabel,
                     fileName: snapshot.fileName,
-                    wordCount: snapshot.wordCount ?? TextStatistics.wordCount(of: pageText.string),
-                    charCount: snapshot.charCount ?? TextStatistics.characterCount(of: pageText.string),
+                    wordCount: snapshot.wordCount ?? TextStatistics.wordCount(of: counted),
+                    charCount: snapshot.charCount ?? TextStatistics.characterCount(of: counted),
                     totalPages: totalPages,
                     isFirstPage: index == 0,
                     options: options
                 )
+                if !options.createVisualSeparation, heading == nil, startsWithTable || previousEndsWithTable {
+                    separator = combined.length == 0 || combined.mutableString.hasSuffix("\n") ? "" : "\n"
+                }
                 if !separator.isEmpty {
                     combined.append(NSAttributedString(string: separator, attributes: separatorAttributes))
                 }
             }
 
             // Chapter heading on its own paragraph before the page's text.
-            if options.includeChapterHeadings, let title = snapshot.sectionTitle, !title.isEmpty {
+            if let heading {
                 if combined.length > 0, !combined.string.hasSuffix("\n") {
                     combined.append(NSAttributedString(string: options.createVisualSeparation ? "\n" : "\n\n", attributes: separatorAttributes))
                 }
-                combined.append(NSAttributedString(string: title + "\n", attributes: [.font: PageTextStyle.headingFont(level: 2, base: baseFont)]))
+                combined.append(NSAttributedString(string: heading + "\n", attributes: [.font: PageTextStyle.headingFont(level: 2, base: baseFont)]))
             }
 
             combined.append(pageText)
+            // (A page without text leaves things as they are.)
+            if decoded.length > 0 { previousEndsWithTable = InlineAttachments.tableAttachment(at: decoded.length - 1, in: decoded) != nil }
 
             if options.includeDraftReminders {
                 draftReminders.append(contentsOf: snapshot.captures.filter(\.isDraft).map(\.reminder))
@@ -343,26 +363,31 @@ nonisolated enum TextExporter {
         return built
     }
 
-    /// Swaps MultiScan's reference attachments for export-friendly content: real images (or notes) for captures, tab-separated text for tables.
-    /// - Parameter keepingCaptureReferences: leave capture references as they are — for text that stays *inside* the app (the Digest), where the editor's attachment views draw the illustration. Tables are still resolved.
+    /// Swaps MultiScan's reference attachments for export-friendly content: real images (or notes) for captures; for tables, native ones on the Mac and tab-separated text on iOS.
+    /// - Parameter keepingReferences: leave the references to illustrations and tables as they are — for text that stays *inside* the app (the Digest), where the editor's attachment views draw them.
     static func resolveAttachments(
         in text: NSAttributedString,
         captures: [CaptureSnapshot],
         options: ExportOptions,
         baseFont: PlatformFont,
         hasImages: inout Bool,
-        keepingCaptureReferences: Bool = false
+        keepingReferences: Bool = false
     ) -> NSAttributedString {
         guard RichTextArchiver.containsAttachments(text) else { return text }
         let capturesByID = Dictionary(captures.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        #if os(macOS)
+        // Real tables on the Mac (RTF carries NSTextTable; Pages/Word/TextEdit import them).
+        let result = NSMutableAttributedString(attributedString: keepingReferences ? text : TextTableRendering.expandingTableAttachments(in: text, font: baseFont))
+        #else
         let result = NSMutableAttributedString(attributedString: text)
+        #endif
         var replacements: [(NSRange, NSAttributedString)] = []
         let noteAttributes: [NSAttributedString.Key: Any] = [.font: baseFont.applyingTraits(bold: false, italic: true)]
 
         InlineAttachments.enumerateAttachments(in: result) { attachment, range in
             switch InlineAttachments.kind(of: attachment) {
             case .capture(let id):
-                if keepingCaptureReferences { return }
+                if keepingReferences { return }
                 let capture = capturesByID[id]
                 let piece = NSMutableAttributedString()
                 if options.includeCaptures, let data = capture?.imageData, let image = imageAttachment(from: data) {
@@ -371,20 +396,14 @@ nonisolated enum TextExporter {
                 } else {
                     piece.append(NSAttributedString(string: String(localized: "[Illustration]", comment: "Placeholder written into exported text where an artwork capture sits"), attributes: noteAttributes))
                 }
-                if let caption = capture?.caption, !caption.isEmpty {
-                    piece.append(NSAttributedString(string: "\n" + caption, attributes: noteAttributes))
-                }
                 if options.includeDraftReminders, capture?.isDraft == true {
                     piece.append(NSAttributedString(string: " " + String(localized: "[Draft — rescan this illustration]", comment: "Inline marker next to a draft capture in exported text"), attributes: noteAttributes))
                 }
                 replacements.append((range, piece))
             case .table(let table):
-                #if os(macOS)
-                // Real tables on the Mac (RTF carries NSTextTable; Pages/Word/TextEdit import them).
-                replacements.append((range, TextTableRendering.attributedString(for: table, font: baseFont)))
-                #else
+                // (None are left on the Mac.)
+                if keepingReferences { return }
                 replacements.append((range, NSAttributedString(string: "\n" + table.tabSeparatedText + "\n", attributes: [.font: baseFont])))
-                #endif
             case .image:
                 hasImages = true // keep as-is
             case .unknown:
@@ -432,7 +451,7 @@ nonisolated enum TextExporter {
 
         if options.includePageNumber {
             // The label the page goes by in the app: its printed number where the project has numbering ("Page vii"), its place in the import where it has none.
-            components.append(pageLabel ?? String(localized: "Page \(pageNumber) of \(totalPages)", comment: "Page number indicator in export separator"))
+            components.append(pageLabel ?? PageDisplayLabel.plain(number: pageNumber, total: totalPages).full)
         }
 
         if options.includeFilename, let filename = fileName {

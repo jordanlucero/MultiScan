@@ -33,6 +33,8 @@ final class SharedImportCoordinator {
     /// Starts listening for the share extension and imports anything already waiting. Called once the store is known to be usable (from `ContentView`), never from the recovery screen.
     func start() {
         guard !AppModelContainer.isHostingTestsOrCanvas else { return }
+        // The pass at launch asks the same (`performPostLoadMaintenance`), but may not have come to it yet, and a batch can be waiting.
+        guard AppModelContainer.checkForNewerData() else { return }
         if !hasStarted {
             hasStarted = true
 
@@ -50,7 +52,8 @@ final class SharedImportCoordinator {
     }
 
     func drain() {
-        guard !AppModelContainer.isHostingTestsOrCanvas else { return }
+        // The store can become off limits while the app is running, when data from a newer version arrives. The extension's notification still gets here then, behind the recovery screen. What was shared stays in the inbox until the app has been updated.
+        guard !AppModelContainer.isHostingTestsOrCanvas, AppModelContainer.isStoreUsable else { return }
         let found = SharedImportInbox.pendingBatches().filter { !queuedBatchIDs.contains($0.id) }
         guard !found.isEmpty else { return }
         queuedBatchIDs.formUnion(found.map(\.id))
@@ -87,6 +90,20 @@ final class SharedImportCoordinator {
         return String(localized: "MultiScan will use this model to read \(list) and the other items you shared.", comment: "Choose a Model sheet, share-sheet import; the placeholder is one or more project names in quotation marks, and there are also projects without a name")
     }
 
+    /// What to tell the user about things that were shared and that the extension had to leave out: the same alerts as for files dropped on Home. The files of a kind MultiScan can't read are named together, in one alert.
+    nonisolated static func failures(for omissions: [SharedImportInbox.Omission]) -> [ProjectImportPipeline.ImportFailure] {
+        var failures: [ProjectImportPipeline.ImportFailure] = []
+        if let notice = ProjectImportPipeline.unsupportedFilesNotice(for: omissions.filter { $0.reason == nil }.map(\.name)) {
+            // `isPartial` makes its first part the alert's title as it is, which here is the notice's own.
+            failures.append(ProjectImportPipeline.ImportFailure(fileName: notice.title, message: notice.message, isPartial: true))
+        }
+        for omission in omissions {
+            guard let reason = omission.reason else { continue }
+            failures.append(ProjectImportPipeline.ImportFailure(fileName: omission.name, message: reason))
+        }
+        return failures
+    }
+
     private func importBatch(_ pending: SharedImportInbox.Batch, engine: EngineChoice) async {
         let pipeline = ProjectImportPipeline.shared
         var pageCount = 0
@@ -94,7 +111,8 @@ final class SharedImportCoordinator {
         do {
             // The batch is claimed and read when the project's turn in the import queue comes, not before. Claimed and read up front, a batch that then waited behind a long import was already gone from the inbox, had no project yet and no journal entry — quitting the app in that time lost what was shared without a word. Waiting, it is simply still in the inbox at the next launch (and is asked about again then: an answer isn't kept across a quit).
             try await pipeline.importQueuedProject(placeholderName: pending.name, engine: engine) {
-                guard let batch = SharedImportInbox.claim(pending) else { return nil }
+                // Asked again: the project may have waited in the queue for a long time.
+                guard AppModelContainer.isStoreUsable, let batch = SharedImportInbox.claim(pending) else { return nil }
                 // The scans are in hand when `prepare` returns: the batch has done its job. Left claimed until the last page was read, a quit in the middle of reading looked like "the import took the app down" at the next launch — an alert saying the import failed, about a project whose import the journal was resuming. A batch still claimed at launch only ever means the app died *preparing* it, which is what the alert is for. (Removing the files doesn't disturb scans read from them: see ImportScratch.swift.)
                 defer { SharedImportInbox.remove(batch) }
 
@@ -106,9 +124,10 @@ final class SharedImportCoordinator {
                         AccessibilityNotification.Announcement(String(localized: "Processing \(estimatedPageCount) pages. This will take a few moments.")).post()
                     }
                 }
-                pipeline.report(prepared.failures)
+                let failures = Self.failures(for: batch.omissions) + prepared.failures
+                pipeline.report(failures)
                 // Nothing usable, and the reason has been given above.
-                if prepared.images.isEmpty, !prepared.failures.isEmpty { return nil }
+                if prepared.images.isEmpty, !failures.isEmpty { return nil }
 
                 pageCount = prepared.images.count
                 let chosenName = batch.name ?? prepared.suggestedName

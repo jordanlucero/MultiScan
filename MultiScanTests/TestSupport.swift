@@ -6,7 +6,7 @@
 //
 //  Tests that touch `UserDefaults.standard` are `.serialized` and put back what they change; preference objects get a suite of their own (`Fixtures.defaults(_:)`).
 //
-//  Tests that recognize text say with what: `configuration: .default`, or `EngineChoice(configuration: .default)`. The default argument is this Mac's own OCR Engine setting, which is Apple Intelligence wherever that is available.
+//  Tests that recognize text say with what: `configuration: .default`, or `EngineChoice(configuration: .default)`. The default argument is the OCR Engine setting. Under test the settings start out untouched and are kept in a suite of their own (`OCREngineSettings.shared`), and an untouched setting is Apple Intelligence wherever that is available.
 //
 
 import Foundation
@@ -136,11 +136,36 @@ enum Fixtures {
         return document
     }
 
-    /// A throwaway UserDefaults suite, cleared before use.
+    /// How many suites `defaults(_:)` has given out under each name in this run.
+    private static var suiteCounts: [String: Int] = [:]
+
+    /// An empty UserDefaults suite of the caller's own. `name` only says what it is for: every call gets another suite, also under the same name, because tests run in parallel.
+    ///
+    /// Don't put anything random in the name. Every suite leaves a file in the app's container, and emptying the suite doesn't delete it. The numbers start over with each run, so the next one clears the same suites and uses them again.
     static func defaults(_ name: String) -> UserDefaults {
-        let suite = "co.jservices.MultiScanTests.\(name)"
+        let number = suiteCounts[name, default: 0] + 1
+        suiteCounts[name] = number
+        let suite = "co.jservices.MultiScanTests.\(name)-\(number)"
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
         return defaults
+    }
+}
+
+// MARK: - Importing pictures made in memory
+
+extension ProjectImportPipeline {
+    /// A new project from `images`, by way of the entry point shortcuts and shared items use.
+    @discardableResult
+    func createProject(named name: String, images: [(data: Data, fileName: String)], engine: EngineChoice, onPageProgress: ((Double) -> Void)? = nil) async throws -> UUID {
+        let uuid = try await importQueuedProject(engine: engine, onPageProgress: onPageProgress) {
+            QueuedInput(name: name, images: images, allowsAutomaticTitle: false)
+        }
+        return try #require(uuid)
+    }
+
+    func addPages(to document: Document, images: [(data: Data, fileName: String)], insertAfter: Int? = nil, engine: EngineChoice) async throws {
+        let anchor = insertAfter.flatMap { number in document.unwrappedPages.first { $0.pageNumber == number } }
+        try await addPages(to: document, insertion: anchor.map { PageInsertion(.after, $0) }, engine: engine) { images }
     }
 }

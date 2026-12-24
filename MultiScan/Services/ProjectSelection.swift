@@ -25,11 +25,18 @@ typealias ProjectSelection = PageSelection
 /// What Home's grid knows about itself for hit-testing: where each card is, in the grid's own coordinate space (`space`), and — on iOS — which keys were down when the last touch began.
 ///
 /// Deliberately not observable: it is written as cards are laid out and read only when a selection rectangle or a drag asks what is under it. Nothing is drawn from it.
+///
+/// **Only cards the grid has laid out now count.** A lazy grid says nothing about a card that has scrolled away, whose last frame is wrong as soon as the number of columns changes: after scrolling down and widening the window, a rectangle also selected projects far up the list, and Delete took them along. Their frames are kept all the same. A card that comes back where it was is the same view with the same frame, and doesn't report it again (macOS 27.4), so a frame thrown away when it left would be missing.
 final class ProjectGridGeometry {
     /// The name of the coordinate space the frames are in: the grid's scrolling content.
     nonisolated static let space = "homeProjectGrid"
 
     private var frames: [PersistentIdentifier: CGRect] = [:]
+    /// The cards the grid has laid out, and those that were when the drag under way began or since.
+    private var present: Set<PersistentIdentifier> = []
+    /// Cards that have scrolled away during the drag under way.
+    private var departed: Set<PersistentIdentifier> = []
+    private var isTracking = false
 
     /// iOS: the modifier keys held as the latest touch went down (a hardware keyboard). Always empty on the Mac, which asks `PageClickModifiers.current` at the click instead.
     var touchModifiers: PageClickModifiers = []
@@ -38,20 +45,47 @@ final class ProjectGridGeometry {
         frames[id] = frame
     }
 
+    func cardAppeared(_ id: PersistentIdentifier) {
+        present.insert(id)
+        departed.remove(id)
+    }
+
+    func cardDisappeared(_ id: PersistentIdentifier) {
+        if isTracking {
+            departed.insert(id)
+        } else {
+            present.remove(id)
+        }
+    }
+
+    /// A rectangle or a drag begins. Until `endTracking()`, a card it has passed still counts when the grid scrolls on under it.
+    func beginTracking() {
+        // One that was called off without saying so.
+        endTracking()
+        isTracking = true
+    }
+
+    func endTracking() {
+        isTracking = false
+        present.subtract(departed)
+        departed = []
+    }
+
     /// Forgets cards that are no longer among `existing` (deleted, combined away).
     func prune(to existing: some Sequence<PersistentIdentifier>) {
         let existing = Set(existing)
         frames = frames.filter { existing.contains($0.key) }
+        present.formIntersection(existing)
     }
 
     /// The projects whose cards `rect` touches.
     func ids(intersecting rect: CGRect) -> Set<PersistentIdentifier> {
-        Set(frames.lazy.filter { $0.value.intersects(rect) }.map(\.key))
+        present.filter { frames[$0]?.intersects(rect) == true }
     }
 
     /// The project whose card is at `point`, if one is.
     func id(at point: CGPoint) -> PersistentIdentifier? {
-        frames.first { $0.value.contains(point) }?.key
+        present.first { frames[$0]?.contains(point) == true }
     }
 }
 

@@ -26,12 +26,20 @@ struct PageSplitterTests {
             return
         }
         #expect(gutter > 0.45 && gutter < 0.55)
-        #expect(first.maxX <= gutter + 0.0001)
-        #expect(second.minX >= gutter - 0.0001)
-        // Buffered crops stay inside the image and include a margin around the text.
-        #expect(first.minX >= 0 && first.minX < 0.06)
-        #expect(second.maxX <= 1 && second.maxX > 0.94)
-        #expect(first.minY < 0.1 && first.minY >= 0)
+        // Cut at the gutter, and nowhere else.
+        #expect(first == NormalizedBox(x: 0, y: 0, width: gutter, height: 1))
+        #expect(second == NormalizedBox(x: gutter, y: 0, width: 1 - gutter, height: 1))
+    }
+
+    @Test func aPictureAboveTheTextStaysOnItsPage() throws {
+        // The right page has a photograph on its upper half — nothing Vision reports — and text below it.
+        let lines = column(x: 0.06, width: 0.38, count: 20) + column(x: 0.56, width: 0.38, count: 9, y: 0.55)
+        guard case .split(let first, let second, let gutter) = PageSplitter.decide(lines: lines, imageAspect: 1.4) else {
+            Issue.record("Expected a split")
+            return
+        }
+        #expect(second.minY == 0 && second.maxY == 1 && second.minX == gutter && second.maxX == 1)
+        #expect(first.minY == 0 && first.maxY == 1)
     }
 
     @Test func singlePageWithFullWidthLinesKeeps() {
@@ -85,8 +93,5 @@ struct PageSplitterTests {
         let box = NormalizedBox(flippingVision: CGRect(x: 0.1, y: 0.8, width: 0.2, height: 0.1))
         #expect(abs(box.y - 0.1) < 0.0001)
         #expect(abs(box.maxY - 0.2) < 0.0001)
-        let pixels = box.pixelRect(in: CGSize(width: 1000, height: 500))
-        #expect(abs(pixels.minX - 100) < 0.01 && abs(pixels.minY - 50) < 0.01)
-        #expect(abs(pixels.width - 200) < 0.01 && abs(pixels.height - 50) < 0.01)
     }
 }

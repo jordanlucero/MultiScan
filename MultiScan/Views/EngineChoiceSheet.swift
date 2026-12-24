@@ -173,7 +173,7 @@ struct EngineChoiceSheet: View {
 extension ProjectImportPipeline.EngineRequest {
     /// What the question says when it is asked because `unresponsive` didn't answer (the sheet's heading).
     func unresponsiveMessage(for unresponsive: OCREngineOption) -> String {
-        String(localized: "\(unresponsive.title) isn't responding. Choose a model for this import:", comment: "Asked when the model chosen for an import doesn't answer at all (its server isn't running)")
+        String(localized: "\(unresponsive.title) isn’t responding. Choose a model for this import:", comment: "Asked when the model chosen for an import doesn't answer at all (its server isn't running)")
     }
 
     /// The option the sheet opens on: the engine Settings would use — for the model server, the model chosen there, or the first of the server's when it no longer has that one. `nil` when that engine isn't among the options.

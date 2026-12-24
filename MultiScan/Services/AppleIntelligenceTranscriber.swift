@@ -9,7 +9,7 @@
 //
 //  Vision still decides two things:
 //  - **A page Vision found no text on is not sent** (`skipsPagesWithoutVisionText`). Shown a blank page, the model answers `[Illustration]` (macOS 27.3), and the blank back of every single-sided sheet would come in as a page of text instead of "No Text".
-//  - **Whether the answer can be the page**: one that is a fraction of the length of Vision's reading is dropped (`isPlausiblyComplete`).
+//  - **Whether the answer can be the page**: one that is a fraction of the length of Vision's reading is dropped (`isPlausiblyComplete`), and on a page with little text, one that has next to nothing in common with it (`isAboutShortPage`).
 //
 //  ## The picture: two ways, one of them on trial
 //  The documented way is one `Attachment` of the scan: "the framework performs the necessary scaling". Measured on macOS 27.3 with AFM 3 Core Advanced, that reads badly — a page of ordinary print came back a quarter wrong, a denser one looped — because of how the framework scales a large image, not because of the model: the same pages prepared by MultiScan came back with 4 words wrong of 270, 6 of 575, 2 of 575 in two columns. (This is the "Mac misreads, iPhone doesn't" these notes used to record with no explanation.)
@@ -21,9 +21,10 @@
 //  - **Loops**: the answer is streamed; `ModelTranscriber.endsInRepetitionLoop` watches its tail and stops a model that is repeating itself where it stands, instead of at the context window minutes later.
 //  - **Runaways**: an answer longer than any page holds (`maximumAnswerBytes`) is stopped too.
 //  - **A cut-off answer** (the Debug answer limit, or the context window) is never stored.
-//  - **Guardrails and refusals**: the session uses `.permissiveContentTransformations` — this is a transformation of the user's own content, which is what that setting is for. In that mode a page the model won't take doesn't throw; the refusal *is* the answer ("Sorry, I can't help with that."). So does a model that stops after a paragraph. Both are far shorter than the page: `incompleteTranscript`. With the default guardrails (a Debug option) a refusal throws and is `declined`.
+//  - **Guardrails and refusals**: the session uses `.permissiveContentTransformations` — this is a transformation of the user's own content, which is what that setting is for. In that mode a page the model won't take doesn't throw; the refusal *is* the answer ("Sorry, I can't help with that."). So does a model that stops after a paragraph. Both are far shorter than an ordinary page: `incompleteTranscript`. A title page or a caption is no longer than a refusal, so there the answer has to share letters with Vision's reading, or it is `declined`. With the default guardrails (a Debug option) a refusal throws and is `declined` too.
 //  - **A language the model doesn't support**: `unsupportedLanguage`.
-//  There is **no check of the words** in this mode: nothing says what the page should have said. (The hybrid below had one.)
+//  - **A cancelled reading**: the framework ends a cancelled stream as if the answer were finished, so `read` asks after the stream whether it was cancelled. Without that, stopping Recognize Text Again could store half an answer, and a page that ran into its deadline didn't count as a failure.
+//  There is **no other check of the words** in this mode: nothing says what the page should have said. (The hybrid below had one.)
 //
 //  ## The hybrid, kept as a fallback — consider removing
 //  The first version gave the model Vision's transcript along with the picture: Vision supplied the words, the model the layout, and `isFaithful` threw away an answer that strayed from Vision's text. It was built because of the misreadings above, before their cause was known, and it inherits every one of Vision's own. It is no longer what runs: `AppleIntelligencePageOptions.usesVisionText` (a Debug option, off) turns it on. Everything that exists only for it is in the extension at the bottom of this file, marked. **To remove: that extension, the option, and the `if let visionText` branches in `read`.**
@@ -34,16 +35,12 @@
 //  ## Runtime options (a Debug feature)
 //  `AppleIntelligenceOptions` (how the request is run) and `AppleIntelligencePageOptions` (the two switches for the code on trial: the picture planner, on; the hybrid, off) — `AppleIntelligenceOptions.swift`. Release builds always read with the standard ones.
 //
-//  `#if canImport(FoundationModels)` guards the model code, like `ProjectTitleSuggester`.
-//
 
 import Foundation
 import CoreGraphics
 import ImageIO
 import os
-#if canImport(FoundationModels)
 import FoundationModels
-#endif
 
 nonisolated struct AppleIntelligenceTranscriber: PageTranscribing {
     /// How the request is run.
@@ -56,12 +53,6 @@ nonisolated struct AppleIntelligenceTranscriber: PageTranscribing {
 
     /// Always: the model answers `[Illustration]` for a blank page, so a page Vision found nothing on stays Vision's blank page.
     var skipsPagesWithoutVisionText: Bool { true }
-
-    /// The system model's context window in tokens, for showing; `nil` where there is no system model.
-    static var contextSize: Int? { AppleIntelligence.contextSize }
-
-    /// Whether the system model can be asked to think before answering.
-    static var supportsReasoning: Bool { AppleIntelligence.supportsReasoning }
 
     /// Whether Apple Intelligence can read pages here, now: the device supports it, it is turned on, its model is on the device, and that model takes images.
     static var isAvailable: Bool { AppleIntelligence.readsImages }
@@ -83,22 +74,17 @@ nonisolated struct AppleIntelligenceTranscriber: PageTranscribing {
 
     // MARK: Transcribing
 
-    func transcribe(_ image: CGImage, orientation: CGImagePropertyOrientation, prompt: String) async throws -> String {
-        try await read(image, orientation: orientation, prompt: prompt, layout: nil).text
-    }
-
-    func transcribe(_ image: CGImage, orientation: CGImagePropertyOrientation, prompt: String, layout: VisionDocumentLayout) async throws -> String {
-        try await read(image, orientation: orientation, prompt: prompt, layout: layout).text
+    func transcribe(_ image: CGImage, prompt: String, layout: VisionDocumentLayout?) async throws -> String {
+        try await read(image, prompt: prompt, layout: layout).text
     }
 
     /// Reads one page. `layout` is what Vision made of the same bitmap; without it the page goes as one picture and nothing is checked against Vision's reading.
-    func read(_ image: CGImage, orientation: CGImagePropertyOrientation, prompt: String, layout: VisionDocumentLayout?) async throws -> Reading {
+    func read(_ image: CGImage, prompt: String, layout: VisionDocumentLayout?) async throws -> Reading {
         let visionTranscript = (layout?.transcript ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         // HYBRID FALLBACK (consider removing): `nil` is the way it works now — the picture alone. With the Debug option on, Vision's text goes along and the answer is held to it.
         let visionText: String? = page.usesVisionText ? visionTranscript : nil
         if let visionText, visionText.isEmpty { throw ModelTranscriptionError.emptyTranscript }
 
-        #if canImport(FoundationModels)
         // Putting a scan's text into another form is a transformation of the user's own content; the default guardrails are for prompts a person types.
         let model = options.makeModel()
         guard case .available = model.availability else { throw ModelTranscriptionError.appleIntelligenceUnavailable }
@@ -114,7 +100,7 @@ nonisolated struct AppleIntelligenceTranscriber: PageTranscribing {
 
         // PICTURE PLANNER (consider removing): with the Debug switch on, the page goes as pictures MultiScan prepares from Vision's layout. `nil` — the switch is off, or the model's tiles couldn't be measured — is the plain way: the scan as it is.
         let pictures = page.plansPictures
-            ? await plannedPictures(of: image, orientation: orientation, layout: layout, model: model, instructions: instructions, visionTranscript: visionTranscript)
+            ? await plannedPictures(of: image, layout: layout, model: model, instructions: instructions, visionTranscript: visionTranscript)
             : nil
         if let pictures, pictures.count > 1 {
             // Last, so the instructions open the same way for every page.
@@ -135,8 +121,8 @@ nonisolated struct AppleIntelligenceTranscriber: PageTranscribing {
                     // PICTURE PLANNER (consider removing).
                     for picture in pictures { Attachment(picture) }
                 } else {
-                    // The scan as it is: Foundation Models scales it, and applies the orientation, before the model sees the pixels.
-                    Attachment(image, orientation: orientation)
+                    // The scan as it is: Foundation Models scales it before the model sees the pixels.
+                    Attachment(image)
                 }
                 if let visionText {
                     // HYBRID FALLBACK (consider removing).
@@ -158,6 +144,8 @@ nonisolated struct AppleIntelligenceTranscriber: PageTranscribing {
                     if ModelTranscriber.endsInRepetitionLoop(answer) { throw ModelTranscriptionError.repeatingOutput }
                 }
             }
+            // A cancelled stream ends here like a finished one, without throwing: `answer` is then whatever had been written.
+            try Task.checkCancellation()
         } catch let error as LanguageModelError {
             switch error {
             case .contextSizeExceeded:
@@ -197,21 +185,68 @@ nonisolated struct AppleIntelligenceTranscriber: PageTranscribing {
             ModelTranscriber.logger.notice("Apple Intelligence: the answer is far shorter than the page and was dropped")
             throw ModelTranscriptionError.incompleteTranscript
         }
+        // The same refusal, on a page too short for its length to give it away.
+        guard Self.isAboutShortPage(text, visionTranscript: visionTranscript) else {
+            ModelTranscriber.logger.notice("Apple Intelligence: the answer has nothing to do with the page and was dropped")
+            throw ModelTranscriptionError.declined
+        }
         reading.text = text
         return reading
-        #else
-        throw ModelTranscriptionError.appleIntelligenceUnavailable
-        #endif
     }
 
     /// Whether `answer` is long enough to be the page Vision read: at least `minimumShare` of its letters and digits. Says nothing about a page with little on it (under `minimumLength` characters) — a title page's answer may honestly be three words.
     ///
     /// Not a check of the words. It catches the two answers that are plainly not the page: a refusal written out as text (permissive guardrails don't throw one), and a page abandoned after a few lines.
-    static func isPlausiblyComplete(_ answer: String, comparedTo visionTranscript: String, minimumShare: Double = 0.4, minimumLength: Int = 200) -> Bool {
-        func length(_ text: String) -> Int { text.count(where: { $0.isLetter || $0.isNumber }) }
-        let expected = length(visionTranscript)
+    static func isPlausiblyComplete(_ answer: String, comparedTo visionTranscript: String, minimumShare: Double = 0.4, minimumLength: Int = shortPageLength) -> Bool {
+        let expected = lengthOfWords(in: visionTranscript)
         guard expected >= minimumLength else { return true }
-        return Double(length(answer)) >= Double(expected) * minimumShare
+        return Double(lengthOfWords(in: answer)) >= Double(expected) * minimumShare
+    }
+
+    /// Below this many letters and digits a page says too little for the length of an answer to mean anything.
+    static let shortPageLength = 200
+
+    /// Whether `answer` can be the *short* page Vision read as `visionTranscript` (under `shortPageLength`; any longer page passes, `isPlausiblyComplete` is about those). It is for the refusal that comes as the answer: "Sorry, I can't help with that." is as long as many a title page.
+    ///
+    /// Compared by runs of letters, with spaces and punctuation left out ("H E A R T" is "heart") and accents ignored. The answer passes when one of these holds:
+    /// - The two are largely the same by adjacent letters, both ways: the same few words, some letters misread by Vision in display type.
+    /// - It has most of what Vision read, by runs of four: Vision may have missed the rest.
+    /// - Nearly all of it is something Vision read, by runs of four: Vision may have taken specks in a picture for letters.
+    ///
+    /// Pairs in one direction say nothing. A letter of a few lines has "th", "he", "an", "it" and "wi" in it, and with those half of any refusal; it doesn't have half of its runs of four. What still gets through is a refusal on a page whose only word is in it ("Help").
+    ///
+    /// `[Illustration]`, what the prompt asks for on a picture, has nothing of the page in it by design.
+    static func isAboutShortPage(_ answer: String, visionTranscript: String) -> Bool {
+        guard lengthOfWords(in: visionTranscript) < shortPageLength, !answer.hasPrefix("[Illustration") else { return true }
+        let expected = lettersOnly(visionTranscript)
+        let written = lettersOnly(answer)
+        guard !expected.isEmpty else { return true }
+
+        let pairs = sharedRuns(of: 2, expected, written)
+        if min(pairs.ofFirst, pairs.ofSecond) >= 0.5 { return true }
+        let runs = sharedRuns(of: 4, expected, written)
+        return runs.ofFirst >= 0.6 || runs.ofSecond >= 0.75
+    }
+
+    /// The letters and digits of `text`, without case, accents or anything between them.
+    private static func lettersOnly(_ text: String) -> [Character] {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil).filter { $0.isLetter || $0.isNumber }
+    }
+
+    /// How much of each text's runs of `length` characters the other has too, as a share of its own. A text shorter than that is compared whole.
+    private static func sharedRuns(of length: Int, _ first: [Character], _ second: [Character]) -> (ofFirst: Double, ofSecond: Double) {
+        let length = min(length, first.count, second.count)
+        guard length > 0 else { return (0, 0) }
+        func runs(in text: [Character]) -> [ArraySlice<Character>: Int] {
+            (0...(text.count - length)).reduce(into: [:]) { $0[text[$1..<($1 + length)], default: 0] += 1 }
+        }
+        let inSecond = runs(in: second)
+        let shared = Double(runs(in: first).reduce(0) { $0 + min($1.value, inSecond[$1.key] ?? 0) })
+        return (shared / Double(first.count - length + 1), shared / Double(second.count - length + 1))
+    }
+
+    private static func lengthOfWords(in text: String) -> Int {
+        text.count(where: { $0.isLetter || $0.isNumber })
     }
 }
 
@@ -260,7 +295,7 @@ nonisolated extension AppleIntelligenceTranscriber {
         return difference <= max(allowance, Int(Double(total) * tolerance))
     }
 
-    /// The adjacent pairs of letters and digits in each word of `text`, lowercased, with how often each occurs. A word of one character counts as itself. *`isFaithful`'s helper; consider removing with the hybrid.*
+    /// The adjacent pairs of letters and digits in each word of `text`, lowercased, with how often each occurs. A word of one character counts as itself. *Consider removing with the hybrid.*
     static func characterPairs(of text: String) -> [String: Int] {
         var pairs: [String: Int] = [:]
         var previous: Character?
@@ -292,7 +327,6 @@ nonisolated extension AppleIntelligenceTranscriber {
         visionTranscript.utf8.count * 2 + 2000
     }
 
-    #if canImport(FoundationModels)
     /// What the page's pictures cost the system model, as this early check assumes it: generously for one picture (195 tokens at most on AFM 3 Core Advanced). A page sent in several (the picture planner) costs more; that code counts them for real and gives way to the window. *Consider removing with the hybrid.*
     static let imageTokenAllowance = 320
 
@@ -309,5 +343,4 @@ nonisolated extension AppleIntelligenceTranscriber {
             throw ModelTranscriptionError.pageTooLong
         }
     }
-    #endif
 }

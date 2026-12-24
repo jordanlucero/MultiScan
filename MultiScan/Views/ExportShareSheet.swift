@@ -73,19 +73,22 @@ nonisolated enum ExportFile {
         removeStale()
     }
 
-    /// Writes `richText` under its own name into a fresh temporary folder: RTFD (a package) when it has images, RTF otherwise.
-    static func write(_ richText: RichText) -> URL? {
+    /// Writes each text under its own name into a fresh temporary folder: RTFD (a package) when it has images, RTF otherwise. All of them or none: a share that quietly leaves a project out looks complete.
+    static func write(_ richTexts: [RichText]) throws -> [URL] {
         removeStale()
-        let folder = FileManager.default.temporaryDirectory.appending(path: folderPrefix + UUID().uuidString, directoryHint: .isDirectory)
+        var folders: [URL] = []
         do {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let type = richText.preferredFileType
-            let url = folder.appending(path: richText.fileBaseName).appendingPathExtension(for: type)
-            try write(richText, as: type, to: url)
-            return url
+            return try richTexts.map { richText in
+                let folder = try makeFolder()
+                folders.append(folder)
+                let type = richText.preferredFileType
+                let url = folder.appending(path: richText.fileBaseName).appendingPathExtension(for: type)
+                try write(richText, as: type, to: url)
+                return url
+            }
         } catch {
-            try? FileManager.default.removeItem(at: folder)
-            return nil
+            for folder in folders { try? FileManager.default.removeItem(at: folder) }
+            throw error
         }
     }
 
@@ -167,14 +170,18 @@ private final class ShareCoordinator: NSObject, NSSharingServicePickerDelegate {
 
     func present(_ richTexts: [RichText], from view: NSView) {
         guard view.window != nil else { return }
-        // A text whose file can't be written is left out along with its file, so the two stay in step.
-        let written = richTexts.compactMap { richText in ExportFile.write(richText).map { (richText, $0) } }
-        guard !written.isEmpty else { return }
-        self.richTexts = written.map(\.0)
+        let files: [URL]
+        do {
+            files = try ExportFile.write(richTexts)
+        } catch {
+            NSAlert(error: error).runModal()
+            return
+        }
+        self.richTexts = richTexts
         anchor = view
 
         // The files are what the picker is given, so the system proposes everything that can take a file; the text destinations are swapped out below.
-        let picker = NSSharingServicePicker(items: written.map(\.1))
+        let picker = NSSharingServicePicker(items: files)
         picker.delegate = self
         self.picker = picker
         picker.show(relativeTo: view.bounds, of: view, preferredEdge: .minY)
@@ -336,11 +343,17 @@ private final class ShareCoordinator {
 
     func present(_ richTexts: [RichText], from view: UIView) {
         guard let presenter = Self.presenter(for: view) else { return }
-        // One item source per text: each answers with its own file, or its own text.
-        let sources = richTexts.compactMap { richText in
-            ExportFile.write(richText).map { ExportItemSource(richText: richText, fileURL: $0) }
+        let files: [URL]
+        do {
+            files = try ExportFile.write(richTexts)
+        } catch {
+            let alert = UIAlertController(title: String(localized: "Couldn’t Export the Text", comment: "Title of the alert shown when an export file can't be written, e.g. because the disk is full"), message: error.localizedDescription, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: String(localized: "OK"), style: .default))
+            presenter.present(alert, animated: true)
+            return
         }
-        guard !sources.isEmpty else { return }
+        // One item source per text: each answers with its own file, or its own text.
+        let sources = zip(richTexts, files).map { ExportItemSource(richText: $0, fileURL: $1) }
 
         let controller = UIActivityViewController(activityItems: sources, applicationActivities: nil)
         controller.completionWithItemsHandler = { activityType, completed, _, _ in
@@ -434,11 +447,6 @@ struct ExportShareButton<Label: View>: View {
 
     @State private var shareItem: ExportShareItem?
 
-    init(richText: RichText, @ViewBuilder label: @escaping () -> Label) {
-        richTexts = [richText]
-        self.label = label
-    }
-
     init(richTexts: [RichText], @ViewBuilder label: @escaping () -> Label) {
         self.richTexts = richTexts
         self.label = label
@@ -461,11 +469,11 @@ struct ExportShareButton<Label: View>: View {
     let text = NSAttributedString(string: "Here's to the crazy ones.", attributes: [.font: PageTextStyle.storageFont])
 
     return VStack(spacing: 16) {
-        ExportShareButton(richText: RichText(text, suggestedName: "Sample Project")) {
+        ExportShareButton(richTexts: [RichText(text, suggestedName: "Sample Project")]) {
             Label("Share…", systemImage: "square.and.arrow.up")
         }
         // Nothing to share yet.
-        ExportShareButton(richText: RichText(rtfData: nil, plainText: "", suggestedName: "Empty")) {
+        ExportShareButton(richTexts: [RichText(rtfData: nil, plainText: "", suggestedName: "Empty")]) {
             Label("Share…", systemImage: "square.and.arrow.up")
         }
     }

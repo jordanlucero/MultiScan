@@ -8,6 +8,8 @@
 //
 //  And the two things added for an overlay that stays up while the page is read (the Line Guide): a responder that claims nothing of the viewer's leaves a click alone and a double click zooming, while still getting its drags; and a part of the picture asked for is scrolled into view (`ViewerScrolling`) — not moved when it already is.
 //
+//  And the viewer's own: a Control-click asks for the context menu and is no click; a small picture after a large scan is fitted. And the controls drawn over the picture (`SelectionHandles`, `RulerSlider`): a drag that was taken away leaves nothing behind for the next one, and a handle leaves alone the edge another finger is dragging.
+//
 //  The window has to be ordered in (not activated): a gesture recognizer of a window that isn't gets no events from `sendEvent` — checked with the viewer's own double-click, which zoomed only once the window was.
 //
 //  The iOS scroll view's side of this was checked by hand in the simulator (taps, a handle drag, a drag on the selection); there is no way to send a `UITouch` from a test.
@@ -37,7 +39,43 @@ private struct WarpedViewer: View {
     }
 }
 
-@Suite("Viewer overlay plumbing (Mac)")
+/// A ruler along the top of a 400 × 500 window, and a selection's handles on a picture that fills the rest.
+@Observable
+private final class ControlsModel {
+    var angle = 0.0
+    var selection = CGRect(x: 0.2, y: 0.2, width: 0.4, height: 0.4)
+    var isDisabled = false
+    /// Done just before a handle's change is made: what another finger, on another handle, does in the same event.
+    @ObservationIgnored var beforeResize: () -> Void = {}
+    @ObservationIgnored let viewport = ViewerViewport()
+
+    init() {
+        viewport.report(pictureFrame: CGRect(x: 0, y: 100, width: 400, height: 400), visibleFrame: CGRect(x: 0, y: 0, width: 400, height: 500))
+    }
+}
+
+private struct ControlsView: View {
+    @Bindable var model: ControlsModel
+
+    var body: some View {
+        VStack(spacing: 0) {
+            RulerSlider(value: $model.angle, range: -45...45, title: "Straighten", showsTitle: false)
+                .frame(height: 100)
+            Color.clear
+        }
+        .overlay {
+            SelectionHandles(rect: model.selection, viewport: model.viewport) { change in
+                model.beforeResize()
+                model.selection = change(model.selection)
+            }
+        }
+        .frame(width: 400, height: 500)
+        .disabled(model.isDisabled)
+    }
+}
+
+/// One test at a time: AppKit follows one mouse, and a test that waits with its button down upsets the clicks another sends meanwhile.
+@Suite("Viewer overlay plumbing (Mac)", .serialized)
 struct ViewerOverlayTests {
     /// Writes down what the scroll view reports.
     private final class Recorder: ViewerPointerResponder {
@@ -46,7 +84,13 @@ struct ViewerOverlayTests {
         var dragStart: ViewerPointerLocation?
         var dragMoves: [ViewerPointerLocation] = []
         var dragEnded = false
+        var menuRequests: [ViewerPointerLocation] = []
 
+        /// Asked for when a context menu is being put together. There is nothing to put in it, so none opens (and holds up the test).
+        func pointerMenuItems(at location: ViewerPointerLocation) -> [ViewerMenuItem] {
+            menuRequests.append(location)
+            return []
+        }
         func pointerMoved(to location: ViewerPointerLocation?) { moves.append(location) }
         func pointerTapped(at location: ViewerPointerLocation) { taps.append(location) }
         func pointerDragReplacesScrolling(at location: ViewerPointerLocation) -> Bool { true }
@@ -87,9 +131,9 @@ struct ViewerOverlayTests {
         }
 
         /// A mouse event at a place in the window (AppKit's coordinates: from the lower-left corner).
-        func event(_ type: NSEvent.EventType, x: CGFloat, y: CGFloat, clickCount: Int = 1) throws -> NSEvent {
+        func event(_ type: NSEvent.EventType, x: CGFloat, y: CGFloat, clickCount: Int = 1, modifiers: NSEvent.ModifierFlags = []) throws -> NSEvent {
             try #require(NSEvent.mouseEvent(
-                with: type, location: NSPoint(x: x, y: y), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                with: type, location: NSPoint(x: x, y: y), modifierFlags: modifiers, timestamp: ProcessInfo.processInfo.systemUptime,
                 windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: clickCount, pressure: type == .leftMouseUp ? 0 : 1
             ))
         }
@@ -174,6 +218,67 @@ struct ViewerOverlayTests {
         #expect(stage.recorder.dragStart == nil)
     }
 
+    @Test func aControlClickAsksForTheMenuAndIsNoClick() async throws {
+        let stage = try Stage()
+        defer { stage.close() }
+        stage.scrollView.pointerResponder = stage.recorder
+
+        stage.window.sendEvent(try stage.event(.leftMouseDown, x: 600, y: 200, modifiers: .control))
+        for step in 1...8 {
+            stage.window.sendEvent(try stage.event(.leftMouseDragged, x: 600 + CGFloat(step) * 10, y: 200, modifiers: .control))
+        }
+        stage.window.sendEvent(try stage.event(.leftMouseUp, x: 680, y: 200, modifiers: .control))
+        await settle()
+        let request = try #require(stage.recorder.menuRequests.first)
+        #expect(isClose(request.point, CGPoint(x: 0.75, y: 0.75)))
+        #expect(stage.recorder.taps.isEmpty && stage.recorder.dragStart == nil)
+
+        // A right-click asks the same way.
+        stage.recorder.menuRequests = []
+        stage.window.sendEvent(try stage.event(.rightMouseDown, x: 600, y: 200))
+        stage.window.sendEvent(try stage.event(.rightMouseUp, x: 600, y: 200))
+        await settle()
+        #expect(stage.recorder.menuRequests.count == 1)
+    }
+
+    @Test func theMenuCapturesWhereItWasOpened() throws {
+        let stage = try Stage()
+        defer { stage.close() }
+        var captured: CGPoint?
+        stage.scrollView.onCaptureArtwork = { captured = $0 }
+
+        let menu = try #require(stage.scrollView.menu(for: try stage.event(.leftMouseDown, x: 600, y: 200, modifiers: .control)))
+        #expect(menu.items.map(\.title) == [String(localized: "Capture Artwork Here…")])
+        menu.performActionForItem(at: 0)
+        #expect(isClose(try #require(captured), CGPoint(x: 0.75, y: 0.75)))
+
+        // An overlay that is a mode of the page: the viewer's own item isn't offered.
+        stage.scrollView.pointerResponder = stage.recorder
+        #expect(stage.scrollView.menu(for: try stage.event(.leftMouseDown, x: 600, y: 200, modifiers: .control)) == nil)
+    }
+
+    @Test func aSmallPictureAfterALargeScanIsFitted() throws {
+        let stage = try Stage()
+        defer { stage.close() }
+        func show(_ width: Int, _ height: Int, rotation: Int) throws {
+            let context = try #require(CGContext(
+                data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            stage.scrollView.setImage(try #require(context.makeImage()), contentID: .init(pageID: nil, rotation: rotation, crop: nil))
+        }
+        // Fitted, the first is a tenth of its size and the second ten times: the smallest zoom of the second is above the largest of the first, which AppKit doesn't put up with.
+        try show(8000, 6000, rotation: 90)
+        #expect(abs(stage.scrollView.magnification - 0.1) < 0.001)
+        try show(80, 60, rotation: 180)
+        #expect(abs(stage.scrollView.magnification - 10) < 0.001)
+        #expect(stage.scrollView.maxMagnification > stage.scrollView.minMagnification)
+        // And back.
+        try show(8000, 6000, rotation: 270)
+        #expect(abs(stage.scrollView.magnification - 0.1) < 0.001)
+        #expect(abs(stage.scrollView.maxMagnification - 1) < 0.001)
+    }
+
     @Test func aDragBeginsWhereTheButtonWentDown() async throws {
         let stage = try Stage()
         defer { stage.close() }
@@ -228,6 +333,83 @@ struct ViewerOverlayTests {
         let moved = try #require(session.selection).rect
         #expect(abs(moved.minX - 0.2) < 0.005 && abs(moved.minY - 0.2) < 0.005)
         #expect(abs(moved.width - 0.3) < 0.0001 && abs(moved.height - 0.3) < 0.0001)
+    }
+
+    // MARK: The controls over the picture
+
+    /// `ControlsView` in a window of its own.
+    private func controlsWindow(for model: ControlsModel) async -> NSWindow {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 500), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: ControlsView(model: model))
+        window.setFrameOrigin(NSPoint(x: -20_000, y: -20_000))
+        window.orderFrontRegardless()
+        await settle()
+        return window
+    }
+
+    /// A mouse event at a place in that window, counted from its upper-left corner.
+    private func send(_ type: NSEvent.EventType, _ x: CGFloat, _ y: CGFloat, to window: NSWindow) async throws {
+        window.sendEvent(try #require(NSEvent.mouseEvent(
+            with: type, location: NSPoint(x: x, y: 500 - y), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1
+        )))
+        await settle()
+    }
+
+    /// Two fingers on two handles arrive in one event, so that each handle reports before the other's change has been drawn. A Mac has one pointer: the other finger is played by the model.
+    @Test func aHandleLeavesTheEdgeAnotherFingerIsDragging() async throws {
+        let model = ControlsModel()
+        let window = await controlsWindow(for: model)
+        defer { window.orderOut(nil) }
+
+        // The right handle goes 40 points (a tenth of the picture) to the right, while the left edge goes as far to the left.
+        try await send(.leftMouseDown, 240, 260, to: window)
+        for step in 1...5 {
+            model.beforeResize = {
+                let edge = 0.2 - 0.02 * CGFloat(step)
+                model.selection = CGRect(x: edge, y: 0.2, width: model.selection.maxX - edge, height: 0.4)
+            }
+            try await send(.leftMouseDragged, 240 + 8 * CGFloat(step), 260, to: window)
+        }
+        try await send(.leftMouseUp, 280, 260, to: window)
+        #expect(abs(model.selection.minX - 0.1) < 0.001, "\(model.selection)")
+        #expect(abs(model.selection.maxX - 0.7) < 0.005, "\(model.selection)")
+    }
+
+    @Test func aDragTakenAwayLeavesNothingForTheNextOne() async throws {
+        let model = ControlsModel()
+        let window = await controlsWindow(for: model)
+        defer { window.orderOut(nil) }
+
+        /// Sideways from a place in the window, counted from its upper-left corner. `takenAway`: the controls are disabled before the button comes up, which ends the gesture without its ending being reported — as the system does on a touch screen.
+        func drag(x: CGFloat, y: CGFloat, by distance: CGFloat, takenAway: Bool = false) async throws {
+            try await send(.leftMouseDown, x, y, to: window)
+            for step in 1...5 { try await send(.leftMouseDragged, x + distance * CGFloat(step) / 5, y, to: window) }
+            if takenAway {
+                model.isDisabled = true
+                await settle()
+            }
+            try await send(.leftMouseUp, x + distance, y, to: window)
+            model.isDisabled = false
+            await settle()
+        }
+
+        // The ruler: put elsewhere after the drag that was taken away, and dragged a little from there.
+        try await drag(x: 150, y: 50, by: 50, takenAway: true)
+        try #require(model.angle != 0, "the ruler was not dragged")
+        model.angle = 20
+        await settle()
+        try await drag(x: 150, y: 50, by: 5)
+        #expect(abs(model.angle - 19) < 0.2, "\(model.angle)")
+
+        // The handle on the selection's right side, the same way.
+        try await drag(x: 240, y: 260, by: 40, takenAway: true)
+        try #require(model.selection.width > 0.45, "the handle was not dragged")
+        model.selection = CGRect(x: 0.1, y: 0.2, width: 0.2, height: 0.4)
+        await settle()
+        try await drag(x: 120, y: 260, by: 4)
+        #expect(abs(model.selection.minX - 0.1) < 0.001 && abs(model.selection.width - 0.21) < 0.005, "\(model.selection)")
     }
 
     // MARK: Perspective

@@ -44,6 +44,9 @@ protocol ReviewOverlay: AnyObject, Observable {
 
     /// The overlay is a way of looking at the project rather than something done to one page: it goes on from page to page (its `page` follows), and it is shown over whatever picture is on screen — the one before included, for the moment the next is being decoded, so that the dimming doesn't blink at every turn of a page. What it draws has to be about the `picture` it is given. `false`, the default: an overlay is about one page and is shown over that page only.
     var staysAcrossPages: Bool { get }
+
+    /// The person called the overlay off — Cancel, Escape, the tool that started it — and it is about to be taken down: what it still has under way is to come to nothing. Not called when it goes for another reason (another page, the project closed), where what was asked for is still wanted. Nothing to do, by default.
+    func cancel()
 }
 
 extension ReviewOverlay {
@@ -59,6 +62,8 @@ extension ReviewOverlay {
     var bottomControlsHeight: CGFloat { 0 }
 
     var staysAcrossPages: Bool { false }
+
+    func cancel() {}
 }
 
 // MARK: - Where the picture is
@@ -395,13 +400,14 @@ nonisolated enum SelectionHandle: CaseIterable, Sendable {
     private var movesTop: Bool { self == .topLeft || self == .top || self == .topRight }
     private var movesBottom: Bool { self == .bottomLeft || self == .bottom || self == .bottomRight }
 
-    /// `start` with the edges this handle holds moved by a normalized drag, kept inside the picture and no smaller than `minimumSize`.
-    func resized(_ start: CGRect, dx: CGFloat, dy: CGFloat, minimumSize: CGFloat = SelectionHandle.minimumSize) -> CGRect {
-        var minX = start.minX, maxX = start.maxX, minY = start.minY, maxY = start.maxY
-        if movesLeft { minX += dx }
-        if movesRight { maxX += dx }
-        if movesTop { minY += dy }
-        if movesBottom { maxY += dy }
+    /// `rect` with the edges this handle holds put where a normalized drag has taken them from `start` (`rect` itself, if not given: a single step), kept inside the picture and no smaller than `minimumSize`. The other edges stay where they are in `rect` — another finger may be dragging them.
+    func resized(_ rect: CGRect, from start: CGRect? = nil, dx: CGFloat, dy: CGFloat, minimumSize: CGFloat = SelectionHandle.minimumSize) -> CGRect {
+        let start = start ?? rect
+        var minX = rect.minX, maxX = rect.maxX, minY = rect.minY, maxY = rect.maxY
+        if movesLeft { minX = start.minX + dx }
+        if movesRight { maxX = start.maxX + dx }
+        if movesTop { minY = start.minY + dy }
+        if movesBottom { maxY = start.maxY + dy }
         minX = min(max(minX, 0), 1); maxX = min(max(maxX, 0), 1)
         minY = min(max(minY, 0), 1); maxY = min(max(maxY, 0), 1)
         if maxX - minX < minimumSize {
@@ -452,14 +458,34 @@ nonisolated enum SelectionHandle: CaseIterable, Sendable {
     #endif
 }
 
-/// The eight handles of a selection. These *are* hit-testable — they are small, and they are controls: each is dragged with a SwiftUI gesture, measured on screen, and reports the rectangle it makes.
+/// The eight handles of a selection. These *are* hit-testable — they are small, and they are controls: each is dragged with a SwiftUI gesture, measured on screen, and reports what that does to the selection.
 struct SelectionHandles: View {
-    /// The selection, normalized to the picture.
+    /// The selection, normalized to the picture: where the handles are drawn.
     let rect: CGRect
     let viewport: ViewerViewport
-    let onResize: (CGRect) -> Void
+    /// A handle was dragged. What it is given is a change, to be made to the selection **as it is at that moment**, and not a rectangle: with a finger on each of two handles, both report before either is drawn again, and a rectangle made from the one last drawn would put the other's edge back.
+    let onResize: (_ change: (CGRect) -> CGRect) -> Void
 
+    var body: some View {
+        ZStack {
+            ForEach(SelectionHandle.allCases, id: \.self) { handle in
+                SelectionHandleView(handle: handle, rect: rect, viewport: viewport, onResize: onResize)
+            }
+        }
+    }
+}
+
+/// One of them. A view of its own, so that each has its own drag: two can be dragged at once, with two fingers.
+private struct SelectionHandleView: View {
+    let handle: SelectionHandle
+    let rect: CGRect
+    let viewport: ViewerViewport
+    let onResize: (_ change: (CGRect) -> CGRect) -> Void
+
+    /// The selection when the drag that is under way began.
     @State private var dragStart: CGRect?
+    /// Whether one is. A drag the system takes away (a system gesture, an alert) never reaches `onEnded`; this goes back to `false` all the same, and `dragStart` with it. Left behind, that one would be what the next drag starts from.
+    @GestureState private var isDragging = false
 
     #if os(macOS)
     private static let hitSize: CGFloat = 24
@@ -470,50 +496,51 @@ struct SelectionHandles: View {
     #endif
 
     var body: some View {
-        let frame = viewport.frame(of: rect)
-        ZStack {
-            ForEach(SelectionHandle.allCases, id: \.self) { handle in
-                Circle()
-                    .fill(.white)
-                    .overlay(Circle().strokeBorder(Color.accentColor, lineWidth: 2))
-                    .shadow(color: .black.opacity(0.25), radius: 1.5, y: 0.5)
-                    .frame(width: Self.dotSize, height: Self.dotSize)
-                    .frame(width: Self.hitSize, height: Self.hitSize)
-                    .contentShape(Rectangle())
-                    #if os(macOS)
-                    .pointerStyle(.frameResize(position: handle.pointerPosition))
-                    #endif
-                    .gesture(resizeGesture(handle))
-                    .position(handle.position(in: frame))
-                    .accessibilityElement()
-                    .accessibilityLabel(handle.accessibilityLabel)
-                    .accessibilityAdjustableAction { direction in
-                        nudge(handle, direction == .increment ? 1 : -1)
-                    }
+        Circle()
+            .fill(.white)
+            .overlay(Circle().strokeBorder(Color.accentColor, lineWidth: 2))
+            .shadow(color: .black.opacity(0.25), radius: 1.5, y: 0.5)
+            .frame(width: Self.dotSize, height: Self.dotSize)
+            .frame(width: Self.hitSize, height: Self.hitSize)
+            .contentShape(Rectangle())
+            #if os(macOS)
+            .pointerStyle(.frameResize(position: handle.pointerPosition))
+            #endif
+            .gesture(resizeGesture)
+            .onChange(of: isDragging) { _, isDragging in
+                if !isDragging { dragStart = nil }
             }
-        }
+            .position(handle.position(in: viewport.frame(of: rect)))
+            .accessibilityElement()
+            .accessibilityLabel(handle.accessibilityLabel)
+            .accessibilityAdjustableAction { direction in
+                nudge(direction == .increment ? 1 : -1)
+            }
     }
 
-    private func resizeGesture(_ handle: SelectionHandle) -> some Gesture {
+    private var resizeGesture: some Gesture {
         // Measured in the window: the handle itself moves with the rectangle it is resizing.
         DragGesture(minimumDistance: 1, coordinateSpace: .global)
+            .updating($isDragging) { _, isDragging, _ in isDragging = true }
             .onChanged { value in
-                let start = dragStart ?? rect
-                dragStart = start
                 let translation = viewport.normalized(value.translation)
-                onResize(handle.resized(start, dx: translation.width, dy: translation.height))
+                onResize { current in
+                    let start = dragStart ?? current
+                    dragStart = start
+                    return handle.resized(current, from: start, dx: translation.width, dy: translation.height)
+                }
             }
             .onEnded { _ in dragStart = nil }
     }
 
     /// VoiceOver's adjust: the handle's edges out (increment) or in by a step.
-    private func nudge(_ handle: SelectionHandle, _ steps: CGFloat) {
+    private func nudge(_ steps: CGFloat) {
         let step = 0.02 * steps
         // Outward is left for a left handle, up for a top one.
         let position = handle.position(in: CGRect(x: 0, y: 0, width: 1, height: 1))
         let dx = position.x == 0 ? -step : (position.x == 1 ? step : 0)
         let dy = position.y == 0 ? -step : (position.y == 1 ? step : 0)
-        onResize(handle.resized(rect, dx: dx, dy: dy))
+        onResize { handle.resized($0, dx: dx, dy: dy) }
     }
 }
 

@@ -18,7 +18,7 @@ struct ChapterFilterTests {
     private func makeState() -> (NavigationState, Document, [Page]) {
         let texts = ["title", "contents", "apple", "pear", "apple pie", "plum", "apple tart", "fig"]
         let document = Fixtures.makeProject(texts: texts, in: container.mainContext)
-        let state = NavigationState(settings: NavigationSettings(defaults: Fixtures.defaults("chapter-filter-\(UUID().uuidString)")))
+        let state = NavigationState(settings: NavigationSettings(defaults: Fixtures.defaults("chapter-filter")))
         state.setupNavigation(for: document)
         let pages = Fixtures.sortedPages(of: document)
         pages[2].sectionTitle = "One"
@@ -117,7 +117,7 @@ struct ChapterFilterTests {
 
     @Test func aProjectWithoutChaptersHasNothingToFilterBy() {
         let document = Fixtures.makeProject(texts: ["a", "b"], in: container.mainContext)
-        let state = NavigationState(settings: NavigationSettings(defaults: Fixtures.defaults("chapter-filter-\(UUID().uuidString)")))
+        let state = NavigationState(settings: NavigationSettings(defaults: Fixtures.defaults("chapter-filter")))
         state.setupNavigation(for: document)
         #expect(!state.chapterFilterSummary.hasChapters)
     }
@@ -205,16 +205,16 @@ struct ChapterFilterTests {
         #expect(state.chapterFilter == [key(pages[6])])
     }
 
-    /// Two chapters trade first pages in one move: the page that leaves the second chapter's top becomes… nothing of the first's, but the keys must not be chained onto each other.
+    /// Both chapters get another first page in one move, and the first one's new page is the one the second opened with. The filter must go one step with its chapter, and not on to the next.
     @Test func chaptersThatHandMarksOnAtOnceAreNotConfused() {
         let (state, _, pages) = makeState()
-        pages[3].sectionTitle = "One and a half"   // pages 4–5; "One" is page 3 alone
         state.setChapters([key(pages[2])], shown: true)
 
-        // Page 4 (the first of "One and a half") hops up into "One": "One" keeps page 3 as its first, "One and a half" goes on with page 5.
-        state.movePage(pages[3], by: -1)
-        #expect(pages[4].sectionTitle == "One and a half")
-        #expect(state.chapterFilter == [key(pages[2])])
+        // The first page of "Two" is dragged to the very top of "One".
+        state.applyReorder(of: [pages[5].persistentModelID], toChapter: pages[2].persistentModelID, before: pages[2].persistentModelID)
+        #expect(pages[5].sectionTitle == "One")
+        #expect(pages[6].sectionTitle == "Two")
+        #expect(state.chapterFilter == [key(pages[5])])
         #expect(state.chapterFilterSummary.shownTitles == ["One"])
     }
 

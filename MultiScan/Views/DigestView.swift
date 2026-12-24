@@ -5,7 +5,7 @@
 //  MultiScan Digest: the project as one continuous, beautifully typeset text — for *reading* what was scanned rather than reviewing it page by page.
 //
 //  ## Compilation
-//  Pages flow into each other. `DigestComposer` joins consecutive pages with a single space when neither side already supplies whitespace (a page ending mid-sentence continues on the next line of the next page); the space exists only in the composed string — nothing is written back to the pages. **Page numbers and running heads are left out**, or they would stand in the middle of that sentence: "…caught his eye, THE RIVER BANK 7 and as he gazed…". They are found by `DocumentStructure`, in the very text that is about to be typeset, and only what is certain goes (`PageStructure.outsideReadingFlow`). Footnotes stay. Chapter titles (`Page.sectionTitle`) become headings; optional faint page markers show where each scan began. Everything comes from the export cache (one read) with the pages' raw text as the fallback, exactly like export.
+//  Pages flow into each other. `DigestComposer` joins consecutive pages with a single space when neither side already supplies whitespace (a page ending mid-sentence continues on the next line of the next page); the space exists only in the composed string — nothing is written back to the pages. A table or an illustration keeps a line to itself, so beside one the pages are joined with a line break. **Page numbers and running heads are left out**, or they would stand in the middle of that sentence: "…caught his eye, THE RIVER BANK 7 and as he gazed…". They are found by `DocumentStructure`, in the very text that is about to be typeset, and only what is certain goes (`PageStructure.outsideReadingFlow`). Footnotes stay. Chapter titles (`Page.sectionTitle`) become headings; optional faint page markers show where each scan began. Everything comes from the export cache (one read) with the pages' raw text as the fallback, exactly like export.
 //
 //  ## Typography
 //  `DigestSettings` (UserDefaults-backed, shared across projects) holds the theme (paper/sepia/night/…), font family, size, kerning, and line spacing. The composer re-normalizes every run onto the chosen font — bold/italic traits and heading scale survive via `RichTextArchiver.normalizing(_:to:baseSizeOfExisting:)` — then stamps kerning, paragraph spacing, and the theme's text color. Illustrations render through the same attachment view providers as the editor.
@@ -102,10 +102,19 @@ nonisolated enum DigestFontChoice: String, CaseIterable, Codable, Sendable {
         case .menlo: return PlatformFont(name: "Menlo", size: size) ?? .systemFont(ofSize: size)
         }
     }
+
+    /// What stands in for this font in text that leaves the app. The system's own fonts go into a file under private names (".NewYork-Regular") that nothing else can look up, not even the Mac's own RTF reader, which takes Times and loses bold and italic.
+    var exported: DigestFontChoice {
+        switch self {
+        case .system: .helvetica
+        case .serif: .georgia
+        default: self
+        }
+    }
 }
 
-/// The reader's typography, as a value the composer can take off the main actor.
-nonisolated struct DigestTypography: Equatable, Sendable {
+/// The reader's typography, as a value the composer can take off the main actor. Stored as it is (`DigestSettings`), so the property names are the keys of what is on people's devices.
+nonisolated struct DigestTypography: Codable, Equatable, Sendable {
     var theme: DigestTheme
     var font: DigestFontChoice
     var fontSize: Double
@@ -120,6 +129,8 @@ nonisolated struct DigestTypography: Equatable, Sendable {
 }
 
 /// UserDefaults-backed Digest preferences (one instance per Digest view; the values are global, not per project).
+///
+/// A property for each value, and not one `typography`: observation goes by stored property, and the reader, which only needs the theme, would be drawn again at every step of a slider.
 @Observable
 final class DigestSettings {
     private static let key = "digestTypography"
@@ -139,8 +150,7 @@ final class DigestSettings {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        let stored = defaults.data(forKey: Self.key).flatMap { try? JSONDecoder().decode(StoredTypography.self, from: $0) }
-        let base = stored?.typography ?? .default
+        let base = defaults.data(forKey: Self.key).flatMap { try? JSONDecoder().decode(DigestTypography.self, from: $0) } ?? .default
         theme = base.theme
         font = base.font
         fontSize = base.fontSize
@@ -151,29 +161,8 @@ final class DigestSettings {
     }
 
     private func persist() {
-        if let data = try? JSONEncoder().encode(StoredTypography(typography)) {
+        if let data = try? JSONEncoder().encode(typography) {
             defaults.set(data, forKey: Self.key)
-        }
-    }
-
-    /// Codable mirror (the typography value itself stays a plain Sendable struct).
-    private struct StoredTypography: Codable {
-        var theme: DigestTheme
-        var font: DigestFontChoice
-        var fontSize: Double
-        var kerning: Double
-        var lineSpacing: Double
-        var showsChapterHeadings: Bool
-        var showsPageMarkers: Bool
-
-        init(_ typography: DigestTypography) {
-            theme = typography.theme; font = typography.font; fontSize = typography.fontSize
-            kerning = typography.kerning; lineSpacing = typography.lineSpacing
-            showsChapterHeadings = typography.showsChapterHeadings; showsPageMarkers = typography.showsPageMarkers
-        }
-
-        var typography: DigestTypography {
-            DigestTypography(theme: theme, font: font, fontSize: fontSize, kerning: kerning, lineSpacing: lineSpacing, showsChapterHeadings: showsChapterHeadings, showsPageMarkers: showsPageMarkers)
         }
     }
 }
@@ -191,16 +180,9 @@ nonisolated enum DigestComposer {
     /// Marks a page marker's run in the composed content, so `styled` can size it against the body font it is given.
     static let pageMarkerAttribute = NSAttributedString.Key("co.jservices.multiscan.digestPageMarker")
 
-    /// Builds the continuous text from export snapshots, typeset. Off the main actor; the result is immutable and handed back.
+    /// The Digest's text before any typography: every page decoded and joined, chapter headings and page markers in place, all on the **storage font** — the form `styled` scales from. Off the main actor; the result is immutable and handed back. Returns `.empty` when the task is cancelled.
     ///
-    /// The two halves are separate on purpose (`DigestView` keeps the first and repeats only the second): what the Digest *says* depends on the pages and two switches, how it *looks* on the typography. Composed in one piece, every step of the size slider decoded every page of the book again.
-    @concurrent
-    static func compose(from snapshots: [TextExporter.PageSnapshot], typography: DigestTypography) async -> DigestText {
-        let content = await content(from: snapshots, showsChapterHeadings: typography.showsChapterHeadings, showsPageMarkers: typography.showsPageMarkers)
-        return await typeset(content, typography: typography)
-    }
-
-    /// The Digest's text before any typography: every page decoded and joined, chapter headings and page markers in place, all on the **storage font** — the form `styled` scales from. Returns `.empty` when the task is cancelled.
+    /// Separate from the typography (`typeset`) on purpose: `DigestView` keeps this and repeats only the other half. What the Digest *says* depends on the pages and two switches, how it *looks* on the typography. Composed in one piece, every step of the size slider decoded every page of the book again.
     ///
     /// Headings, markers, and the joining spaces used to be set in the reader's font at its size and then scaled *again* as if they were storage-size text: at 18 pt a chapter title came out at 40 pt instead of 29, at 32 pt at 126, and a page marker — meant to be smaller than the body — larger than it.
     @concurrent
@@ -214,7 +196,7 @@ nonisolated enum DigestComposer {
         texts.reserveCapacity(snapshots.count)
         for (index, snapshot) in snapshots.enumerated() {
             if index % 50 == 0, Task.isCancelled { return .empty }
-            texts.append(NSMutableAttributedString(attributedString: RichTextArchiver.attributedString(from: snapshot.textData)))
+            texts.append(NSMutableAttributedString(attributedString: snapshot.decodedText()))
         }
         let structure = DocumentStructure.analyze(zip(snapshots, texts).map { DocumentStructure.Source(pageNumber: $0.pageNumber, text: $1.string) })
         for (page, text) in zip(structure.pages, texts) {
@@ -224,13 +206,19 @@ nonisolated enum DigestComposer {
         for (index, snapshot) in snapshots.enumerated() {
             if index % 50 == 0, Task.isCancelled { return .empty }
 
-            // Illustrations stay as reference attachments (the Digest renders them with the editor's view providers — `keepingCaptureReferences`; without it every one of them became the text "[Illustration]"); tables are resolved.
-            let resolved = TextExporter.resolveAttachments(in: texts[index], captures: [], options: digestOptions, baseFont: baseFont, hasImages: &dummy, keepingCaptureReferences: true)
+            // Illustrations and tables stay as reference attachments: the Digest renders them with the editor's view providers. (Resolved, every illustration became the text "[Illustration]", and one native table on the Mac took the pictures of the whole book away — see `TextTableRendering`.) `shareable` resolves them.
+            let resolved = TextExporter.resolveAttachments(in: texts[index], captures: [], options: digestOptions, baseFont: baseFont, hasImages: &dummy, keepingReferences: true)
             let page = trimmedEdges(resolved)
+            let startsWithObject = isObject(at: 0, in: page)
 
             if showsChapterHeadings, let title = snapshot.sectionTitle, !title.isEmpty {
                 if output.length > 0 { output.append(NSAttributedString(string: "\n\n", attributes: [.font: baseFont])) }
                 output.append(NSAttributedString(string: title + "\n", attributes: [.font: PageTextStyle.headingFont(level: 1, base: baseFont)]))
+            } else if startsWithObject || isObject(at: output.length - 1, in: output) {
+                // Tables and illustrations have a line to themselves. (As a real table, in what is shared, one can't even be told from the text it follows on the same line: its first cell joins that.)
+                if output.length > 0, !output.mutableString.hasSuffix("\n") {
+                    output.append(NSAttributedString(string: "\n", attributes: [.font: baseFont]))
+                }
             } else if output.length > 0, page.length > 0 {
                 // Continuous flow: one space between pages, only when neither side already provides whitespace. (Asked of the string's ends directly: `output.string` copies the whole text so far, once per page.)
                 let previousEndsWithWhitespace = isWhitespace(output.mutableString.character(at: output.length - 1))
@@ -241,9 +229,9 @@ nonisolated enum DigestComposer {
             }
 
             if showsPageMarkers {
-                let label = snapshot.printedLabel.map { "⟨p. \($0)⟩ " } ?? "⟨\(snapshot.pageNumber)⟩ "
+                let label = snapshot.printedLabel.map { "⟨p. \($0)⟩" } ?? "⟨\(snapshot.pageNumber)⟩"
                 // Sized, and colored with the rest, by `styled`.
-                output.append(NSAttributedString(string: label, attributes: [.font: baseFont, pageMarkerAttribute: true]))
+                output.append(NSAttributedString(string: label + (startsWithObject ? "\n" : " "), attributes: [.font: baseFont, pageMarkerAttribute: true]))
             }
 
             output.append(page)
@@ -259,7 +247,7 @@ nonisolated enum DigestComposer {
         return DigestText(attributedText: styled(content.attributedText, typography: typography, bodyFont: bodyFont))
     }
 
-    /// The Digest text as it leaves the app, encoded: the reference attachments (which only MultiScan can draw) swapped for the illustrations themselves, and the theme's colors taken out — left in, the Night theme's near-white text went into the file, invisible on a white page in any other app.
+    /// The Digest text as it leaves the app, encoded: the reference attachments (which only MultiScan can draw) swapped for the illustrations themselves, the font for one that other apps have (`DigestFontChoice.exported`), and the theme's colors taken out — left in, the Night theme's near-white text went into the file, invisible on a white page in any other app.
     ///
     /// Off the main actor: this encodes the whole book as RTF, and as RTFD when it has pictures.
     @concurrent
@@ -274,11 +262,14 @@ nonisolated enum DigestComposer {
             baseFont: typography.font.font(size: typography.fontSize),
             hasImages: &hasImages
         )
-        let shared = NSMutableAttributedString(attributedString: resolved)
-        let fullRange = NSRange(location: 0, length: shared.length)
-        shared.removeAttribute(.foregroundColor, range: fullRange)
-        shared.removeAttribute(.backgroundColor, range: fullRange)
+        // Takes the colors out as well.
+        let shared = RichTextArchiver.normalizing(resolved, to: typography.font.exported.font(size: typography.fontSize), baseSizeOfExisting: typography.fontSize)
         return RichText(shared, suggestedName: suggestedName)
+    }
+
+    /// Whether a table or an illustration stands at `index`.
+    private static func isObject(at index: Int, in text: NSAttributedString) -> Bool {
+        text.length > index && index >= 0 && text.attribute(.attachment, at: index, effectiveRange: nil) != nil
     }
 
     private static func isWhitespace(_ unit: unichar) -> Bool {
@@ -347,6 +338,8 @@ struct DigestView: View {
 
     @State private var settings = DigestSettings()
     @State private var text = NSAttributedString()
+    /// The size `text` is set in, which lags behind the settings while the slider moves.
+    @State private var textBodySize: CGFloat?
     @State private var isComposing = false
     @State private var composeTask: Task<Void, Never>?
     @State private var showTypography = false
@@ -357,7 +350,7 @@ struct DigestView: View {
     @State private var snapshots: [TextExporter.PageSnapshot]?
     /// The joined, untypeset text and the two switches it was made with — see `DigestComposer.content`. Kept so a change of font, size, spacing, or theme only typesets again.
     @State private var content: (text: DigestText, showsChapterHeadings: Bool, showsPageMarkers: Bool)?
-    /// The illustrations this Digest put into `CaptureImageStore`, taken out again when it closes.
+    /// The illustrations this Digest has `CaptureImageStore` hold, released when it closes.
     @State private var borrowedCaptures: Set<UUID> = []
 
     static let maximumColumnWidth: CGFloat = 720
@@ -392,7 +385,7 @@ struct DigestView: View {
         })
         .onDisappear {
             composeTask?.cancel()
-            CaptureImageStore.shared.endReading(borrowedCaptures)
+            CaptureImageStore.shared.release(borrowedCaptures)
             borrowedCaptures = []
         }
         .preferredColorScheme(settings.theme.prefersDarkChrome ? .dark : nil)
@@ -406,7 +399,7 @@ struct DigestView: View {
             (settings.theme.backgroundColor ?? Self.systemReadingBackground)
                 .ignoresSafeArea()
 
-            ThemedRichTextView(text: text, horizontalInset: 28)
+            ThemedRichTextView(text: text, bodySize: textBodySize, horizontalInset: 28)
                 .frame(maxWidth: Self.maximumColumnWidth)
                 .accessibilityLabel("Digest text")
 
@@ -470,13 +463,13 @@ struct DigestView: View {
         }
     }
 
-    /// The attachment views draw an illustration from `CaptureImageStore`, which otherwise only the editor fills — and only for the page it has open. The Digest shows every page, so it lends the store every illustration it doesn't know yet, for as long as it is open (`endReading`). The thumbnails are decoded off the main actor; each illustration appears when its own is ready.
+    /// The attachment views draw an illustration from `CaptureImageStore`, which otherwise only the editor fills — and only for the page it has open. The Digest shows every page, so it has the store hold them all for as long as it is open. The thumbnails are decoded off the main actor; each illustration appears when its own is ready.
     private func registerIllustrations() async {
         // Asked of the pages: they are in memory already (the Digest opens over the review view, whose page list holds them). A single fetch of `PageCapture` by `page.document` was tried and returned other projects' illustrations.
-        let borrowed = await CaptureImageStore.shared.registerForReading(document.unwrappedPages.flatMap(\.unwrappedCaptures))
+        let borrowed = await CaptureImageStore.shared.holdForReading(document.unwrappedPages.flatMap(\.unwrappedCaptures))
         // Closed in the meantime: `onDisappear` has already run and found nothing to give back.
         if Task.isCancelled {
-            CaptureImageStore.shared.endReading(borrowed)
+            CaptureImageStore.shared.release(borrowed)
         } else {
             borrowedCaptures.formUnion(borrowed)
         }
@@ -484,11 +477,9 @@ struct DigestView: View {
 
     /// Encodes the Digest for the share sheet — when asked for, not on every recompose, and not on the main actor: it is the whole book as RTF, plus every illustration when there are any.
     private func share() {
-        guard !isPreparingShare else { return }
-        let captures = document.unwrappedPages.flatMap(\.unwrappedCaptures).compactMap { capture -> TextExporter.CaptureSnapshot? in
-            guard let id = capture.uuid else { return nil }
-            return TextExporter.CaptureSnapshot(id: id, imageData: capture.imageData, isDraft: capture.isDraft, caption: capture.caption, reminder: "")
-        }
+        // The pages have been held since the Digest was opened. An illustration that another device has deleted or captured again since can't be read without looking (ModelLiveness.swift).
+        guard !isPreparingShare, document.existsInStore else { return }
+        let captures = document.pagesInStore().flatMap { TextExporter.captures(of: $0) }
         let shown = DigestText(attributedText: text)
         let typography = settings.typography
         let name = document.name
@@ -532,6 +523,7 @@ struct DigestView: View {
             let typeset = await DigestComposer.typeset(base, typography: typography)
             guard !Task.isCancelled else { return }
             text = typeset.attributedText
+            textBodySize = typography.fontSize
         }
     }
 }
@@ -585,6 +577,8 @@ private struct TypographyObserver: ViewModifier {
 /// Like `RichTextPreview`, but it does **not** stamp the label color (the composer already colored the text for the theme) and it leaves room at the sides for a reading margin.
 struct ThemedRichTextView {
     let text: NSAttributedString
+    /// The size of its body text, which a copy needs to know (`PageTextView.textBodySize`).
+    let bodySize: CGFloat?
     var horizontalInset: CGFloat = 16
 
     final class Coordinator {
@@ -597,6 +591,7 @@ extension ThemedRichTextView: NSViewRepresentable {
     func makeNSView(context: Context) -> NSScrollView {
         let (scrollView, textView) = PageTextView.makeScrollable(editable: false)
         textView.textContainerInset = NSSize(width: horizontalInset, height: 32)
+        textView.textBodySize = bodySize
         textView.contentStorage.setAttributedString(text)
         context.coordinator.lastText = text
         return scrollView
@@ -604,6 +599,7 @@ extension ThemedRichTextView: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSScrollView, context: Context) {
         guard let textView = nsView.documentView as? PageTextView else { return }
+        textView.textBodySize = bodySize
         if context.coordinator.lastText !== text {
             context.coordinator.lastText = text
             textView.contentStorage.setAttributedString(text)
@@ -617,12 +613,14 @@ extension ThemedRichTextView: UIViewRepresentable {
     func makeUIView(context: Context) -> PageTextView {
         let textView = PageTextView.make(editable: false)
         textView.textContainerInset = UIEdgeInsets(top: 24, left: horizontalInset, bottom: 24, right: horizontalInset)
+        textView.textBodySize = bodySize
         textView.contentStorage.setAttributedString(text)
         context.coordinator.lastText = text
         return textView
     }
 
     func updateUIView(_ uiView: PageTextView, context: Context) {
+        uiView.textBodySize = bodySize
         if context.coordinator.lastText !== text {
             context.coordinator.lastText = text
             uiView.contentStorage.setAttributedString(text)

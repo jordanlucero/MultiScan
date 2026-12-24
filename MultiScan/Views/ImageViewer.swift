@@ -48,6 +48,12 @@ struct ImageViewer: View {
     /// Where the iPhone's text sheet is, when what is on top of the page has to know: the sheet is no part of the viewer's safe area, and covers its lower part. `nil`: nothing to know. The picture is fitted as always; it can be scrolled up out from under the sheet, and an overlay is told that part isn't free (see `ZoomableImageView.obscuredBottom`).
     var textSheet: TextSheetPlace? = nil
 
+    /// What the menu bar's zoom commands act on in place of this viewer, while a sheet over it shows a picture of its own (`OriginalScanView`). The sheet publishes the same controller: which of the two the commands get while it is up isn't documented, so both name the right one.
+    var zoomCommandTarget: ImageZoomController? = nil
+
+    /// The page `overlay` is about has no picture to draw it on.
+    var onMissingPicture: (() -> Void)? = nil
+
     // Settings
     @AppStorage(DefaultsKey.viewerBackground) private var viewerBackgroundRaw = ViewerBackground.system.rawValue
     /// Display HDR photos with full headroom; when off, the system tone-maps them to SDR.
@@ -66,7 +72,9 @@ struct ImageViewer: View {
     @State private var displayImage: ProcessedPageImage?
     /// The page on screen has no picture to show: its image isn't on this device (a page that synced ahead of its scan), or it couldn't be decoded. Without this the viewer said "Loading image…" for as long as the page was open.
     @State private var imageIsUnavailable = false
-    /// Counts the times a missing image is looked for again — see `retryWhenDownloadEnds`.
+    /// Which page that was found out about. `imageIsUnavailable` goes on for a moment when another page comes on screen.
+    @State private var pageWithoutImage: PersistentIdentifier?
+    /// Counts the times a missing image is looked for again — when a download from iCloud ends (`body`).
     @State private var retryCount = 0
     private let syncMonitor = CloudSyncMonitor.shared
     @State private var isHovering: Bool = false
@@ -80,7 +88,7 @@ struct ImageViewer: View {
 
     /// Everything that requires re-decoding the display image. Drives `.task(id:)`,
     /// which cancels any in-flight decode when the page or its settings change.
-    /// `nonisolated`: handed to the `@concurrent` decode.
+    /// `nonisolated`: read by the decode, off the main actor.
     private nonisolated struct ImageRequest: Equatable, Sendable {
         var pageID: PersistentIdentifier?
         var rotation: Int
@@ -157,7 +165,7 @@ struct ImageViewer: View {
                     "No Image",
                     systemImage: "photo",
                     description: Text(syncMonitor.isDownloading
-                        ? "This page’s image isn't yet finished downloading."
+                        ? "This page’s image hasn’t finished downloading yet."
                         : "This page’s image isn’t available.")
                 )
             } else {
@@ -167,6 +175,9 @@ struct ImageViewer: View {
         // A page can arrive from iCloud before its image (or before the scan a separated page shows). When a download ends, look again.
         .onChange(of: syncMonitor.isDownloading) { _, downloading in
             if !downloading, imageIsUnavailable { retryCount += 1 }
+        }
+        .onChange(of: overlayHasNoPicture) { _, hasNoPicture in
+            if hasNoPicture { onMissingPicture?() }
         }
         .overlay(alignment: .topTrailing) {
             ImageZoomControls(
@@ -182,7 +193,12 @@ struct ImageViewer: View {
         .task(id: imageRequest) {
             await loadImage(for: imageRequest)
         }
-        .focusedSceneValue(\.imageZoomController, zoomController)
+        .focusedSceneValue(\.imageZoomController, zoomCommandTarget ?? zoomController)
+    }
+
+    private var overlayHasNoPicture: Bool {
+        guard let overlay, !overlay.staysAcrossPages else { return false }
+        return overlay.page.persistentModelID == pageWithoutImage
     }
 
     private var controlsVisible: Bool {
@@ -216,20 +232,35 @@ struct ImageViewer: View {
     }
 
     private func loadImage(for request: ImageRequest) async {
-        guard let page = navigationState.currentPage,
-              page.persistentModelID == request.pageID,
-              let source = page.imageSource else {
+        guard let page = navigationState.currentPage, page.persistentModelID == request.pageID else {
             displayImage = nil
             // No page at all is Import Status's business, not a missing image.
             imageIsUnavailable = navigationState.currentPage != nil
             return
         }
+        // Not `page.imageSource`: see PageImageLoading.swift.
+        let source = await page.loadImageSource()
+        guard !Task.isCancelled else { return }
+        guard let source else {
+            displayImage = nil
+            imageIsUnavailable = true
+            pageWithoutImage = request.pageID
+            return
+        }
 
         // There is something to decode: back to "Loading image…" if the page before this one had nothing.
         imageIsUnavailable = false
+        pageWithoutImage = nil
 
-        // Decode + crop + rotate + adjust off the main actor
-        let cgImage = await Self.decode(source, for: request)
+        // Decode + crop + rotate + adjust, off the main actor and in turn: a page already left behind is skipped.
+        let cgImage = await PageImageDecoder.shared.picture {
+            PlatformImage.processedCGImage(
+                from: source,
+                userRotation: request.rotation,
+                increaseContrast: request.increaseContrast,
+                increaseBlackPoint: request.increaseBlackPoint
+            )
+        }
 
         guard !Task.isCancelled else { return }
 
@@ -239,17 +270,8 @@ struct ImageViewer: View {
         } else {
             displayImage = nil
             imageIsUnavailable = true
+            pageWithoutImage = request.pageID
         }
-    }
-
-    @concurrent
-    private nonisolated static func decode(_ source: PageImageSource, for request: ImageRequest) async -> CGImage? {
-        PlatformImage.processedCGImage(
-            from: source,
-            userRotation: request.rotation,
-            increaseContrast: request.increaseContrast,
-            increaseBlackPoint: request.increaseBlackPoint
-        )
     }
 }
 
@@ -323,14 +345,21 @@ private struct ZoomAccessibility: ViewModifier {
         content
             .accessibilityLabel("Page image")
             .accessibilityValue("Zoom \(Int(controller.zoomLevel * 100)) percent")
-            .accessibilityAction(named: "Zoom In") {
-                controller.zoomIn()
-            }
-            .accessibilityAction(named: "Zoom Out") {
-                controller.zoomOut()
-            }
-            .accessibilityAction(named: "Fit to Window") {
-                controller.zoomToFit()
-            }
+            .zoomAccessibilityActions(controller)
+    }
+}
+
+extension View {
+    /// Zooming as named actions, for a picture in the zoomable viewer.
+    func zoomAccessibilityActions(_ controller: ImageZoomController) -> some View {
+        accessibilityAction(named: "Zoom In") {
+            controller.zoomIn()
+        }
+        .accessibilityAction(named: "Zoom Out") {
+            controller.zoomOut()
+        }
+        .accessibilityAction(named: "Fit to Window") {
+            controller.zoomToFit()
+        }
     }
 }

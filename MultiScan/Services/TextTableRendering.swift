@@ -2,16 +2,15 @@
 //  TextTableRendering.swift
 //  MultiScan
 //
-//  macOS: native `NSTextTable` rendering and editing for MultiScan's inline tables.
+//  macOS: MultiScan's inline tables as native `NSTextTable`s, and back.
 //
-//  ## Two representations, one source of truth
-//  Tables are **stored** as reference attachments (`TextTableModel` JSON in a `.multiscantable` file inside the page's RTFD — see `InlineAttachments.swift`). That representation is portable: iOS/iPadOS, which have no `NSTextTable`, render it read-only through `TableAttachmentViewProvider`, CloudKit syncs it unchanged, and the export cache stays small.
+//  Tables are **stored and shown** as reference attachments (`TextTableModel` JSON in a `.multiscantable` file inside the page's RTFD — see `InlineAttachments.swift`), on every system. In the text views `TableAttachmentView` draws them, and on the Mac their cells are edited there.
 //
-//  On the Mac, the attachment is **expanded into real `NSTextTable` paragraphs** whenever text is loaded into a text view (editor, export preview, Digest) or exported (RTF → Pages, Word, TextEdit import real tables). AppKit lays the cells out, the user clicks into a cell and edits its text with normal typing undo, and the export carries the structure. On save, `collapsingTables(in:)` walks the paragraph styles back into `TextTableModel`s so the stored page never contains an `NSTextTable` — a Mac-edited table round-trips to an iPhone as the same attachment it always was.
+//  `NSTextTable` is only for text on its way out or in. A table in an exported file, or on the clipboard, is a real one that Pages, Word and TextEdit understand (`expandingTableAttachments`). A real one that is pasted into a page becomes an attachment (`collapsingTables`).
 //
-//  Cell contents are stored as plain strings in 2.0: formatting typed inside a cell survives the editing session but not the save (the cell text does). Adding/removing rows and columns has no UI yet.
+//  ⚠️ **No `NSTextTable` may get into a text view.** `NSTextView` switches to its old text engine at the first one and stays there for good, and in that engine attachment views don't work: every illustration was gone, from this page and from all those shown in the same view afterwards. (Up to a preview of 2.0 the editor and the Digest did show tables this way.)
 //
-//  ⚠️ REVIEW: confirm on macOS 27 that a TextKit 2 `NSTextView` lays out `NSTextTable` content without silently switching to the TextKit 1 compatibility engine (check `textView.textLayoutManager != nil` after loading a page with a table). If it does switch, the fallback is to keep tables as attachment views on the Mac too (`PageTextController` just skips the expansion).
+//  Cell contents are plain strings in 2.0. Adding and removing rows and columns has no UI yet.
 //
 
 #if os(macOS)
@@ -52,7 +51,7 @@ nonisolated enum TextTableRendering {
         return result
     }
 
-    /// Replaces every table reference attachment in `text` with native table paragraphs. No-op when there are none.
+    /// Replaces every table reference attachment in `text` with native table paragraphs, for text that leaves the app. No-op when there are none.
     static func expandingTableAttachments(in text: NSAttributedString, font: NSFont) -> NSAttributedString {
         guard RichTextArchiver.containsAttachments(text) else { return text }
         let result = NSMutableAttributedString(attributedString: text)
@@ -84,7 +83,7 @@ nonisolated enum TextTableRendering {
 
     // MARK: NSTextTable → model
 
-    /// Replaces every run of `NSTextTable` paragraphs in `text` with a table reference attachment, for storage. Text without tables is returned untouched.
+    /// Replaces every run of `NSTextTable` paragraphs in `text` with a table reference attachment, for the editor and for storage. Text without tables is returned untouched.
     static func collapsingTables(in text: NSAttributedString) -> NSAttributedString {
         guard text.length > 0 else { return text }
 
@@ -123,11 +122,21 @@ nonisolated enum TextTableRendering {
             let rowCount = (run.cells.map { $0.block.startingRow + $0.block.rowSpan }.max() ?? 0)
             let columnCount = max(run.table.numberOfColumns, run.cells.map { $0.block.startingColumn + $0.block.columnSpan }.max() ?? 0)
             guard rowCount > 0, columnCount > 0 else { continue }
+            // One cell is a frame around text, which mail and web pages are full of. The text stays text.
+            if rowCount == 1, columnCount == 1 {
+                result.enumerateAttribute(.paragraphStyle, in: run.range) { value, range, _ in
+                    guard let style = (value as? NSParagraphStyle)?.mutableCopy() as? NSMutableParagraphStyle else { return }
+                    style.textBlocks = []
+                    result.addAttribute(.paragraphStyle, value: style, range: range)
+                }
+                continue
+            }
 
             var grid = Array(repeating: Array(repeating: "", count: columnCount), count: rowCount)
             var firstRowAllBold = true
             for cell in run.cells {
-                var cellText = string.substring(with: cell.range)
+                // (A picture in a pasted table's cell has no place here.)
+                var cellText = string.substring(with: cell.range).strippingAttachmentCharacters()
                 if cellText.hasSuffix("\n") { cellText.removeLast() }
                 let row = cell.block.startingRow
                 let column = cell.block.startingColumn

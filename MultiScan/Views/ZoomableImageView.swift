@@ -523,12 +523,11 @@ private struct MacZoomableImageView: NSViewRepresentable {
 /// NSScrollView subclass owning all zoom/fit behavior. Fit maintenance runs
 /// synchronously in `setFrameSize`/`layout`, so the image tracks animated
 /// sidebar/inspector resizes without notification races.
-final class MacZoomableScrollView: NSScrollView, ImageZoomTarget, ViewerScrolling {
+final class MacZoomableScrollView: NSScrollView, ImageZoomTarget, ViewerScrolling, NSGestureRecognizerDelegate {
     weak var zoomController: ImageZoomController?
 
-    /// "Capture Artwork Here…" from the right-click menu; receives the normalized, upper-left-origin point.
+    /// "Capture Artwork Here…" from the context menu; receives the normalized, upper-left-origin point.
     var onCaptureArtwork: ((CGPoint) -> Void)?
-    private var pendingCapturePoint: CGPoint?
 
     /// Overlay: where the picture is, reported as it moves (`reportViewport`) — and through which an overlay asks for a part of it to be scrolled into view.
     weak var viewport: ViewerViewport? {
@@ -632,6 +631,8 @@ final class MacZoomableScrollView: NSScrollView, ImageZoomTarget, ViewerScrollin
         overlayDrag.isEnabled = false
         clipView.addGestureRecognizer(overlayDrag)
         overlayDragRecognizer = overlayDrag
+
+        for recognizer in [doubleClick, overlayClick, overlayDrag] { recognizer.delegate = self }
     }
 
     @available(*, unavailable)
@@ -743,8 +744,11 @@ final class MacZoomableScrollView: NSScrollView, ImageZoomTarget, ViewerScrollin
         let fit = min(viewport.width / image.size.width, viewport.height / image.size.height)
         let wasAtFit = lastFitScale == 0 || magnification <= lastFitScale + 0.001
 
+        // The limits still in force are the last picture's, and AppKit raises an exception — the app is gone — for a minimum above the maximum: for a small picture after a large scan the maximum has to go up first.
+        let maximum = max(fit * 10, 1.0)
+        if maximum > maxMagnification { maxMagnification = maximum }
         minMagnification = fit
-        maxMagnification = max(fit * 10, 1.0)
+        maxMagnification = maximum
 
         if pendingFitReset || wasAtFit || magnification < fit {
             magnification = fit
@@ -823,20 +827,16 @@ final class MacZoomableScrollView: NSScrollView, ImageZoomTarget, ViewerScrollin
 
     // MARK: Context menu (artwork capture)
 
-    /// Right-click on the page: offer to capture artwork at that spot — and whatever the overlay that is up has for that spot (`pointerMenuItems`), above it. The image view's frame equals the bitmap's pixel size (`imageScaling = .scaleNone`), so a point in its coordinates divided by its size *is* the normalized position — only the y axis needs flipping (AppKit is bottom-up).
-    override func rightMouseDown(with event: NSEvent) {
-        guard imageView.image != nil, imageView.bounds.width > 0, imageView.bounds.height > 0 else {
-            super.rightMouseDown(with: event)
-            return
-        }
+    /// A right-click on the page, or a Control-click: offer to capture artwork at that spot — and whatever the overlay that is up has for that spot (`pointerMenuItems`), above it. The image view's frame equals the bitmap's pixel size (`imageScaling = .scaleNone`), so a point in its coordinates divided by its size *is* the normalized position — only the y axis needs flipping (AppKit is bottom-up).
+    ///
+    /// Built here and not in `rightMouseDown(with:)`: AppKit asks this for both kinds of click, and sends the other for a real right-click only.
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard imageView.image != nil, imageView.bounds.width > 0, imageView.bounds.height > 0 else { return super.menu(for: event) }
         let point = imageView.convert(event.locationInWindow, from: nil)
         // Overlay: its own items for this place, and whether the viewer's are still offered beside them (an overlay that is a mode of the page claims the menu; the page is busy).
         let overlayItems = pointerLocation(atImagePoint: point).flatMap { pointerResponder?.pointerMenuItems(at: $0) } ?? []
         let offersCapture = onCaptureArtwork != nil && pointerResponder?.pointerClaims.contains(.contextMenu) != true
-        guard !overlayItems.isEmpty || offersCapture else {
-            super.rightMouseDown(with: event)
-            return
-        }
+        guard !overlayItems.isEmpty || offersCapture else { return super.menu(for: event) }
 
         let menu = NSMenu()
         for item in overlayItems {
@@ -844,22 +844,20 @@ final class MacZoomableScrollView: NSScrollView, ImageZoomTarget, ViewerScrollin
         }
         if offersCapture {
             if !overlayItems.isEmpty { menu.addItem(.separator()) }
-            // The menu action fires asynchronously; it reads the point from here.
-            pendingCapturePoint = CGPoint(
+            let normalized = CGPoint(
                 x: min(max(point.x / imageView.bounds.width, 0), 1),
                 y: min(max(1 - point.y / imageView.bounds.height, 0), 1)
             )
-            let capture = NSMenuItem(title: String(localized: "Capture Artwork Here…"), action: #selector(captureArtworkHere), keyEquivalent: "")
-            capture.target = self
-            menu.addItem(capture)
+            menu.addItem(ViewerMenuAction.menuItem(for: ViewerMenuItem(title: String(localized: "Capture Artwork Here…")) { [weak self] in
+                self?.onCaptureArtwork?(normalized)
+            }))
         }
-        NSMenu.popUpContextMenu(menu, with: event, for: self)
+        return menu
     }
 
-    @objc private func captureArtworkHere() {
-        guard let point = pendingCapturePoint else { return }
-        pendingCapturePoint = nil
-        onCaptureArtwork?(point)
+    /// A Control-click is for the context menu: no click, double click or drag of the viewer's or an overlay's. (A recognizer that takes it also keeps AppKit from asking for the menu.)
+    func gestureRecognizer(_ gestureRecognizer: NSGestureRecognizer, shouldAttemptToRecognizeWith event: NSEvent) -> Bool {
+        !event.modifierFlags.contains(.control)
     }
 
     /// Double-click toggles between fit and 2.5× fit at the click point.
@@ -1056,7 +1054,7 @@ final class MacZoomableScrollView: NSScrollView, ImageZoomTarget, ViewerScrollin
     }
 }
 
-/// What an overlay's item in the viewer's context menu does when it is chosen. A menu item holds its target weakly, so the item keeps this as its represented object.
+/// What an item in the viewer's context menu does when it is chosen. A menu item holds its target weakly, so the item keeps this as its represented object.
 private final class ViewerMenuAction: NSObject {
     private let run: () -> Void
 
@@ -1068,7 +1066,7 @@ private final class ViewerMenuAction: NSObject {
         run()
     }
 
-    /// A menu item for an overlay's item: its title, its checkmark, and this to run.
+    /// The menu item for `item`: its title, its checkmark, and this to run.
     static func menuItem(for item: ViewerMenuItem) -> NSMenuItem {
         let action = ViewerMenuAction(item.action)
         let menuItem = NSMenuItem(title: item.title, action: #selector(fire(_:)), keyEquivalent: "")
@@ -1499,9 +1497,14 @@ final class IOSZoomableScrollView: UIScrollView, UIScrollViewDelegate, UIContext
 
     private func animateZoom(to scale: CGFloat) {
         guard abs(scale - zoomScale) > 0.0001 else { return }
+        animatingZoom { setZoomScale(scale, animated: true) }
+    }
+
+    /// Runs `zoom`, which starts an animated zoom of the scroll view's own.
+    private func animatingZoom(_ zoom: () -> Void) {
         // Overlay: the geometry reported until the zoom ends is where the picture is going. (`scrollViewDidEndZooming` clears this; the timer is for a zoom that ends without it.)
         isAnimatingZoom = true
-        setZoomScale(scale, animated: true)
+        zoom()
         Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(500))
             self?.isAnimatingZoom = false
@@ -1514,7 +1517,7 @@ final class IOSZoomableScrollView: UIScrollView, UIScrollViewDelegate, UIContext
     @objc private func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
         let fit = minimumZoomScale
         if zoomScale > fit * 1.01 {
-            setZoomScale(fit, animated: true)
+            animateZoom(to: fit)
         } else {
             let point = gesture.location(in: imageView)
             let targetScale = min(fit * 2.5, maximumZoomScale)
@@ -1525,7 +1528,7 @@ final class IOSZoomableScrollView: UIScrollView, UIScrollViewDelegate, UIContext
                 width: size.width,
                 height: size.height
             )
-            zoom(to: rect, animated: true)
+            animatingZoom { zoom(to: rect, animated: true) }
         }
     }
 

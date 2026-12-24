@@ -7,7 +7,7 @@
 //  | Feature | Where | Its Debug settings |
 //  |---------|-------|--------------------|
 //  | Reading a page (the **Quality** OCR engine) | `AppleIntelligenceTranscriber.swift` | Settings ▸ OCR Engine |
-//  | The automatic title of a new import | `ProjectTitleSuggester.suggestTitle` | Settings ▸ Import and Storage, under "Automatically title projects" |
+//  | The automatic title of a new import | `ProjectTitleSuggester.proposeTitle` | Settings ▸ Import and Storage, under "Automatically title projects" |
 //  | Name suggestions while renaming | `ProjectTitleSuggester.titleSuggestions` | the section after that one |
 //
 //  ## Which model
@@ -18,62 +18,38 @@
 //
 //  Two things about guardrails that the picker can't say for itself (both from Apple's documentation):
 //  - `permissiveContentTransformations` applies to **text answers only**. A request for a `@Generable` type — both title features — runs the default guardrails whichever is chosen.
-//  - With permissive guardrails a page the model won't take doesn't throw: the refusal arrives *as the answer* ("Sorry, I can't help with that."). `AppleIntelligenceTranscriber` therefore checks that an answer is about as long as the page.
-//
-//  `#if canImport(FoundationModels)` guards the model code so the file compiles on any SDK.
+//  - With permissive guardrails a page the model won't take doesn't throw: the refusal arrives *as the answer* ("Sorry, I can't help with that."). `AppleIntelligenceTranscriber` therefore checks that an answer is about as long as the page and, on a page with little text, that the two have something in common.
 //
 
 import Foundation
-#if canImport(FoundationModels)
 import FoundationModels
-#endif
 
 /// The system's on-device language model, as far as an app can ask about it.
 nonisolated enum AppleIntelligence {
     /// Whether the model can run here right now: the device supports Apple Intelligence, it is turned on, and its model is on the device. Asked each time, never cached — it changes when the user switches Apple Intelligence on or off and when the model finishes downloading.
     static var isAvailable: Bool {
-        #if canImport(FoundationModels)
         if case .available = SystemLanguageModel.default.availability { return true }
         return false
-        #else
-        return false
-        #endif
     }
 
     /// The model's name as Apple gives it ("AFM 3 Core Advanced"), or `nil` where there is none to ask.
     static var modelName: String? {
-        #if canImport(FoundationModels)
         isAvailable ? SystemLanguageModel.default.variant.displayName : nil
-        #else
-        nil
-        #endif
     }
 
     /// The model's context window in tokens — instructions, prompt, images and answer together. It differs between models and can differ between devices with the same one.
     static var contextSize: Int? {
-        #if canImport(FoundationModels)
         isAvailable ? SystemLanguageModel.default.contextSize : nil
-        #else
-        nil
-        #endif
     }
 
     /// Whether the model takes images.
     static var readsImages: Bool {
-        #if canImport(FoundationModels)
         isAvailable && SystemLanguageModel.default.capabilities.contains(.vision)
-        #else
-        false
-        #endif
     }
 
     /// Whether the model can be asked to think before answering.
     static var supportsReasoning: Bool {
-        #if canImport(FoundationModels)
         isAvailable && SystemLanguageModel.default.capabilities.contains(.reasoning)
-        #else
-        false
-        #endif
     }
 }
 
@@ -164,7 +140,6 @@ nonisolated struct AppleIntelligenceOptions: Equatable, Sendable, Codable {
     }
 }
 
-#if canImport(FoundationModels)
 nonisolated extension AppleIntelligenceOptions {
     /// The system model with these guardrails.
     func makeModel() -> SystemLanguageModel {
@@ -200,7 +175,6 @@ nonisolated extension AppleIntelligenceOptions {
         return ContextOptions(includeSchemaInPrompt: includesSchemaInPrompt, reasoningLevel: level)
     }
 }
-#endif
 
 /// What a page's request to the system model is made of. **A Debug feature**, like `AppleIntelligenceOptions`: a Release build always reads with `standard`.
 ///

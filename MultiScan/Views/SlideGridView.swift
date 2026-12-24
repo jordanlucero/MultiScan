@@ -8,7 +8,7 @@
 //
 //  **Selecting several pages**: "Select" in the top bar turns on Select mode (`NavigationState.selection`, see `PageSelection.swift`). A tap then selects a page instead of going to it, the title counts the selection, and `PageSelectionBar` is pinned under the grid with what can be done — the same bar the thumbnail sidebar shows on iPad. Dragging a selected page moves the whole selection. The mode ends with Done, and with the sheet.
 //
-//  2.0: feature parity with the thumbnail sidebar — the grid filters by review status and by chapter (`NavigationState.activeStatusFilter` and `chapterFilter` — the project's own, so the sidebar and the grid always agree) as well as by text, syncs the text into `NavigationState` so Previous/Next honor the filter, and shows pages in the same collapsible chapter sections (`ChapterSectionHeader` — the same header, with its review badge and its title typed in place — fold state shared through `NavigationState.collapsedChapters`) with the same collection-aware drag reordering (see `ThumbnailPageList`). The search field sits in the bottom bar with the status filter next to it (`DefaultToolbarItem(kind: .search, placement: .bottomBar)` + a `ToolbarItem` — the iOS 26 Mail/Messages arrangement), so the sheet's top bar keeps just the title and the add/done actions.
+//  2.0: feature parity with the thumbnail sidebar — the grid filters by review status and by chapter (`NavigationState.activeStatusFilter` and `chapterFilter` — the project's own, so the sidebar and the grid always agree) as well as by text (`activeSearchText`, also the project's: Previous/Next go on honoring the search when the sheet is gone, and the field shows it when the sheet is back), and shows pages in the same collapsible chapter sections (`ChapterSectionHeader` — the same header, with its review badge and its title typed in place — fold state shared through `NavigationState.collapsedChapters`) with the same collection-aware drag reordering (see `ThumbnailPageList`). The search field sits in the bottom bar with the status filter next to it (`DefaultToolbarItem(kind: .search, placement: .bottomBar)` + a `ToolbarItem` — the iOS 26 Mail/Messages arrangement), so the sheet's top bar keeps just the title and the add/done actions.
 //
 
 #if os(iOS)
@@ -25,14 +25,14 @@ struct SlideGridView: View {
     /// Pages are being added to the project: a spinner is pinned to the bottom of the grid.
     var isAddingPages = false
 
-    /// Position-aware callbacks for adding pages.
-    /// `insertAfter` is the page number to insert after (0 = insert at beginning, nil = append to end).
-    var onAddPhotos: ((_ insertAfter: Int?, _ items: [PhotosPickerItem]) -> Void)? = nil
-    var onAddFiles: ((_ insertAfter: Int?, _ urls: [URL]) -> Void)? = nil
-    /// Page actions that are presented by the review view, not by this sheet (artwork capture, separate / rejoin, read again). The grid dismisses itself before handing one over — iOS presents one sheet per host.
+    /// Callbacks for adding pages, at a place in the project (nil = at the end).
+    let onAddPhotos: (_ insertion: PageInsertion?, _ items: [PhotosPickerItem]) -> Void
+    let onAddFiles: (_ insertion: PageInsertion?, _ urls: [URL]) -> Void
+    /// The file browser failed. The review view says so, once this sheet is gone.
+    let onAddFailed: (any Error) -> Void
+    /// What the page menus can ask the review view to do. See `cellActions`.
     var actions = PageActions()
 
-    @State private var searchText = ""
     /// What the cells' context menus have asked for (delete confirmation, printed-number alert, share).
     @State private var menuRequests = PageMenuRequests()
     private let pipeline = ProjectImportPipeline.shared
@@ -41,7 +41,10 @@ struct SlideGridView: View {
     @State private var showFileImporter = false
 
     /// Tracks where new pages should be inserted (nil = append to end)
-    @State private var insertTargetPageNumber: Int?
+    @State private var insertion: PageInsertion?
+
+    /// Every draft illustration, in one query, as in `ThumbnailPageList`.
+    @Query(filter: #Predicate<PageCapture> { $0.isDraft }) private var draftCaptures: [PageCapture]
 
     private let columns = [
         GridItem(.flexible(), spacing: 12),
@@ -49,64 +52,30 @@ struct SlideGridView: View {
         GridItem(.flexible(), spacing: 12)
     ]
 
-    private var filterOption: PageFilterOption {
-        navigationState.activeStatusFilter
-    }
-
-    private var isAnyFilterActive: Bool {
-        filterOption != .all || !searchText.isEmpty || navigationState.isChapterFilterActive
-    }
-
-    private var filteredPages: [Page] {
-        _ = navigationState.pageOrderVersion
-        return PageFilter.apply(to: document.unwrappedPages, option: filterOption, chapters: navigationState.chapterFilter, searchText: searchText)
-    }
-
-    private var hasAddCallbacks: Bool {
-        onAddPhotos != nil || onAddFiles != nil
-    }
-
-    /// The context-menu actions for a cell. The pickers are presented from inside this sheet, so inserting stays local and hands the result up; everything the review view presents itself is forwarded after this sheet dismisses.
+    /// The context-menu actions for a cell. The pickers are presented from inside this sheet, so inserting stays local and hands the result up. Everything else is for the review view, which can't present anything while this sheet is up (iOS presents one sheet per host): the grid dismisses itself and hands the action over when it is gone.
     private var cellActions: PageActions {
-        var result = PageActions()
-        if onAddPhotos != nil {
-            result.insertFromPhotos = { insertAfter in
-                insertTargetPageNumber = insertAfter
+        PageActions(isPerformingOperation: actions.isPerformingOperation) { action in
+            switch action {
+            case .insertFromPhotos(let place):
+                insertion = place
                 showPhotoPicker = true
-            }
-        }
-        if onAddFiles != nil {
-            result.insertFromFiles = { insertAfter in
-                insertTargetPageNumber = insertAfter
+            case .insertFromFiles(let place):
+                insertion = place
                 showFileImporter = true
-            }
-        }
-        func forwarding<Subject>(_ action: ((Subject) -> Void)?) -> ((Subject) -> Void)? {
-            guard let action else { return nil }
-            return { subject in
+            default:
                 dismiss()
-                action(subject)
+                Task {
+                    try? await Task.sleep(for: .milliseconds(350))
+                    actions.perform(action)
+                }
             }
         }
-        result.captureArtwork = forwarding(actions.captureArtwork)
-        result.separate = forwarding(actions.separate)
-        result.rejoin = forwarding(actions.rejoin)
-        result.viewOriginalScan = forwarding(actions.viewOriginalScan)
-        result.recognizeAgain = forwarding(actions.recognizeAgain)
-        result.restoreVisionText = forwarding(actions.restoreVisionText)
-        result.exportPages = forwarding(actions.exportPages)
-        if let openPageNumbering = actions.openPageNumbering {
-            result.openPageNumbering = {
-                dismiss()
-                openPageNumbering()
-            }
-        }
-        return result
     }
 
     var body: some View {
-        let pages = filteredPages
-        let sections = ChapterSections.sections(for: pages)
+        let sections = navigationState.listedSections(of: document)
+        let pages = sections.flatMap(\.pages)
+        let pagesWithDrafts = Set(draftCaptures.compactMap { $0.page?.persistentModelID })
         let collapsed = navigationState.collapsedChapters
         let labels = document.pageLabels()
         let activity = pipeline.activity(for: document)
@@ -114,7 +83,7 @@ struct SlideGridView: View {
         let reviewProgress = ChapterSections.reviewProgress(for: document.sortedPages)
         let selectedIDs = navigationState.selection.ids
         let isSelecting = navigationState.selection.isSelecting
-        let isReorderEnabled = !isAnyFilterActive && activity == nil
+        let isReorderEnabled = !navigationState.isFilterActive && activity == nil
 
         NavigationStack {
             ScrollViewReader { proxy in
@@ -135,6 +104,7 @@ struct SlideGridView: View {
                                             page: page,
                                             isSelected: currentPageNumber == page.pageNumber,
                                             label: labels[page.pageNumber],
+                                            hasDraftCaptures: pagesWithDrafts.contains(page.persistentModelID),
                                             activity: activity,
                                             isInSelection: selectedIDs.contains(page.persistentModelID),
                                             showsSelectionMark: isSelecting
@@ -171,8 +141,8 @@ struct SlideGridView: View {
                 .pageSelectionDrag(navigationState: navigationState, isEnabled: isReorderEnabled)
 
                 if pages.isEmpty {
-                    if isAnyFilterActive {
-                        ContentUnavailableView.search(text: searchText)
+                    if navigationState.isFilterActive {
+                        ContentUnavailableView.search(text: navigationState.activeSearchText)
                             .padding(.top, 40)
                     } else if activity != nil {
                         // A project opened in the first moments of its import: the pages are on their way in. (Not "No Results" — nothing was searched for.)
@@ -186,7 +156,7 @@ struct SlideGridView: View {
             // A chapter being named: from a cell's menu here, or from the review view's Chapter tool, which opens this sheet for it (there is no other place on iPhone to type a chapter's title in).
             .onChange(of: navigationState.chapterBeingTitled, initial: true) { _, chapter in
                 guard let chapter else { return }
-                // A chapter whose first page the filter hides has no header here: it keeps the name it was marked with.
+                // The page isn't in this project any more.
                 guard pages.contains(where: { $0.persistentModelID == chapter }) else {
                     navigationState.endTitlingChapter()
                     return
@@ -194,6 +164,13 @@ struct SlideGridView: View {
                 if navigationState.revealsChapterBeingTitled {
                     withAnimation { proxy.scrollTo(chapter, anchor: .center) }
                 }
+            }
+            .onAppear {
+                // Open at the current page, even if its chapter was folded earlier — or at the chapter being named, just above.
+                navigationState.revealCurrentPage()
+                guard navigationState.chapterBeingTitled == nil, let page = navigationState.currentPage else { return }
+                // A moment later: the cells of a chapter that has just been unfolded aren't there yet. To the top, because the sheet hasn't got its height yet either: centered, the page came out behind the search field (iOS 27.3).
+                Task { proxy.scrollTo(page.persistentModelID, anchor: .top) }
             }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -211,8 +188,8 @@ struct SlideGridView: View {
                 }
             }
             .animation(.default, value: isSelecting)
-            // A selected page the grid stops showing (a filter, a search, a deletion) stops being selected.
-            .onChange(of: pages.map(\.persistentModelID)) { _, visible in
+            // A selected page the grid stops showing (a filter, a search, a deletion, its chapter folded) stops being selected.
+            .onChange(of: navigationState.listedPageIDs(in: sections)) { _, visible in
                 navigationState.pruneSelection(toVisible: Set(visible))
             }
             // The selection doesn't outlive the grid: nothing else on iPhone shows it.
@@ -220,29 +197,27 @@ struct SlideGridView: View {
             .pageMenuDialogs(menuRequests, navigationState: navigationState)
             // The "which model?" question for pages added from this sheet: it is the frontmost presenter while it is up.
             .engineChoicePrompt()
-            .searchable(text: $searchText, prompt: "Search")
+            // And the question before the pages of a project that hasn't arrived completely are changed.
+            .incompleteProjectQuestion(for: navigationState)
+            .searchable(text: Bindable(navigationState).activeSearchText, prompt: "Search")
             .navigationTitle(isSelecting ? selectionTitle(count: selectedIDs.count) : Text("Pages"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 // While pages are being selected the top bar is about the selection: Done ends it, and adding pages and closing the grid wait.
-                if !isSelecting, hasAddCallbacks {
+                if !isSelecting {
                     ToolbarItem(placement: .navigation) {
                         Menu {
-                            if onAddPhotos != nil {
-                                Button {
-                                    insertTargetPageNumber = nil
-                                    showPhotoPicker = true
-                                } label: {
-                                    Label("From Photos…", systemImage: "photo.on.rectangle")
-                                }
+                            Button {
+                                insertion = nil
+                                showPhotoPicker = true
+                            } label: {
+                                Label("From Photos…", systemImage: "photo.on.rectangle")
                             }
-                            if onAddFiles != nil {
-                                Button {
-                                    insertTargetPageNumber = nil
-                                    showFileImporter = true
-                                } label: {
-                                    Label("From Files…", systemImage: "folder")
-                                }
+                            Button {
+                                insertion = nil
+                                showFileImporter = true
+                            } label: {
+                                Label("From Files…", systemImage: "folder")
                             }
                         } label: {
                             Image(systemName: "plus")
@@ -290,27 +265,20 @@ struct SlideGridView: View {
             .photoPagesPicker(isPresented: $showPhotoPicker, selection: $selectedPhotos)
             .onChange(of: selectedPhotos) { _, items in
                 guard !items.isEmpty else { return }
-                onAddPhotos?(insertTargetPageNumber, items)
+                onAddPhotos(insertion, items)
                 selectedPhotos = []
-                insertTargetPageNumber = nil
+                insertion = nil
             }
             .fileImporter(
                 isPresented: $showFileImporter,
                 allowedContentTypes: [.image, .pdf, .folder],
                 allowsMultipleSelection: true
             ) { result in
-                if case .success(let urls) = result {
-                    onAddFiles?(insertTargetPageNumber, urls)
+                switch result {
+                case .success(let urls): onAddFiles(insertion, urls)
+                case .failure(let error): onAddFailed(error)
                 }
-                insertTargetPageNumber = nil
-            }
-            .onAppear {
-                // Open on the current page's chapter, even if it was folded earlier.
-                navigationState.revealCurrentPage()
-            }
-            // Filter-aware Previous/Next on iPhone too.
-            .onChange(of: searchText, initial: true) { _, newValue in
-                navigationState.activeSearchText = newValue
+                insertion = nil
             }
         }
     }
@@ -334,6 +302,8 @@ struct SlideGridCell: View {
     let page: Page
     let isSelected: Bool
     let label: PageDisplayLabel
+    /// Whether the page has illustrations still flagged as drafts (see `ThumbnailView`).
+    var hasDraftCaptures = false
     var activity: ImportActivity?
     /// One of the pages selected in Select mode (see `ThumbnailView.isInSelection`).
     var isInSelection = false
@@ -358,6 +328,12 @@ struct SlideGridCell: View {
                             .stroke(Color.accentColor, lineWidth: 2)
                     }
                 }
+                .overlay(alignment: .bottomLeading) {
+                    if hasDraftCaptures {
+                        DraftIllustrationsFlag()
+                            .padding(4)
+                    }
+                }
                 .overlay(alignment: .bottomTrailing) {
                     if showsSelectionMark {
                         PageSelectionMark(isSelected: isInSelection)
@@ -379,7 +355,19 @@ struct SlideGridCell: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(label.short)
+        .modifier(SpokenPageState(page: page, hasDraftCaptures: hasDraftCaptures, activity: activity))
         .accessibilityAddTraits(isSelected || isInSelection ? .isSelected : [])
+    }
+}
+
+/// A type of its own, so that it, and not the cell, is what an import that goes on to the next page re-evaluates.
+private struct SpokenPageState: ViewModifier {
+    let page: Page
+    let hasDraftCaptures: Bool
+    let activity: ImportActivity?
+
+    func body(content: Content) -> some View {
+        content.accessibilityValue(page.spokenState(hasDraftCaptures: hasDraftCaptures, reading: ImportActivity.status(of: page, in: activity)))
     }
 }
 
@@ -399,7 +387,7 @@ struct SlideGridCell: View {
     let navigationState = NavigationState()
     navigationState.setupNavigation(for: document)
 
-    return SlideGridView(document: document, navigationState: navigationState, onAddPhotos: { _, _ in }, onAddFiles: { _, _ in })
+    return SlideGridView(document: document, navigationState: navigationState, onAddPhotos: { _, _ in }, onAddFiles: { _, _ in }, onAddFailed: { _ in })
         .modelContainer(container)
 }
 

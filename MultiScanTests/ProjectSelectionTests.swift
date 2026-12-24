@@ -64,10 +64,11 @@ struct ProjectSelectionTests {
         home.choose(documents[1], modifiers: [])
         #expect(home.selection.ids == ids([documents[2]]))
 
+        // ⇧ selects through, from the last project tapped, and replaces what was selected.
         home.choose(documents[0], modifiers: .shift)
-        #expect(home.selection.ids == ids(Array(documents[0...2])))
+        #expect(home.selection.ids == ids(Array(documents[0...1])))
 
-        home.finish()
+        home.selection.end()
         #expect(!home.selection.isSelecting)
         #expect(home.selection.isEmpty)
     }
@@ -118,6 +119,7 @@ struct ProjectSelectionTests {
         geometry.setFrame(CGRect(x: 0, y: 0, width: 100, height: 150), for: order[0])
         geometry.setFrame(CGRect(x: 120, y: 0, width: 100, height: 150), for: order[1])
         geometry.setFrame(CGRect(x: 0, y: 170, width: 100, height: 150), for: order[2])
+        for id in order { geometry.cardAppeared(id) }
 
         #expect(geometry.id(at: CGPoint(x: 130, y: 20)) == order[1])
         #expect(geometry.id(at: CGPoint(x: 110, y: 20)) == nil)
@@ -130,6 +132,32 @@ struct ProjectSelectionTests {
 
         geometry.prune(to: [order[0]])
         #expect(geometry.ids(intersecting: CGRect(x: 0, y: 0, width: 500, height: 500)) == [order[0]])
+    }
+
+    /// The grid doesn't say where a card that has scrolled away would be now. Selected all the same, it would be deleted with the others, unseen.
+    @Test func aCardThatHasScrolledAwayIsNotSelected() {
+        let (_, documents) = makeContext(["A", "B"])
+        let order = documents.map(\.persistentModelID)
+        let geometry = ProjectGridGeometry()
+        let everywhere = CGRect(x: 0, y: 0, width: 500, height: 500)
+        geometry.setFrame(CGRect(x: 0, y: 0, width: 100, height: 150), for: order[0])
+        geometry.setFrame(CGRect(x: 120, y: 0, width: 100, height: 150), for: order[1])
+        for id in order { geometry.cardAppeared(id) }
+
+        geometry.cardDisappeared(order[0])
+        #expect(geometry.ids(intersecting: everywhere) == [order[1]])
+        #expect(geometry.id(at: CGPoint(x: 10, y: 10)) == nil)
+
+        // Back where it was: the grid doesn't report the frame again.
+        geometry.cardAppeared(order[0])
+        #expect(geometry.ids(intersecting: everywhere) == Set(order))
+
+        // The grid scrolls while a rectangle is drawn: a card already in it stays in it, until the next one.
+        geometry.beginTracking()
+        geometry.cardDisappeared(order[1])
+        #expect(geometry.ids(intersecting: everywhere) == Set(order))
+        geometry.endTracking()
+        #expect(geometry.ids(intersecting: everywhere) == [order[0]])
     }
 }
 
@@ -303,13 +331,68 @@ struct ProjectCombineTests {
 
         // A project that says it has more pages than are here is still arriving from iCloud: its other pages would arrive for a project that is gone.
         b.totalPages = 4
-        #expect(ProjectCombiner.obstacle(to: [a, b]) == .downloading)
-        #expect(throws: ProjectCombiner.CombineError.blocked(.downloading)) {
+        #expect(ProjectCombiner.obstacle(to: [a, b], isSyncing: true) == .downloading)
+        // Without sync they aren't on their way, and waiting for them is no use.
+        #expect(ProjectCombiner.obstacle(to: [a, b], isSyncing: false) == .incomplete)
+        #expect(throws: ProjectCombiner.CombineError.blocked(.incomplete)) {
             try ProjectCombiner.combine([a, b], named: "A", context: context)
         }
         #expect(try projectCount(in: context) == 2)
         #expect(plainTexts(of: a) == ["a1"])
         #expect(plainTexts(of: b) == ["b1"])
+    }
+
+    /// The way a deletion on another device arrives: in the store, while the objects held here still look alive, pages and all. Pages moved into such a project would be gone with the next save.
+    @Test(arguments: [0, 1])
+    func aProjectDeletedElsewhereStopsTheCombination(index: Int) throws {
+        let context = container.mainContext
+        let projects = ["A", "B", "C"].map { Fixtures.makeProject(named: $0, texts: ["\($0)1", "\($0)2"], in: context) }
+        let id = projects[index].persistentModelID
+        // A change not saved yet must not make it look as if it were there.
+        projects[index].emoji = "📎"
+
+        let elsewhere = ModelContext(container)
+        elsewhere.delete(try #require(try elsewhere.fetch(FetchDescriptor<Document>(predicate: #Predicate { $0.persistentModelID == id })).first))
+        try elsewhere.save()
+        #expect(projects[index].isLive)
+
+        #expect(throws: ProjectCombiner.CombineError.projectDeleted) {
+            try ProjectCombiner.combine(projects, named: "All", context: context)
+        }
+        let store = ModelContext(container)
+        let left = try store.fetch(FetchDescriptor<Document>(sortBy: [SortDescriptor(\.name)]))
+        #expect(left.map(\.name) == ["A", "B", "C"].filter { $0 != ["A", "B"][index] })
+        #expect(left.allSatisfy { plainTexts(of: $0) == ["\($0.name)1", "\($0.name)2"] })
+    }
+
+    /// The user is told that nothing was combined. So the next save that works must not write it after all.
+    @Test func aMoveThatCannotBeSavedIsTakenBack() throws {
+        let context = container.mainContext
+        let a = Fixtures.makeProject(named: "A", texts: ["a1", "a2"], in: context)
+        let b = Fixtures.makeProject(named: "B", texts: ["b1", "b2"], in: context)
+        b.emoji = "📎"
+        b.cachedStorageBytes = 5_000
+        PageNumbering.startNumbering(at: Fixtures.sortedPages(of: b)[1], style: .arabic, startValue: 7, in: b)
+        let scan = SharedScan(imageData: Data([1, 2, 3, 4]), originalFileName: "spread.jpg", document: b)
+        context.insert(scan)
+        try context.save()
+
+        #expect(throws: CocoaError.self) {
+            try ProjectCombiner.combine([a, b], named: "Both", context: context) { _ in throw CocoaError(.fileWriteOutOfSpace) }
+        }
+        try context.save()
+
+        let store = ModelContext(container)
+        let projects = try store.fetch(FetchDescriptor<Document>(sortBy: [SortDescriptor(\.name)]))
+        #expect(projects.map(\.name) == ["A", "B"])
+        #expect(projects.map(\.totalPages) == [2, 2])
+        #expect(projects.map(\.emoji) == [nil, "📎"])
+        #expect(projects.map(\.cachedStorageBytes) == [0, 5_000])
+        #expect(projects.map { plainTexts(of: $0) } == [["a1", "a2"], ["b1", "b2"]])
+        #expect(projects.map { Fixtures.sortedPages(of: $0).map(\.pageNumber) } == [[1, 2], [1, 2]])
+        #expect(projects.map { $0.pageLabels().printed } == [[:], [2: "7"]])
+        #expect(projects.map(\.unwrappedSharedScans.count) == [0, 1])
+        #expect(projects.allSatisfy { TextExportCacheService.loadFreshCache(from: $0)?.pages.count == 2 })
     }
 
     /// Against a store on disk, read back through a second container: what the cascade on a deleted project takes with it is decided by what was saved, and an in-memory store forgives more.
@@ -350,6 +433,35 @@ struct ProjectCombineTests {
         #expect(Fixtures.sortedPages(of: combined).map(\.attributedText.string) == ["one 1", "one 2", "two 1", "two 2", "two 3"])
         #expect(SchemaValidationService.validateDocument(combined).isEmpty)
         #expect(TextExportCacheService.loadFreshCache(from: combined)?.pages.count == 5)
+    }
+
+    /// The scan object of a page separated earlier still has the image it was made with, and the move writes its whole row.
+    @Test func aScanOptimizedOnAnotherDeviceStaysOptimized() throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "combine-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let container = try ModelContainer(
+            for: Document.self, Page.self, PageCapture.self, SharedScan.self, SchemaMetadata.self,
+            configurations: ModelConfiguration(url: folder.appending(path: "store.sqlite"), cloudKitDatabase: .none)
+        )
+        let context = container.mainContext
+        let a = Fixtures.makeProject(named: "A", texts: ["a1"], in: context)
+        let b = Fixtures.makeProject(named: "B", texts: ["left", "right"], in: context)
+        let scan = SharedScan(imageData: Data(repeating: 1, count: 2_000_000), originalFileName: "spread.jpg", document: b)
+        context.insert(scan)
+        for page in Fixtures.sortedPages(of: b) { page.sharedScan = scan }
+        try context.save()
+        #expect(scan.imageData?.count == 2_000_000)
+
+        let elsewhere = ModelContext(container)
+        try #require(elsewhere.fetch(FetchDescriptor<SharedScan>()).first).imageData = Data(repeating: 2, count: 1_500_000)
+        try elsewhere.save()
+
+        try ProjectCombiner.combine([a, b], named: "A", context: context)
+
+        let stored = try #require(ModelContext(container).fetch(FetchDescriptor<SharedScan>()).first)
+        #expect(stored.document?.name == "A")
+        #expect(stored.imageData == Data(repeating: 2, count: 1_500_000))
     }
 }
 

@@ -126,7 +126,6 @@ struct IncrementalImportTests {
         let cache = try #require(TextExportCacheService.loadFreshCache(from: document))
         #expect(cache.pages.map(\.pageNumber) == [1, 2, 3])
         #expect(cache.pages[0].plainText.contains("FIRST"))
-        #expect(document.cachedStorageBytes > 0)
     }
 
     @Test("While the engine is still being chosen, the project and its pages are already there")
@@ -178,19 +177,15 @@ struct IncrementalImportTests {
         }
         let oldPages = Fixtures.sortedPages(of: document)
 
-        let result = try await pipeline.addPages(
+        try await pipeline.addPages(
             to: document,
             images: [
                 (data: Self.textScan("NEWPAGE ALPHA"), fileName: "new-1.jpg"),
                 (data: Self.textScan("NEWPAGE BETA"), fileName: "new-2.jpg"),
             ],
             insertAfter: 1,
-            in: context,
             engine: vision
         )
-
-        #expect(result.firstNewPageNumber == 2)
-        #expect(!result.isAppend)
 
         let pages = Fixtures.sortedPages(of: document)
         #expect(pages.map(\.pageNumber) == [1, 2, 3, 4])
@@ -220,35 +215,32 @@ struct IncrementalImportTests {
         final class Seen { var atSecondRead: [String?] = []; var order: [String] = [] }
         let seen = Seen()
         let pipeline = self.pipeline
-        let context = self.context
         let vision = self.vision
 
         // Two additions asked for one right after the other. Read up front, both sets of files were in hand (a PDF: rendered) before the first page of either was in the project.
         let first = Task {
-            try await pipeline.addPages(to: document, in: context, engine: vision) {
+            try await pipeline.addPages(to: document, engine: vision) {
                 seen.order.append("first read")
                 return [(data: Self.textScan("FIRSTADDED"), fileName: "first.jpg")]
             }
         }
         let second = Task {
-            try await pipeline.addPages(to: document, in: context, engine: vision) {
+            try await pipeline.addPages(to: document, engine: vision) {
                 seen.order.append("second read")
                 // The first addition is in the project, and read, by the time the second one's files are touched.
                 seen.atSecondRead = Fixtures.sortedPages(of: document).filter { $0.recognitionState == .recognized }.map(\.originalFileName)
                 return [(data: Self.textScan("SECONDADDED"), fileName: "second.jpg")]
             }
         }
-        _ = try await first.value
-        let result = try await second.value
+        try await first.value
+        try await second.value
 
         #expect(seen.order == ["first read", "second read"])
         #expect(seen.atSecondRead == ["page-1.jpg", "first.jpg"])
-        #expect(result.firstNewPageNumber == 3)
         #expect(Fixtures.sortedPages(of: document).map(\.originalFileName) == ["page-1.jpg", "first.jpg", "second.jpg"])
 
         // Nothing to add is not an error, and nothing is added.
-        let nothing = try await pipeline.addPages(to: document, in: context, engine: vision) { [] }
-        #expect(nothing.firstNewPageNumber == nil)
+        try await pipeline.addPages(to: document, engine: vision) { [] }
         #expect(document.totalPages == 3)
     }
 
@@ -283,6 +275,11 @@ struct IncrementalImportTests {
         #expect(pages[1].plainText.contains("RIGHTSIDE"))
         #expect(pages[2].plainText.contains("AFTERWARD"))
 
+        // The storage figure, kept in small steps, is what counting everything comes to: images, thumbnails, layouts, text and the text cache.
+        let figure = document.cachedStorageBytes
+        document.recalculateStorageSize()
+        #expect(figure == document.cachedStorageBytes)
+
         // One scan, stored once, shown by both pages; the single page keeps its own image.
         #expect(document.unwrappedSharedScans.count == 1)
         #expect(pages[0].sharedScan === pages[1].sharedScan)
@@ -291,6 +288,41 @@ struct IncrementalImportTests {
         #expect(pages[2].sharedScan == nil && pages[2].imageData != nil)
         #expect(pages.allSatisfy { $0.recognitionState == .recognized })
         #expect(TextExportCacheService.loadFreshCache(from: document)?.pages.count == 3)
+    }
+
+    @Test("The storage figure has the images from the moment the pages are in, not from the end of the import")
+    func theStorageFigureSurvivesAnInterruption() async throws {
+        let name = "Counted \(UUID().uuidString.prefix(8))"
+        let images = (1...3).map { (data: Self.textScan("HEADING \($0)"), fileName: "\($0).jpg") }
+        var figure: Int64?
+        let uuid = try await pipeline.createProject(named: name, images: images, engine: vision) { fraction in
+            // The app could quit here, with two pages to go.
+            if figure == nil, fraction > 0 { figure = (try? project(named: name))?.cachedStorageBytes }
+        }
+        let document = try #require(ProjectMaintenance.document(uuid: uuid, context: context))
+        defer {
+            context.delete(document)
+            try? context.save()
+        }
+        #expect(try #require(figure) > Int64(images.reduce(0) { $0 + $1.data.count }))
+
+        // Added to, it stays exact.
+        try await pipeline.addPages(to: document, images: Array(images.prefix(1)), insertAfter: 1, engine: vision)
+        let kept = document.cachedStorageBytes
+        document.recalculateStorageSize()
+        #expect(kept == document.cachedStorageBytes)
+    }
+
+    @Test("Settings changed by a test don't reach the preferences of whoever runs it")
+    func testsHaveSettingsOfTheirOwn() {
+        let settings = OCREngineSettings.shared
+        let wasEnabled = settings.smartSeparateEnabled
+        defer { settings.smartSeparateEnabled = wasEnabled }
+        let stored = UserDefaults.standard.object(forKey: "ocrSmartSeparateEnabled") as? Bool
+        for value in [true, false] {
+            settings.smartSeparateEnabled = value
+            #expect(UserDefaults.standard.object(forKey: "ocrSmartSeparateEnabled") as? Bool == stored)
+        }
     }
 
     @Test("Imported with “Don’t Recognize Text”, pages have no text — and what Apple Vision read is on them all the same")
@@ -400,14 +432,58 @@ struct ImportActivityTests {
             totalCount: 4
         )
 
-        #expect(activity.status(of: read) == nil)
-        #expect(activity.status(of: waiting[0]) == .reading)
-        #expect(activity.status(of: waiting[1]) == .queued)
+        #expect(ImportActivity.status(of: read, in: activity) == nil)
+        #expect(ImportActivity.status(of: waiting[0], in: activity) == .reading)
+        #expect(ImportActivity.status(of: waiting[1], in: activity) == .queued)
         // Not in this import's queue: another device's page, or one an interrupted import left behind.
-        #expect(activity.status(of: waiting[2]) == .waiting)
+        #expect(ImportActivity.status(of: waiting[2], in: activity) == .waiting)
         #expect(ImportActivity.status(of: waiting[0], in: nil) == .waiting)
         #expect(activity.fraction == 0.25)
         #expect(document.pendingPages.count == 3)
+    }
+
+    @Test func thePageBeingReadGoesByTheNameItHasInThePageList() {
+        #expect(ImportStatusView.headline(forReading: .plain(number: 45, total: 50)) == "Processing Page 45 of 50…")
+        #expect(ImportStatusView.headline(forReading: .printed("37", number: 45, total: 50)) == "Processing Page 37 (import page 45 of 50)…")
+        #expect(ImportStatusView.headline(forReading: .unnumbered(number: 3, total: 1200)) == "Processing Import Page 3 of 1200…")
+    }
+
+    @Test func aPageWithoutTextSaysWhy() {
+        typealias Cause = EmptyPageTextView.Cause
+        #expect(Cause(provenance: OCREngineKind.noTextProvenance) == .notAskedFor)
+        #expect(Cause(provenance: RecognitionProblem.imageUnavailable.failureProvenance) == .unreadable(reason: RecognitionProblem.imageUnavailable.text))
+        // Read, by whatever engine, and nothing there.
+        for provenance in ["vision", "appleintelligence", RecognitionProblem.emptyAnswer.fallbackProvenance, nil] {
+            #expect(Cause(provenance: provenance) == .blank)
+        }
+    }
+
+    @Test func theProgressOfTheQueueKeepsMovingAndNeverGoesBack() {
+        var progress = ImportQueueProgress()
+        var last = 0.0
+        func step(finished: Int, of jobs: Int, reading: Double, done: Bool) {
+            progress.update(finishedJobs: finished, jobs: jobs, reading: reading, somethingGotDone: done)
+            #expect(progress.fraction >= last)
+            last = progress.fraction
+        }
+        step(finished: 0, of: 1, reading: 0, done: false)
+        #expect(last == 0)
+        // An 800-page PDF is rendered: every page shows, and most of the bar is left for reading.
+        for _ in 0..<800 {
+            let before = last
+            step(finished: 0, of: 1, reading: 0, done: true)
+            #expect(last > before)
+        }
+        #expect(last < 0.5)
+        step(finished: 0, of: 1, reading: 0.8, done: true)
+        #expect(last == 0.8)
+        // Another import joins the queue.
+        step(finished: 0, of: 2, reading: 0.9, done: true)
+        #expect(last < 1)
+        step(finished: 1, of: 2, reading: 0.8, done: true)
+        #expect(last == 0.9)
+        step(finished: 1, of: 2, reading: 1, done: true)
+        #expect(last == 1)
     }
 
     @Test func aPendingPageHasNoTextAndBecomesRecognizedWhenWrittenInto() {
@@ -495,7 +571,7 @@ struct ImportActivityTests {
         let request = ProjectImportPipeline.replacementRequest(for: server, among: [vision, listedAgain, other], catalog: nil)
         #expect(request.options.map(\.title) == ["Apple Vision", "qwen"])
         #expect(request.unresponsive?.configuration == server)
-        #expect(request.unresponsiveMessage(for: try #require(request.unresponsive)) == "gemma isn't responding. Choose a model for this import:")
+        #expect(request.unresponsiveMessage(for: try #require(request.unresponsive)) == "gemma isn’t responding. Choose a model for this import:")
         // With nothing else on the server, Apple Vision is the one other model on offer.
         #expect(ProjectImportPipeline.replacementRequest(for: server, among: [vision], catalog: nil).options.map(\.title) == ["Apple Vision"])
 

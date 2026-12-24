@@ -146,7 +146,7 @@ struct PictureWarpTests {
         let corners = projection.corners(of: line)
         let pieces = ArtworkDetector.pieces(ofLine: (corners[0], corners[1], corners[2], corners[3]), onPictureOfSize: size)
         // The upright rectangle around the whole line would be a tenth of the page high; no piece is anywhere near that.
-        #expect(projection.boundingBox(of: line).height > 0.1)
+        #expect((corners.map(\.y).max() ?? 0) - (corners.map(\.y).min() ?? 0) > 0.1)
         #expect(pieces.count >= 20)
         #expect(pieces.allSatisfy { $0.height < 0.05 })
         // Together they still cover the line, from one end to the other.

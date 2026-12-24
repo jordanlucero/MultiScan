@@ -28,30 +28,12 @@ struct TextParsingTests {
     }
 
     @Test func extractsPageNumberPatterns() {
-        #expect(TextManipulationService.extractPageNumber(from: "42")?.number == 42)
-        #expect(TextManipulationService.extractPageNumber(from: "Page 42.")?.numberText == "42")
-        #expect(TextManipulationService.extractPageNumber(from: "p. 7")?.number == 7)
-        #expect(TextManipulationService.extractPageNumber(from: "- 12 -")?.number == 12)
+        #expect(TextManipulationService.extractPageNumber(from: "42") == 42)
+        #expect(TextManipulationService.extractPageNumber(from: "Page 42.") == 42)
+        #expect(TextManipulationService.extractPageNumber(from: "p. 7") == 7)
+        #expect(TextManipulationService.extractPageNumber(from: "- 12 -") == 12)
         #expect(TextManipulationService.extractPageNumber(from: "Chapter 1") == nil)
         #expect(TextManipulationService.extractPageNumber(from: "pencil") == nil)
-    }
-
-    @Test func decomposesHeaderLines() {
-        let trailing = TextManipulationService.decomposeHeaderLine("chapter 1 of 3 42")
-        #expect(trailing.coreText == "chapter 1 of 3")
-        #expect(trailing.pageNumber == 42)
-
-        let leading = TextManipulationService.decomposeHeaderLine("42 chapter one")
-        #expect(leading.coreText == "chapter one")
-        #expect(leading.pageNumber == 42)
-
-        let numberOnly = TextManipulationService.decomposeHeaderLine("42")
-        #expect(numberOnly.coreText == "")
-        #expect(numberOnly.pageNumber == 42)
-
-        let plain = TextManipulationService.decomposeHeaderLine("hello world")
-        #expect(plain.coreText == "hello world")
-        #expect(plain.pageNumber == nil)
     }
 
     @Test func wordCount() {
@@ -63,10 +45,9 @@ struct TextParsingTests {
 @Suite("Text removal")
 struct TextRemovalTests {
     @Test func replaceLineBreaksHandlesEveryLineEnding() {
-        let text = NSMutableAttributedString(string: "a\r\nb\nc\rd")
+        let text = NSMutableAttributedString(string: "a\r\nb\nc\rd\u{2028}e\u{2029}f\u{85}g")
         TextManipulationService.replaceLineBreaks(in: text)
-        #expect(text.string == "a b c d")
-        #expect(TextManipulationService.removingLineBreaks(from: NSAttributedString(string: "x\ny")).string == "x y")
+        #expect(text.string == "a b c d e f g")
     }
 
     /// What `text` is without `pieces`, each given as it stands on one of its lines (counting those that have something on them).

@@ -196,8 +196,6 @@ nonisolated enum LineGuideText {
 
 /// A page's lines as one run of folded characters, each knowing its line. Made once per page (and again when the page has been looked at more closely); asked every time the editor's position changes.
 nonisolated struct PageLineIndex: Sendable {
-    let lines: [PageLine]
-
     /// Every line's letters and digits, end to end, in the lines' order.
     private let units: [UInt16]
     /// The same, last character first — what looking for the beginning of a stretch is done on.
@@ -209,7 +207,6 @@ nonisolated struct PageLineIndex: Sendable {
     private let lineOfUnit: [Int32]
 
     init(lines: [PageLine]) {
-        self.lines = lines
         var units: [UInt16] = []
         var wordStarts: [Bool] = []
         var ranges: [Range<Int>] = []
@@ -263,7 +260,7 @@ nonisolated struct PageLineIndex: Sendable {
     /// The line — for a selection, the lines — the position is at. `nil`: what the editor is at isn't on the page.
     func locate(_ position: ReadingPosition) -> LineGuideMatch? {
         guard !isEmpty else { return nil }
-        let start = unit(of: position.start, leaning: .forward)
+        let start = unit(of: position.start, leaning: position.end == nil || Self.beginsWithWhatEndsAWord(position.start) ? .toItsWord : .forward)
         guard let end = position.end else {
             return start.map { LineGuideMatch(lines: $0.line...$0.line, progress: $0.progress) }
         }
@@ -282,7 +279,9 @@ nonisolated struct PageLineIndex: Sendable {
 
     /// Which of the two characters a place lies between says what line it is on, where a line of the page ends there.
     private enum Leaning {
-        /// The character after it: an insertion point, the beginning of a selection.
+        /// The one whose word it is at (`endsWhatIsBefore`): an insertion point, and the beginning of a selection whose first character is the punctuation after a word (`beginsWithWhatEndsAWord`).
+        case toItsWord
+        /// The character after it, which is the first one selected: the beginning of a selection.
         case forward
         /// The character before it: the end of a selection.
         case backward
@@ -309,17 +308,62 @@ nonisolated struct PageLineIndex: Sendable {
         }
         guard let boundary else { return nil }
 
-        // The place is between `units[boundary - 1]` and `units[boundary]`. They are usually on one line; where a line ends between them, the place goes with the side it leans to — unless the editor's text says otherwise: an insertion point right after a letter is at the end of that word's line, not at the start of the next.
-        let afterLetter = place.before.unicodeScalars.last.map { !$0.properties.isWhitespace } ?? false
+        // The place is between `units[boundary - 1]` and `units[boundary]`. They are usually on one line; where a line ends between them, the place goes with the side it leans to.
         let preferBefore: Bool
         if left.isEmpty { preferBefore = false }
         else if right.isEmpty { preferBefore = true }
-        else { preferBefore = leaning == .backward || afterLetter }
+        else {
+            switch leaning {
+            case .toItsWord: preferBefore = Self.endsWhatIsBefore(place)
+            case .forward: preferBefore = false
+            case .backward: preferBefore = true
+            }
+        }
         let index = preferBefore ? max(boundary - 1, 0) : min(boundary, units.count - 1)
         let line = Int(lineOfUnit[index])
         let range = ranges[line]
         let progress = range.isEmpty ? 0 : Double(boundary - range.lowerBound) / Double(range.count)
         return Found(line: line, progress: min(max(progress, 0), 1))
+    }
+
+    /// Whether an insertion point goes with the text before it: right after a word — its closing punctuation, or a dash that follows it, included — it is at the end of that word's line, not at the start of the next. After a space it isn't, nor after what only opens the word that follows: a quotation mark, a bracket, the dash a line of dialogue begins with.
+    private static func endsWhatIsBefore(_ place: ReadingPosition.Place) -> Bool {
+        let before = place.before.unicodeScalars
+        guard let last = before.last, !last.properties.isWhitespace else { return false }
+        // With a space after it, whatever is before the place ends there.
+        guard let next = place.after.unicodeScalars.first, !next.properties.isWhitespace else { return true }
+        if opensAWord(last, after: before.dropLast(), before: next) { return false }
+        // A plain " opens and closes alike: it closes when there is a word before it.
+        return before.reversed().prefix { !$0.properties.isWhitespace }.contains(where: isLetterOrDigit)
+    }
+
+    /// Whether the first character of a selection that begins at `place` belongs to the word before it: a period, a hyphen, a closing quotation mark. Those have no letter of their own to be found by, and the next one may be on the next line.
+    private static func beginsWithWhatEndsAWord(_ place: ReadingPosition.Place) -> Bool {
+        let after = place.after.unicodeScalars
+        guard let first = after.first else { return false }
+        return !isLetterOrDigit(first) && !opensAWord(first, after: place.before.unicodeScalars[...], before: after.dropFirst().first)
+    }
+
+    /// Whether a mark is one that opens the word after it: a bracket or an opening quotation mark. “ and « open in some languages and close in others (German „…“, Danish »…«); they close where there is text right before them and none right after.
+    private static func opensAWord(_ mark: Unicode.Scalar, after before: Substring.UnicodeScalarView, before next: Unicode.Scalar?) -> Bool {
+        switch mark.properties.generalCategory {
+        case .openPunctuation:
+            return true
+        case .initialPunctuation:
+            if let next, isLetterOrDigit(next) { return true }
+            // Past another such mark: the end of a quotation within a quotation.
+            guard let previous = before.last(where: { $0.properties.generalCategory != .initialPunctuation }) else { return true }
+            switch previous.properties.generalCategory {
+            case .closePunctuation, .finalPunctuation, .otherPunctuation: return false
+            default: return !isLetterOrDigit(previous)
+            }
+        default:
+            return false
+        }
+    }
+
+    private static func isLetterOrDigit(_ scalar: Unicode.Scalar) -> Bool {
+        scalar.properties.isAlphabetic || scalar.properties.numericType != nil
     }
 
     // MARK: A good stretch of text

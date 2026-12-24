@@ -8,7 +8,7 @@
 //  1. Something starts a session — Edit ▸ Capture Artwork… or the review toolbar's tool (nothing selected), right-click / long-press on the viewer (a rectangle around that spot), or an illustration's "Recapture…" (its rectangle).
 //  2. `ArtworkDetector` looks for pictures on the page as it is displayed. Until it has, the status bar says so; then it says to hover over artwork (tap, on a touch screen).
 //  3. The pointer over a found area highlights it and puts the button in its middle. A click on a highlighted area — or anywhere else on the page — makes a selection there instead: a rectangle with handles, for when what was found isn't quite the picture. On the Mac a drag draws one.
-//  4. The button crops that area out of the picture on screen (`CaptureService.crop`, off the main actor), stores it as a `PageCapture` (or updates the one being recaptured), and tells the review view, which puts the reference into the page's text and takes the overlay down.
+//  4. The button crops that area out of the picture on screen (`CaptureService.crop`, off the main actor), stores it as a `PageCapture` (or updates the one being recaptured), and tells the review view, which puts the reference into the page's text and takes the overlay down. Cancel or Escape while that is under way calls it off (`cancel()`): nothing is stored, and an illustration being recaptured keeps the picture it had. Turning to another page or closing the project does not — the area was asked for, and is stored all the same.
 //
 //  Everything is in **normalized, upper-left-origin coordinates of the page as displayed** — the space `PageCapture.normalizedRect` is stored in, so a recapture starts exactly where the old one was.
 //
@@ -98,6 +98,8 @@ final class ArtworkCaptureSession: ReviewOverlay, ViewerPointerResponder {
     @ObservationIgnored private var drag: Drag?
     /// Looking at the page again, once the rulers have rested.
     @ObservationIgnored private var pendingLook: Task<Void, Never>?
+    /// Cutting an area out and storing it. Kept so that Cancel can stop it.
+    @ObservationIgnored private var captureTask: Task<Void, Never>?
 
     private enum Drag {
         case moving(from: CGPoint, rect: CGRect)
@@ -216,6 +218,11 @@ final class ArtworkCaptureSession: ReviewOverlay, ViewerPointerResponder {
 
     var bottomControlsHeight: CGFloat { PerspectiveControls.bottomReserve }
 
+    func cancel() {
+        pendingLook?.cancel()
+        captureTask?.cancel()
+    }
+
     // MARK: Perspective
 
     /// How the viewer is to show the picture. Not turned at all once the page has been rotated: that is another picture, and the rulers start over (`look(at:)`).
@@ -257,7 +264,7 @@ final class ArtworkCaptureSession: ReviewOverlay, ViewerPointerResponder {
             warpRotation = page.rotation
             regionsWarp = .identity
             // A recapture starts over from where the illustration is now (its rectangle turns with the page).
-            selection = existingCapture.map { Selection(rect: $0.normalizedRect, source: .existing) }
+            selection = liveExistingCapture.map { Selection(rect: $0.normalizedRect, source: .existing) }
         }
         isLooking = true
         await find()
@@ -265,15 +272,17 @@ final class ArtworkCaptureSession: ReviewOverlay, ViewerPointerResponder {
 
     /// Looks for pictures on the picture as it is shown now — turned, if the rulers say so.
     private func find() async {
-        guard let picture else { return }
+        // The page may have been deleted since it came on screen, also by another device; its layout is read here.
+        guard let picture, page.existsInStore else { return }
+        let id = pictureID
         let shown = pictureWarp
         let found = await ArtworkDetector.regions(in: picture, textBoxes: Self.textBoxes(on: page), warp: shown)
-        // The rulers were moved meanwhile, or the picture replaced: whoever did that is looking again.
-        guard !Task.isCancelled, shown == pictureWarp, picture === self.picture else { return }
+        // The page may have gone meanwhile. Or the rulers were moved, or another picture came on screen: whoever did that is looking again.
+        guard !Task.isCancelled, page.isLive, shown == pictureWarp, id == pictureID else { return }
         show(found, under: shown)
     }
 
-    /// The same page with other pixels (contrast, black point): captures are cut from what is on screen.
+    /// The same page with other pixels (contrast, black point): captures are cut from what is on screen. The page isn't looked at again, and a search under way is as good as it was: the pictures are where they were.
     func use(_ picture: ProcessedPageImage) {
         guard picture.contentID == pictureID else { return }
         self.picture = picture.cgImage
@@ -304,6 +313,11 @@ final class ArtworkCaptureSession: ReviewOverlay, ViewerPointerResponder {
         let turn = page.rotation - (layout.recognizedAtRotation ?? 0)
         let boxes = layout.allLines.map(\.box) + layout.tables.map(\.box) + layout.lists.map(\.box)
         return boxes.map { NormalizedGeometry.rotated($0.cgRect, clockwise: turn) }
+    }
+
+    /// The illustration being recaptured, if it is still there: it can be deleted under the overlay, from the text or by another device.
+    private var liveExistingCapture: PageCapture? {
+        existingCapture.flatMap { $0.existsInStore ? $0 : nil }
     }
 
     // MARK: ViewerPointerResponder
@@ -388,9 +402,10 @@ final class ArtworkCaptureSession: ReviewOverlay, ViewerPointerResponder {
         }
     }
 
-    /// A handle was dragged.
-    func resizeSelection(to rect: CGRect) {
-        selection?.rect = rect
+    /// A handle was dragged: `change` is made to the selection as it is now, which another finger may have changed since it was last drawn (`SelectionHandles.onResize`).
+    func resizeSelection(_ change: (CGRect) -> CGRect) {
+        guard let rect = selection?.rect else { return }
+        selection?.rect = change(rect)
         selection?.isAdjusted = true
     }
 
@@ -403,16 +418,26 @@ final class ArtworkCaptureSession: ReviewOverlay, ViewerPointerResponder {
         let shown = pictureWarp
         // Where that is on the page as it is: what the capture is remembered by. (Turned, the rectangle is no rectangle on the page; this is the upright one around it.)
         let source = shown.rect(rect, asSeenThrough: .identity, pictureSize: CGSize(width: picture.width, height: picture.height)) ?? rect
-        Task {
-            defer { isCapturing = false }
-            guard let crop = await CaptureService.crop(picture, normalizedRect: rect, warp: shown) else {
+        // The way round the picture is that this place was read from — not `page.rotation`, which is ahead of it while a page just rotated is being decoded.
+        let rotation = pictureID?.rotation ?? page.rotation
+        captureTask = Task {
+            defer {
+                isCapturing = false
+                captureTask = nil
+            }
+            let crop = await CaptureService.crop(picture, normalizedRect: rect, warp: shown)
+            // Called off meanwhile (`cancel()`).
+            guard !Task.isCancelled else { return }
+            guard let crop else {
                 onFailure?(String(localized: "The selected area is too small to capture."))
                 return
             }
             // The page may have gone while the picture was being cut — and so may the illustration being recaptured, which then is simply a new one.
-            guard page.modelContext != nil, !page.isDeleted else { return }
-            let existing = existingCapture.flatMap { $0.modelContext != nil && !$0.isDeleted ? $0 : nil }
-            let capture = CaptureService.store(crop, rect: source, isDraft: existing?.isDraft ?? false, on: page, replacing: existing)
+            guard page.existsInStore else { return }
+            let existing = liveExistingCapture
+            // A page rotated since turned the captures it had, and this is not one of them yet.
+            let place = NormalizedGeometry.rotated(source, clockwise: page.rotation - rotation)
+            let capture = CaptureService.store(crop, rect: place, isDraft: existing?.isDraft ?? false, on: page, replacing: existing)
             onCapture?(capture, existing == nil)
         }
     }
@@ -476,7 +501,7 @@ nonisolated enum CaptureService {
         }
         page.document?.lastModified = Date()
         page.document?.adjustStorageSize(by: capture.storageBytes - bytesBefore)
-        try? page.modelContext?.save()
+        page.modelContext?.saveOrReport()
         return capture
     }
 
@@ -484,18 +509,14 @@ nonisolated enum CaptureService {
     @MainActor
     static func appendAttachmentToStoredText(for capture: PageCapture, on page: Page) {
         guard let id = capture.uuid else { return }
-        let existing = NSMutableAttributedString(attributedString: page.attributedText)
-        let font = PageTextStyle.storageFont
-        if existing.length > 0, !existing.string.hasSuffix("\n") {
-            existing.append(NSAttributedString(string: "\n", attributes: [.font: font]))
-        }
-        existing.append(InlineAttachments.attributedString(for: InlineAttachments.makeCaptureAttachment(captureID: id), font: font))
-        let updated = NSAttributedString(attributedString: existing)
+        let text = NSMutableAttributedString(attributedString: page.attributedText)
+        InlineAttachments.appendReference(to: id, in: text)
+        let updated = NSAttributedString(attributedString: text)
         page.attributedText = updated
         if let document = page.document {
             TextExportCacheService.updateEntry(pageNumber: page.pageNumber, attributedText: updated, pageLastModified: page.lastModified, in: document)
         }
-        try? page.modelContext?.save()
+        page.modelContext?.saveOrReport()
     }
 }
 
@@ -592,7 +613,7 @@ struct ArtworkCaptureOverlay: View {
                 .id(region.id)
             }
             if let selection = session.selection {
-                SelectionHandles(rect: selection.rect, viewport: viewport) { session.resizeSelection(to: $0) }
+                SelectionHandles(rect: selection.rect, viewport: viewport) { session.resizeSelection($0) }
                     .transition(.opacity)
                 PictureAreaButton(title: session.actionTitle, isBusy: session.isCapturing) {
                     session.capture(selection.rect)

@@ -7,7 +7,7 @@
 //  - **the band** (`LineGuideGeometry.swift`) — along a slanted line, as long as its line, one height for one size of type, a selection ending at the foot of its column, the line nearest a place;
 //  - **the page's lines** — out of a stored layout, turned with the page; a layout without corners on a page photographed at an angle wanting a closer look; the closer look's merge telling slanted lines apart; and **through real Vision**, every line of a drawn page turned by 3°;
 //  - **the editor's position** as the controller reports it, and the arithmetic of scrolling something into view;
-//  - **the session** on a drawn page read by real Vision — the band on the line the editor is at, gone for text the page doesn't have and slow to go while that is being typed, moved by hand and staying put until Auto is back, on another page.
+//  - **the session** on a drawn page read by real Vision — the band on the line the editor is at, gone for text the page doesn't have and slow to go while that is being typed, moved by hand and staying put until Auto is back, on another page — and on a page with a stored layout, what happens when that layout is replaced.
 //
 //  How it looks and moves needs a screen: the previews in `LineGuideOverlay.swift`. What the scroll views do for it (the pointer's claims, scrolling into view) is in `ViewerOverlayTests`.
 //
@@ -67,8 +67,9 @@ struct LineGuideTests {
     /// The first paragraph as an editor has it: one paragraph, where the page has three lines of it.
     private static let joined = "The Mole had been working very hard all the morning, spring-cleaning his little home. First with brooms, then with dusters; then on ladders and steps and chairs, with a brush and a pail of whitewash; till he had dust in his throat and eyes"
 
-    private func waitUntil(_ timeout: Duration = .seconds(60), _ condition: () -> Bool) async {
-        let deadline = ContinuousClock.now + timeout
+    /// Gives up after a minute, which only a failure or a very busy Mac takes: it returns as soon as `condition` is met.
+    private func waitUntil(_ condition: () -> Bool) async {
+        let deadline = ContinuousClock.now + .seconds(60)
         while !condition(), ContinuousClock.now < deadline {
             try? await Task.sleep(for: .milliseconds(40))
         }
@@ -144,6 +145,71 @@ struct LineGuideTests {
             end: place("ing to put on his coat. Something up above was calling him| imperiously, and he made for the")
         )
         #expect(Self.proseIndex.locate(position)?.lines == 7...9)
+    }
+
+    @Test("A selection that begins with the first word of a line leaves out the line above, whatever that ends with")
+    func aSelectionBeginsOnItsFirstWordsLine() {
+        func lines(_ page: [String], from start: String, to end: String) -> ClosedRange<Int>? {
+            let index = PageLineIndex(lines: page.enumerated().map { PageLine(text: $1, quad: NormalizedQuad(Self.box($0))) })
+            return index.locate(ReadingPosition(start: place(start), end: place(end)))?.lines
+        }
+        // A dash at the end of the line above, and no space after it.
+        let dash = ["He waited a long time in the cold wind—", "nobody came out of the house to meet him"]
+        #expect(lines(dash, from: "He waited a long time in the cold wind—|nobody came out of the house to meet him", to: "He waited a long time in the cold wind—nobody| came out of the house to meet him") == 1...1)
+        // The quotation mark before the word isn't selected with it.
+        let quotation = ["down his brush on the floor and said", "“Bother it all” and bolted out of the house"]
+        #expect(lines(quotation, from: "down his brush on the floor and said “|Bother it all” and bolted out of the house", to: "down his brush on the floor and said “Bother| it all” and bolted out of the house") == 1...1)
+        // Text without spaces.
+        let japanese = ["吾輩は猫である名前はまだ無いどこで生れたか", "とんと見当がつかぬ何でも薄暗いじめじめした"]
+        #expect(lines(japanese, from: "吾輩は猫である名前はまだ無いどこで生れたか|とんと見当がつかぬ何でも薄暗いじめじめした", to: "吾輩は猫である名前はまだ無いどこで生れたかとんと|見当がつかぬ何でも薄暗いじめじめした") == 1...1)
+    }
+
+    @Test("A selection that begins with the punctuation after a line's last word begins on that line")
+    func aSelectedPeriodIsOnItsLine() {
+        /// The selection is what is between the two bars.
+        func lines(_ page: [String], _ text: String) -> ClosedRange<Int>? {
+            let parts = text.components(separatedBy: "|")
+            let index = PageLineIndex(lines: page.enumerated().map { PageLine(text: $1, quad: NormalizedQuad(Self.box($0))) })
+            return index.locate(ReadingPosition(
+                start: .init(before: parts[0], after: parts[1] + parts[2]),
+                end: .init(before: parts[0] + parts[1], after: parts[2])
+            ))?.lines
+        }
+        let period = ["fur, and an aching back and weary arms.", "Spring was moving in the air above him"]
+        #expect(lines(period, "fur, and an aching back and weary arms|.| Spring was moving in the air above him") == 0...0)
+        #expect(lines(period, "fur, and an aching back and weary arms|. Spring| was moving in the air above him") == 0...1)
+        let hyphen = ["and bolted out of the house without even wait-", "ing to put on his coat"]
+        #expect(lines(hyphen, "and bolted out of the house without even wait|-|ing to put on his coat") == 0...0)
+        let closing = ["he said “I will be coming at once,”", "and bolted out of the house"]
+        #expect(lines(closing, "he said “I will be coming at once|,”| and bolted out of the house") == 0...0)
+        let german = ["da sagte er „ich komme gleich“", "und lief aus dem Haus hinaus"]
+        #expect(lines(german, "da sagte er „ich komme gleich|“| und lief aus dem Haus hinaus") == 0...0)
+        // What opens the next line's first word is on that line.
+        let opening = ["down his brush on the floor and said", "“Bother it all” and bolted out of the house"]
+        #expect(lines(opening, "down his brush on the floor and said |“|Bother it all” and bolted out of the house") == 1...1)
+        let japanese = ["吾輩は猫である名前はまだ無い。", "「どこで生れたかとんと見当がつかぬ」"]
+        #expect(lines(japanese, "吾輩は猫である名前はまだ無い。|「どこ|で生れたかとんと見当がつかぬ」") == 1...1)
+    }
+
+    @Test("An insertion point after what opens a word is on that word's line; after what closes one, on the line it closes")
+    func punctuationBelongsToItsWord() {
+        func line(_ text: String, on page: [String]) -> Int? {
+            let index = PageLineIndex(lines: page.enumerated().map { PageLine(text: $1, quad: NormalizedQuad(Self.box($0))) })
+            return index.locate(ReadingPosition(start: place(text), end: nil))?.lines.lowerBound
+        }
+        for (opening, closing) in [("“", "”"), ("\"", "\""), ("„", "“"), ("(", ")")] {
+            let opens = ["down his brush on the floor and said", "\(opening)Bother it all\(closing) and bolted out of the house"]
+            #expect(line("down his brush on the floor and said \(opening)|Bother it all\(closing) and bolted out of the house", on: opens) == 1, "\(opening)")
+            let closes = ["down his brush and said \(opening)Bother it all\(closing)", "and bolted out of the house without waiting"]
+            #expect(line("down his brush and said \(opening)Bother it all\(closing)| and bolted out of the house without waiting", on: closes) == 0, "\(closing)")
+        }
+        // A closing mark that opens in other languages, with more punctuation after it.
+        let german = ["da sagte er: „ich komme gleich“,", "und lief aus dem Haus hinaus"]
+        #expect(line("da sagte er: „ich komme gleich“|, und lief aus dem Haus hinaus", on: german) == 0)
+        #expect(line("da sagte er: „ich komme gleich!“|, und lief aus dem Haus hinaus", on: german) == 0)
+        #expect(line("da sagte er: „nenn mich ‚gleich‘“|, und lief aus dem Haus hinaus", on: ["da sagte er: „nenn mich ‚gleich‘“,", "und lief aus dem Haus hinaus"]) == 0)
+        // The dash a line of dialogue begins with.
+        #expect(line("down his brush on the floor and said —|Bother it all and bolted out of the house", on: ["down his brush on the floor and said", "—Bother it all and bolted out of the house"]) == 1)
     }
 
     @Test("Folding leaves the letters and digits, in one case and without accents")
@@ -255,6 +321,32 @@ struct LineGuideTests {
         #expect(abs(band.angle - .pi / 2) < 0.01)
     }
 
+    @Test("The cells of a ruled table, whose text the paragraphs have, are not lines a second time")
+    func aRuledTablesCellsAreNotDoubled() {
+        // Three rows of two cells, each as large as the space between the rules. The text stands at the bottom of its cell; the second and third rows' was read as one line across both cells, and the third's ends before the middle of the second cell.
+        func cell(_ text: String, row: Int, column: Int) -> VisionDocumentLayout.TableCell {
+            .init(rowStart: row, rowEnd: row, columnStart: column, columnEnd: column, text: text,
+                  box: NormalizedBox(x: 0.1 + Double(column) * 0.3, y: 0.5 + Double(row) * 0.06, width: 0.3, height: 0.06))
+        }
+        let lines: [VisionDocumentLayout.Line] = [
+            .init(text: "Item", box: NormalizedBox(x: 0.12, y: 0.54, width: 0.08, height: 0.014)),
+            .init(text: "Price", box: NormalizedBox(x: 0.42, y: 0.54, width: 0.08, height: 0.014)),
+            .init(text: "A brush and a pail 4s.", box: NormalizedBox(x: 0.12, y: 0.6, width: 0.5, height: 0.014)),
+            .init(text: "A bucket of whitewash 2s.", box: NormalizedBox(x: 0.12, y: 0.66, width: 0.34, height: 0.014))
+        ]
+        let layout = VisionDocumentLayout(
+            imageWidth: 1000, imageHeight: 1400, transcript: "", title: nil,
+            paragraphs: [.init(text: "", box: Self.box(0), lines: lines)],
+            tables: [.init(box: NormalizedBox(x: 0.1, y: 0.5, width: 0.6, height: 0.18), rows: [
+                [cell("Item", row: 0, column: 0), cell("Price", row: 0, column: 1)],
+                [cell("A brush and a pail", row: 1, column: 0), cell("4s.", row: 1, column: 1)],
+                [cell("A bucket of whitewash", row: 2, column: 0), cell("2s.", row: 2, column: 1)]
+            ])],
+            lists: [], languages: []
+        )
+        #expect(PageLineReader.lines(of: layout, turnedClockwise: 0).map(\.text) == ["Item", "Price", "A brush and a pail 4s.", "A bucket of whitewash 2s."])
+    }
+
     @Test("A layout without corners wants a closer look only where the page was photographed at an angle")
     func aSlantedPageWithoutCornersWantsACloserLook() {
         func layout(lineHeight: Double, withCorners: Bool) -> VisionDocumentLayout {
@@ -321,7 +413,7 @@ struct LineGuideTests {
         // Drawn turned counterclockwise as the eye sees it: the lines climb to the right.
         #expect(band.angle < -0.03 && band.angle > -0.08, "\(band.angle)")
         // And the stored kind of reading keeps its corners too.
-        let stored = try await VisionDocumentRecognizer.recognize(image, orientation: .up)
+        let stored = try await VisionDocumentRecognizer.recognize(image)
         #expect(!stored.allLines.isEmpty && stored.allLines.allSatisfy { $0.quad != nil })
         #expect(VisionDocumentLayout.decode(stored.encoded()) == stored)
     }
@@ -423,7 +515,7 @@ struct LineGuideTests {
         let controller = PageTextController(page: page)
         controller.select(NSRange(location: location, length: length))
         let session = LineGuideSession(page: page, controller: controller)
-        await session.prepare(for: picture)
+        session.prepare(for: picture)
         await waitUntil { session.layout?.isEmpty == false }
         try #require(session.layout?.isEmpty == false, "Vision read no lines on the sample page")
         return (session, controller, picture)
@@ -441,6 +533,158 @@ struct LineGuideTests {
 
     private func location(_ x: CGFloat, _ y: CGFloat) -> ViewerPointerLocation {
         ViewerPointerLocation(point: CGPoint(x: x, y: y), pictureSize: CGSize(width: 500, height: 650))
+    }
+
+    /// A layout as Vision stores it, a line to an entry (`box`) from `first` down — level and without corners, or climbing by `rise` over its length.
+    private func storedLayout(_ texts: [String], first: Int = 0, rise: Double = 0) -> VisionDocumentLayout {
+        let lines = texts.enumerated().map { index, text -> VisionDocumentLayout.Line in
+            let box = Self.box(index + first)
+            guard rise > 0 else { return .init(text: text, box: box) }
+            let quad = NormalizedQuad(topLeft: CGPoint(x: box.minX, y: box.minY + rise), topRight: CGPoint(x: box.maxX, y: box.minY), bottomRight: CGPoint(x: box.maxX, y: box.maxY), bottomLeft: CGPoint(x: box.minX, y: box.maxY + rise))
+            return .init(text: text, box: quad.boundingBox, quad: quad)
+        }
+        return VisionDocumentLayout(imageWidth: 1000, imageHeight: 1300, transcript: "", title: nil, paragraphs: [.init(text: "", box: Self.box(first), lines: lines)], tables: [], lists: [], languages: [])
+    }
+
+    /// A page of the first four lines of prose, as one paragraph, with a picture that has nothing on it: its lines can only come from a stored layout.
+    private func makeStoredPage(_ layout: VisionDocumentLayout?) throws -> (page: Page, picture: ProcessedPageImage) {
+        let document = Fixtures.makeProject(texts: [Self.prose[0..<4].joined(separator: " ")], in: container.mainContext)
+        let page = try #require(Fixtures.sortedPages(of: document).first)
+        page.visionLayoutData = layout?.encoded()
+        let context = try #require(CGContext(data: nil, width: 100, height: 130, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let image = try #require(context.makeImage())
+        return (page, ProcessedPageImage(cgImage: image, contentID: .init(pageID: page.persistentModelID, rotation: 0, crop: nil)))
+    }
+
+    /// A place well into one of the four lines, in that page's text.
+    private func place(inLine line: Int) -> NSRange {
+        NSRange(location: Self.prose[0..<line].reduce(0) { $0 + $1.utf16.count + 1 } + 20, length: 0)
+    }
+
+    @Test("A page that is read while it is on screen has its lines from then on")
+    func aPageReadOnScreenGetsItsLines() async throws {
+        let (page, picture) = try makeStoredPage(nil)
+        page.recognitionState = .pending
+        let session = LineGuideSession(page: page, controller: nil)
+        session.prepare(for: picture)
+        #expect(session.layout?.isEmpty == true)
+
+        // The import stores the layout, then the text; the editor is what the session is told of.
+        page.visionLayoutData = storedLayout(Array(Self.prose[0..<4])).encoded()
+        page.recognitionState = .recognized
+        let controller = PageTextController(page: page)
+        session.follow(page, controller: controller)
+        #expect(session.layout?.lines.count == 4)
+        await waitUntil { session.isGuideVisible }
+        #expect(session.guide?.lines == 0...0)
+        withExtendedLifetime(controller) {}
+    }
+
+    @Test("The band takes the shape its line has in a new layout, also when the line's number is the same")
+    func theBandIsReshapedByANewLayout() async throws {
+        let texts = Array(Self.prose[0..<4])
+        let (page, picture) = try makeStoredPage(storedLayout(texts))
+        let first = PageTextController(page: page)
+        let session = LineGuideSession(page: page, controller: first)
+        session.prepare(for: picture)
+        await waitUntil { session.isGuideVisible }
+        #expect(session.guide?.band.angle == 0)
+        let reveals = session.revealRequest
+
+        page.visionLayoutData = storedLayout(texts, rise: 0.03).encoded()
+        let second = PageTextController(page: page)
+        session.follow(page, controller: second)
+        await waitUntil { (session.guide?.band.angle ?? 0) < 0 }
+        #expect((session.guide?.band.angle ?? 0) < 0)
+        #expect(session.guide?.lines == 0...0)
+        // It is where it was: nothing to scroll to.
+        #expect(session.revealRequest == reveals)
+        withExtendedLifetime((first, second)) {}
+    }
+
+    @Test("The band is highlighted where the pointer is, not where the band was when the pointer came")
+    func theHighlightStaysWithThePointer() async throws {
+        let (page, picture) = try makeStoredPage(storedLayout(Array(Self.prose[0..<4])))
+        let controller = PageTextController(page: page)
+        let session = LineGuideSession(page: page, controller: controller)
+        session.prepare(for: picture)
+        await waitUntil { session.isGuideVisible }
+        let band = try #require(bounds(session))
+        session.pointerMoved(to: location(band.midX, band.midY))
+        #expect(session.isHighlighted)
+
+        // The insertion point goes three lines down, the pointer rests.
+        controller.select(place(inLine: 3))
+        await waitUntil { session.guide?.lines == 3...3 }
+        #expect(session.guide?.lines == 3...3)
+        #expect(!session.isHighlighted)
+
+        // And back under it. On a touch screen where a pointer was last says nothing about where it is.
+        controller.select(place(inLine: 0))
+        await waitUntil { session.guide?.lines == 0...0 }
+        #expect(session.guide?.lines == 0...0)
+        #if os(macOS)
+        #expect(session.isHighlighted)
+        #else
+        #expect(!session.isHighlighted)
+        #endif
+    }
+
+    @Test("“Move Line Guide Here” goes to the line the menu was opened on, though the lines have been numbered anew since")
+    func movingHereIsToThePlaceNotTheNumber() async throws {
+        let texts = Array(Self.prose[0..<4])
+        let (page, picture) = try makeStoredPage(storedLayout(texts, first: 1))
+        let first = PageTextController(page: page)
+        let session = LineGuideSession(page: page, controller: first)
+        session.prepare(for: picture)
+        await waitUntil { session.isGuideVisible }
+        let third = Self.box(3)
+        let item = try #require(session.pointerMenuItems(at: location(third.midX, third.midY)).first)
+        #expect(item.title == String(localized: "Move Line Guide Here"))
+
+        // Another reading of the page finds a line above the first.
+        page.visionLayoutData = storedLayout(["A Running Head"] + texts).encoded()
+        let second = PageTextController(page: page)
+        session.follow(page, controller: second)
+        try #require(session.layout?.lines.count == 5)
+        item.action()
+        #expect(session.guide?.text == texts[2])
+        withExtendedLifetime((first, second)) {}
+    }
+
+    @Test("A page deleted while the editor's place is being looked up is left alone")
+    func aDeletedPageIsNotLookedAt() async throws {
+        // None of the page's text is in the layout, which is when the page itself is asked whether a closer look is worth it.
+        let (page, picture) = try makeStoredPage(storedLayout(["Something else altogether"]))
+        let controller = PageTextController(page: page)
+        controller.select(place(inLine: 1))
+        let session = LineGuideSession(page: page, controller: controller)
+        session.prepare(for: picture)
+        container.mainContext.delete(page)
+        try container.mainContext.save()
+        // Reading a deleted page stops the app, and the test with it.
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(!session.isGuideVisible)
+        withExtendedLifetime(controller) {}
+    }
+
+    @Test("A picture whose lines have been forgotten may be looked at again")
+    func forgottenPicturesAreLookedAtAgain() {
+        func id(_ number: Int) -> ProcessedPageImage.ContentID { .init(pageID: nil, rotation: number, crop: nil) }
+        var looks = LineGuideSession.CloserLooks()
+        // One picture more than there is room for.
+        for number in 0...LineGuideSession.CloserLooks.capacity {
+            looks.beginLooking(at: id(number))
+            looks.remember([Self.proseLines[0]], for: id(number))
+        }
+        #expect(looks.lines(for: id(0)) == nil)
+        #expect(!looks.hasLooked(at: id(0)))
+        // The others are still there, and not to be read twice.
+        #expect(looks.lines(for: id(1)) != nil && looks.hasLooked(at: id(1)))
+        #expect(looks.lines(for: id(LineGuideSession.CloserLooks.capacity)) != nil)
+        // One that nothing was found on isn't tried over and over.
+        looks.beginLooking(at: id(-1))
+        #expect(looks.lines(for: id(-1)) == nil && looks.hasLooked(at: id(-1)))
     }
 
     @Test("Real Vision: the band is on the line the editor is at — the page's first, then one in the narrow column", .timeLimit(.minutes(3)))
@@ -490,12 +734,12 @@ struct LineGuideTests {
         try await Task.sleep(for: LineGuideSession.settleDelay + .milliseconds(150))
         #expect(session.isGuideVisible)
         // …but it goes.
-        await waitUntil(.seconds(5)) { !session.isGuideVisible }
+        await waitUntil { !session.isGuideVisible }
         #expect(!session.isGuideVisible)
 
         // Back into the page's own text, by moving the insertion point: there again, without the wait.
         controller.select(NSRange(location: (added as NSString).length + 30, length: 0))
-        await waitUntil(.seconds(5)) { session.isGuideVisible }
+        await waitUntil { session.isGuideVisible }
         #expect(session.isGuideVisible)
         let band = try #require(bounds(session))
         #expect(band.minY > 0.06 && band.maxY < 0.12, "\(band)")
@@ -543,7 +787,7 @@ struct LineGuideTests {
         // Auto again: to where the editor is, in the second paragraph (set from 0.55 down).
         session.pointerMenuItems(at: location(stepped.midX, stepped.midY)).first?.action()
         #expect(session.isAutomatic)
-        await waitUntil(.seconds(5)) { (bounds(session)?.maxY ?? 1) < 0.68 }
+        await waitUntil { (bounds(session)?.maxY ?? 1) < 0.68 }
         let back = try #require(bounds(session))
         #expect(back.minY > 0.53 && back.maxY < 0.68, "\(back)")
     }
@@ -565,7 +809,7 @@ struct LineGuideTests {
         #expect(!session.isGuideVisible)
         #expect(session.layout == nil)
         // The picture of the page before, still up for a moment, changes nothing.
-        await session.prepare(for: picture)
+        session.prepare(for: picture)
         #expect(session.layout == nil)
         #expect(session.staysAcrossPages)
         withExtendedLifetime(controller) {}
@@ -576,7 +820,7 @@ struct LineGuideTests {
         let (page, picture) = try makeSamplePage()
         // A page that is waiting to be read has no editor.
         let session = LineGuideSession(page: page, controller: nil)
-        await session.prepare(for: picture)
+        session.prepare(for: picture)
         await waitUntil { session.layout?.isEmpty == false }
         try await Task.sleep(for: .milliseconds(300))
         #expect(!session.isGuideVisible)

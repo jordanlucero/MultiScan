@@ -8,7 +8,7 @@
 //
 //  ## To remove
 //  1. Delete this file and `MultiScanTests/PageImagePlannerTests.swift`.
-//  2. In `AppleIntelligenceTranscriber.read`: the lines marked "PICTURE PLANNER" (the `pictures` constant and what uses it — the prompt becomes `Attachment(image, orientation: orientation)` alone), and `Reading.pictureSizes`.
+//  2. In `AppleIntelligenceTranscriber.read`: the lines marked "PICTURE PLANNER" (the `pictures` constant and what uses it — the prompt becomes `Attachment(image)` alone), and `Reading.pictureSizes`.
 //  3. `AppleIntelligencePageOptions.plansPictures` (and that type with it, once the hybrid is gone too).
 //  4. In `EngineRuntimeOptions.swift`: the toggle and the `PagePictureTilesRow` marked the same way.
 //  5. In `AppleIntelligencePlaygrounds.swift`: the "Page pictures" tab, and the lines marked in "System model" and "Read a page".
@@ -45,9 +45,7 @@
 import Foundation
 import CoreGraphics
 import ImageIO
-#if canImport(FoundationModels)
 import FoundationModels
-#endif
 
 // MARK: - Geometry
 
@@ -88,23 +86,31 @@ nonisolated struct ModelImageGeometry: Equatable, Sendable {
         guard scale < 1 else { return (width, height) }
         return (max(1, Int(Double(width) * scale)), max(1, Int(Double(height) * scale)))
     }
-
-    /// What a picture costs once fitted.
-    func tokens(width: Int, height: Int) -> Int {
-        let fitted = fittedSize(width: width, height: height)
-        return tiles(width: fitted.width, height: fitted.height) * tokensPerTile + tokenOverhead
-    }
 }
 
-#if canImport(FoundationModels)
 nonisolated extension ModelImageGeometry {
     /// Measures how `model` takes pictures in, by asking what blank pictures of chosen sizes cost. `nil` when the model can't be asked or doesn't answer like a model that works in tiles.
     static func measuring(_ model: SystemLanguageModel) async -> ModelImageGeometry? {
-        func cost(_ width: Int, _ height: Int) async -> Int? {
+        await measuring { width, height in
             guard let image = blankImage(width: width, height: height) else { return nil }
             return try? await model.tokenCount(for: Prompt { Attachment(image) })
         }
+    }
 
+    private static func blankImage(width: Int, height: Int) -> CGImage? {
+        guard let context = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) else { return nil }
+        context.setFillColor(gray: 1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        return context.makeImage()
+    }
+}
+
+nonisolated extension ModelImageGeometry {
+    /// The same with the asking left to `cost`: what a picture of a width and height costs in tokens, `nil` when that couldn't be found out. One question without an answer ends the measurement — it isn't kept then, and the next page asks again (`ModelImageGeometryStore`).
+    static func measuring(cost: (_ width: Int, _ height: Int) async -> Int?) async -> ModelImageGeometry? {
         // One tile: the cost of a picture too small to need two.
         let smallest = 16, largest = 2048
         guard let one = await cost(smallest, smallest), let many = await cost(largest, largest), many > one else { return nil }
@@ -127,20 +133,12 @@ nonisolated extension ModelImageGeometry {
 
         // The limit: tiles in a row for as long as each adds its cost.
         var maximum = 2
-        while maximum < 64, let next = await cost(tile * (maximum + 1), tile), next == overhead + (maximum + 1) * perTile {
+        while maximum < 64 {
+            guard let next = await cost(tile * (maximum + 1), tile) else { return nil }
+            guard next == overhead + (maximum + 1) * perTile else { break }
             maximum += 1
         }
         return ModelImageGeometry(tileSize: tile, maximumTiles: maximum, tokensPerTile: perTile, tokenOverhead: overhead)
-    }
-
-    private static func blankImage(width: Int, height: Int) -> CGImage? {
-        guard let context = CGContext(
-            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue
-        ) else { return nil }
-        context.setFillColor(gray: 1, alpha: 1)
-        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
-        return context.makeImage()
     }
 }
 
@@ -163,7 +161,6 @@ actor ModelImageGeometryStore {
         return result
     }
 }
-#endif
 
 // MARK: - Planner
 
@@ -423,16 +420,11 @@ nonisolated enum PageImagePlanner {
 nonisolated extension AppleIntelligence {
     /// How the system model takes pictures in — measured the first time it is asked for, then kept. `nil` where there is no model, or one that can't be measured.
     static func imageGeometry() async -> ModelImageGeometry? {
-        #if canImport(FoundationModels)
         guard readsImages else { return nil }
         return await ModelImageGeometryStore.shared.geometry(of: SystemLanguageModel.default)
-        #else
-        return nil
-        #endif
     }
 }
 
-#if canImport(FoundationModels)
 nonisolated extension AppleIntelligenceTranscriber {
     /// What the instructions add when a page is sent as more than one picture. The wording is the one the measurements were made with.
     static func partsGuidance(count: Int) -> String {
@@ -447,9 +439,8 @@ nonisolated extension AppleIntelligenceTranscriber {
     /// The page as the pictures to send, or `nil` to send the scan as it is (how this model takes pictures in couldn't be measured).
     ///
     /// The plan gives way to the context window: instructions, pictures and an answer the length of Vision's reading have to fit it, and a plan that doesn't is made again with fewer pictures.
-    func plannedPictures(of image: CGImage, orientation: CGImagePropertyOrientation, layout: VisionDocumentLayout?, model: SystemLanguageModel, instructions: String, visionTranscript: String) async -> [CGImage]? {
-        guard let geometry = await ModelImageGeometryStore.shared.geometry(of: model),
-              let upright = PlatformImage.oriented(image, orientation) else { return nil }
+    func plannedPictures(of upright: CGImage, layout: VisionDocumentLayout?, model: SystemLanguageModel, instructions: String, visionTranscript: String) async -> [CGImage]? {
+        guard let geometry = await ModelImageGeometryStore.shared.geometry(of: model) else { return nil }
 
         // A layout is used only if it is of this bitmap.
         var layout = layout
@@ -481,4 +472,3 @@ nonisolated extension AppleIntelligenceTranscriber {
         }
     }
 }
-#endif

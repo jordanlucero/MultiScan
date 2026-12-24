@@ -158,14 +158,6 @@ nonisolated struct PictureWarp: Equatable, Sendable {
                 self(CGPoint(x: rect.minX, y: rect.maxY))
             ]
         }
-
-        /// The upright rectangle around where `rect` goes. A rectangle doesn't stay one, so this is the least that holds all of it.
-        func boundingBox(of rect: CGRect) -> CGRect {
-            let corners = corners(of: rect)
-            let xs = corners.map(\.x), ys = corners.map(\.y)
-            guard let minX = xs.min(), let maxX = xs.max(), let minY = ys.min(), let maxY = ys.max() else { return rect }
-            return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
-        }
     }
 
     /// A rectangle on the picture as this warp shows it, as it is on the picture shown by `other` — the upright rectangle around it, kept to the picture. `nil` when none of it is on the picture any more.
@@ -260,10 +252,6 @@ nonisolated struct PictureWarp: Equatable, Sendable {
             region = CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY).intersection(canvas)
         }
         guard region.width >= 1, region.height >= 1 else { return nil }
-        // More than 8 bits per component is an HDR picture: rendered as half floats in its own color space, as the viewer's is, so that the headroom survives.
-        if image.bitsPerComponent > 8, let colorSpace = image.colorSpace {
-            return PlatformImage.ciContext.createCGImage(picture, from: region, format: .RGBAh, colorSpace: colorSpace)
-        }
-        return PlatformImage.ciContext.createCGImage(picture, from: region)
+        return PlatformImage.rendered(picture, from: region, like: image)
     }
 }

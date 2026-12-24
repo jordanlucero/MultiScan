@@ -20,14 +20,13 @@ import Foundation
 /// A piece of a page that is a running head or foot: which text, and where it stands.
 nonisolated struct FoundHead: Sendable, Equatable {
     /// How it was recognized, from the plainest evidence to the least.
-    enum Evidence: UInt8, Sendable, Comparable {
+    enum Evidence: Sendable {
         /// The line is (nearly) the same as on other pages.
         case repeated
         /// Part of a repeated text — the header came out in several lines — or the whole of it stuck to the page's first paragraph.
         case part
         /// Not legible as any repeated text, or different on every page, but it stands beside the page number where the pages around it have theirs.
         case placed
-        static func < (a: Self, b: Self) -> Bool { a.rawValue < b.rawValue }
     }
     /// Index into `Result.texts`; −1 for a head that is on this page alone.
     var text: Int
@@ -51,6 +50,8 @@ nonisolated struct FoundRunningText: Sendable, Equatable {
     var isCertain: Bool
     /// The pages where the same words are a title and not a running copy of it: the title page, or a chapter's opening page. Several where the text is numbered ("Chapter 1", "Chapter 2"). Not in `pages`.
     var openings: [Int]
+    /// `openings`, and the pages before one that have the title too: a half-title, a heading over the list of characters. The header isn't looked for on them.
+    var titlePages: [Int]
     var isAtTop: Bool
 }
 
@@ -60,8 +61,8 @@ nonisolated struct RunningHeadFinder {
     /// Pages further apart than this don't vouch for each other. Left and right pages have different headers, chapters begin without one, and plates come in between.
     static let window = 12
 
-    /// Which edge of a page a line belongs to. `inner`: the edges in the middle of an unseparated two-page scan, known by the page number printed there.
-    enum Edge: UInt8 { case top, bottom, inner }
+    /// Which edge of a page a line belongs to. `inner`: the edges in the middle of an unseparated two-page scan, known by the page number printed there. `either`: on a page with nothing else but the page number (a plate) a line is at the top and at the bottom. It is the header or the footer, whichever the other pages have it as, and only `group` sees this value.
+    enum Edge: UInt8 { case top, bottom, inner, either }
 
     struct Candidate {
         var page: Int
@@ -105,6 +106,8 @@ nonisolated struct RunningHeadFinder {
 
     let pages: [ScannedPage]
     let numbers: PageNumberFinder.Result
+    /// The numbers a line can be known by. A doubtful one may be a chapter's, and then the line under it is the chapter's title and no header. (Where nothing confirms any number, on a page or two, they are all there is to go by.)
+    let sureNumbers: [[FoundPageNumber]]
     var candidates: [Candidate] = []
     var firstCandidate: [Int] = []
     var clusters: [Cluster] = []
@@ -131,6 +134,8 @@ nonisolated struct RunningHeadFinder {
     private init(pages: [ScannedPage], numbers: PageNumberFinder.Result) {
         self.pages = pages
         self.numbers = numbers
+        let sure = numbers.numbers.map { $0.filter(\.isCertain) }
+        sureNumbers = sure.contains { !$0.isEmpty } ? sure : numbers.numbers
         let amounts = pages.indices.map { letters(on: $0) }.filter { $0 > 0 }.sorted()
         typicalLetters = amounts.isEmpty ? 0 : amounts[amounts.count / 2]
     }
@@ -153,12 +158,16 @@ nonisolated struct RunningHeadFinder {
         var pieces = [line.range]
         for number in numbers where number.line == index {
             if number.isWholeLine { return [] }
-            pieces = pieces.flatMap { piece -> [Range<Int>] in
-                guard piece.overlaps(number.range) else { return [piece] }
-                return [piece.lowerBound..<max(piece.lowerBound, number.range.lowerBound), min(piece.upperBound, number.range.upperBound)..<piece.upperBound].filter { !$0.isEmpty }
-            }
+            pieces = cutting(number.range, from: pieces)
         }
         return pieces
+    }
+
+    private static func cutting(_ range: Range<Int>, from pieces: [Range<Int>]) -> [Range<Int>] {
+        pieces.flatMap { piece -> [Range<Int>] in
+            guard piece.overlaps(range) else { return [piece] }
+            return [piece.lowerBound..<max(piece.lowerBound, range.lowerBound), min(piece.upperBound, range.upperBound)..<piece.upperBound].filter { !$0.isEmpty }
+        }
     }
 
     private mutating func collect() {
@@ -166,25 +175,26 @@ nonisolated struct RunningHeadFinder {
         for (index, page) in pages.enumerated() {
             firstCandidate.append(candidates.count)
             let count = page.lines.count
-            let found = numbers.numbers[index]
+            let found = numbers.numbers[index], sure = sureNumbers[index]
             func add(_ lineIndex: Int, edge: Edge, rank: Int) {
                 let line = page.lines[lineIndex]
                 guard line.length <= Self.longestLine, line.letters >= 3, !isPicture(line, on: page) else { return }
                 for piece in Self.pieces(of: line, at: lineIndex, without: found) {
                     let key = page.key(of: piece)
                     guard key.count >= 3, !isSentence(piece, key: key, on: page) else { continue }
-                    candidates.append(Candidate(page: index, line: lineIndex, rank: rank, edge: edge, range: page.trimmed(piece), key: key, hasNumber: found.contains { $0.line == lineIndex || $0.line == lineIndex - 1 || (edge != .bottom && $0.line == lineIndex + 1) }))
+                    candidates.append(Candidate(page: index, line: lineIndex, rank: rank, edge: edge, range: page.trimmed(piece), key: key, hasNumber: sure.contains { $0.line == lineIndex || $0.line == lineIndex - 1 || (edge != .bottom && $0.line == lineIndex + 1) }))
                 }
             }
             // A first line too long to be a header may begin with one.
             if let shared = beginnings[index] {
                 let line = page.lines[shared.line]
                 for piece in [page.trimmed(shared.range)] {
-                    candidates.append(Candidate(page: index, line: shared.line, rank: 0, edge: .top, range: piece, key: page.key(of: piece), hasNumber: found.contains { $0.line == shared.line && $0.range.lowerBound <= Int(line.start) + 2 }))
+                    candidates.append(Candidate(page: index, line: shared.line, rank: 0, edge: .top, range: piece, key: page.key(of: piece), hasNumber: sure.contains { $0.line == shared.line && $0.range.lowerBound <= Int(line.start) + 2 }))
                 }
             }
             let depth = Self.edgeDepth
             func rank(_ line: Int) -> Int { min(line, count - 1 - line) }
+            let isAlone = count == 2 && found.contains { $0.isWholeLine }
             // Beside a page number that is not at an edge of its own: the second page of a scan of two.
             var inner: [Int: Int] = [:]
             for number in found where rank(number.line) >= 3 {
@@ -193,7 +203,7 @@ nonisolated struct RunningHeadFinder {
                 }
             }
             for line in 0..<count where rank(line) < depth || inner[line] != nil {
-                if let rank = inner[line] { add(line, edge: .inner, rank: rank) } else { add(line, edge: line <= count - 1 - line ? .top : .bottom, rank: rank(line)) }
+                if let rank = inner[line] { add(line, edge: .inner, rank: rank) } else { add(line, edge: isAlone ? .either : line <= count - 1 - line ? .top : .bottom, rank: rank(line)) }
             }
         }
         firstCandidate.append(candidates.count)
@@ -273,7 +283,7 @@ nonisolated struct RunningHeadFinder {
             var best: (cluster: Int, edits: Int)?
             for reading in recent {
                 // The inner edges of a spread have the headers of either side.
-                guard reading.edge == edge || edge == .inner || reading.edge == .inner else { continue }
+                guard reading.edge == edge || edge == .inner || reading.edge == .inner || edge == .either || reading.edge == .either else { continue }
                 var limit = Self.allowedEdits(Int(min(reading.length, length)))
                 if let best { limit = min(limit, best.edits - 1) }
                 guard abs(reading.length - length) <= limit, LineKey.mayBeWithin(limit, reading.signature, signature) else { continue }
@@ -286,6 +296,11 @@ nonisolated struct RunningHeadFinder {
                 candidates[index].cluster = best.cluster
                 clusters[best.cluster].members.append(index)
                 clusters[best.cluster].lastPage = page
+                // The first line whose edge is plain tells where the others are.
+                if clusters[best.cluster].edge == .either, edge == .top || edge == .bottom {
+                    clusters[best.cluster].edge = edge
+                    for position in recent.indices where recent[position].cluster == reading.cluster && recent[position].edge == .either { recent[position].edge = edge }
+                }
                 if best.edits > 0 {
                     // The first reading and the latest three: those are what the next page is most like.
                     if clusters[best.cluster].readings >= 4, let oldest = recent.indices.filter({ recent[$0].cluster == reading.cluster }).dropFirst().first {
@@ -301,6 +316,9 @@ nonisolated struct RunningHeadFinder {
                 recent.append(reading)
             }
         }
+        // A line that is alone wherever it is found is a header.
+        for index in clusters.indices where clusters[index].edge == .either { clusters[index].edge = .top }
+        for index in candidates.indices where candidates[index].edge == .either { candidates[index].edge = clusters[candidates[index].cluster].edge == .bottom ? .bottom : .top }
     }
 
     // MARK: Judging
@@ -325,7 +343,7 @@ nonisolated struct RunningHeadFinder {
         let page = pages[candidate.page]
         let outside: Range<Int>
         switch candidate.edge {
-        case .top: outside = 0..<candidate.line
+        case .top, .either: outside = 0..<candidate.line
         case .bottom: outside = (candidate.line + 1)..<page.lines.count
         case .inner:
             // From the line to the page number in the middle of the scan.
@@ -336,11 +354,11 @@ nonisolated struct RunningHeadFinder {
     }
 
     private func isFurniture(line: Int, on page: Int) -> Bool {
-        pages[page].lines[line].alphanumerics <= 2 || isNumberOrHead(line: line, on: page)
+        pages[page].lines[line].alphanumerics <= 2 || isNumberOrHead(line: line, on: page, numbers: numbers.numbers)
     }
 
-    private func isNumberOrHead(line: Int, on page: Int) -> Bool {
-        if numbers.numbers[page].contains(where: { $0.line == line && $0.isWholeLine }) { return true }
+    private func isNumberOrHead(line: Int, on page: Int, numbers: [[FoundPageNumber]]) -> Bool {
+        if numbers[page].contains(where: { $0.line == line && $0.isWholeLine }) { return true }
         return candidateIndices(on: page).contains { candidates[$0].line == line && candidates[$0].cluster >= 0 && clusters[candidates[$0].cluster].isAccepted }
     }
 
@@ -395,7 +413,7 @@ nonisolated struct RunningHeadFinder {
     private func isCounter(_ candidate: Candidate) -> Bool {
         let page = pages[candidate.page]
         let words = page.words(in: candidate.range, maximum: 6).filter { $0.digits == 0 && PageNumbering.value(ofRomanNumeral: page.string($0.core)) == nil }
-        return !words.isEmpty && words.count <= 3 && words.contains { $0.letters <= 11 && PageNumberFinder.counterWords.contains(page.string($0.core).lowercased()) }
+        return !words.isEmpty && words.count <= 3 && words.contains { PageNumberFinder.isCounterWord($0, on: page) }
     }
 
     /// Whether it is a part of a header the pages around it have in one piece; `findParts` puts those together.
@@ -445,7 +463,7 @@ nonisolated struct RunningHeadFinder {
             let front = members.prefix(4)
             // What stands over the text on every page is no chapter's number: a manual prints the paragraph's there.
             func hasLabel(_ candidate: Candidate) -> Bool {
-                candidate.line > 0 && !candidate.hasNumber && !isNumberOrHead(line: candidate.line - 1, on: candidate.page) && isChapterLabel(line: candidate.line - 1, on: candidate.page)
+                candidate.line > 0 && !candidate.hasNumber && !isNumberOrHead(line: candidate.line - 1, on: candidate.page, numbers: sureNumbers) && isChapterLabel(line: candidate.line - 1, on: candidate.page)
             }
             let isLabelTelling = members.count(where: hasLabel) <= max(2, members.count / 10)
             let lastTitle = front.indices.last { position in
@@ -481,7 +499,7 @@ nonisolated struct RunningHeadFinder {
 
     /// A title page, a half-title, a plate with its caption: a few words where the other pages have many, and no page number.
     func isTitlePage(_ page: Int) -> Bool {
-        numbers.numbers[page].isEmpty && letters(on: page) < min(150, typicalLetters / 3)
+        sureNumbers[page].isEmpty && letters(on: page) < min(150, typicalLetters / 3)
     }
 
     private func letters(on page: Int) -> Int { pages[page].lines.reduce(0) { $0 + Int($1.letters) } }
@@ -504,7 +522,7 @@ nonisolated struct RunningHeadFinder {
         let words = pages[page].words(in: line.range, maximum: 5)
         guard let first = words.first, words.count <= 4 else { return false }
         let text = pages[page].string(first.core).lowercased()
-        if words.count == 1 { return first.isNumber && first.digits <= 3 && !numbers.numbers[page].contains { $0.line == index } || PageNumbering.value(ofRomanNumeral: text) != nil }
+        if words.count == 1 { return first.isNumber && first.digits <= 3 && !sureNumbers[page].contains { $0.line == index } || PageNumbering.value(ofRomanNumeral: text) != nil }
         return Self.chapterWords.contains(text)
     }
 
@@ -529,7 +547,9 @@ nonisolated struct RunningHeadFinder {
                 result.heads[candidate.page].append(FoundHead(text: text, line: candidate.line, range: candidate.range, evidence: .repeated))
             }
             let (display, core, key) = bestReading(of: cluster)
-            result.texts.append(FoundRunningText(display: display, core: core, key: key, trailingNumbers: trailingNumbers(of: cluster), pages: pageList, isCertain: isCertain(cluster, pages: pageList.count), openings: cluster.openings.map { candidates[$0].page }, isAtTop: cluster.edge != .bottom))
+            result.texts.append(FoundRunningText(display: display, core: core, key: key, trailingNumbers: trailingNumbers(of: cluster), pages: pageList, isCertain: isCertain(cluster, pages: pageList.count), openings: cluster.openings.map { candidates[$0].page },
+                // One that has a page number beside it after all, or stands in the middle of a sentence, is a copy: the header of the pages before a plate that shows the title.
+                titlePages: cluster.titles.filter { cluster.openings.contains($0) || !(candidates[$0].hasNumber || continuesSentence(candidates[$0].page)) }.map { candidates[$0].page }, isAtTop: cluster.edge != .bottom))
         }
         return result
     }
@@ -546,18 +566,80 @@ nonisolated struct RunningHeadFinder {
     private func isCertain(_ cluster: Cluster, pages count: Int) -> Bool {
         let members = cluster.members.map { candidates[$0] }
         if members.count(where: { $0.hasNumber }) * 2 >= members.count { return count >= 2 }
-        // Set like a header: in capitals, or with every word of any length capitalized, and no sentence.
+        let table = CharacterTable.shared.entries
+        // Set like a header: in capitals, or with every word of any length capitalized, and no sentence. A script without capitals doesn't show it either way.
+        let isCaseless = !members.contains { member in member.range.contains { table[Int(pages[member.page].units[$0])] & (CharacterTable.uppercase | CharacterTable.lowercase) != 0 } }
         let looksLikeHeader = members.count { member in
-            let page = pages[member.page], table = CharacterTable.shared.entries
+            let page = pages[member.page]
             let words = page.words(in: member.range, maximum: 20)
             let capitalized = words.count { word in word.letters == 0 || table[Int(page.units[word.coreStart])] & CharacterTable.uppercase != 0 || word.letters <= 3 }
             let capitals = member.range.count { table[Int(page.units[$0])] & CharacterTable.uppercase != 0 }
             let letters = member.range.count { table[Int(page.units[$0])] & CharacterTable.letter != 0 }
             let isCapitals = capitals * 10 >= letters * 7
-            let endsSentence = table[Int(page.units[member.range.upperBound - 1])] & CharacterTable.sentenceEnd != 0
-            return isCapitals || (capitalized == words.count && !endsSentence)
+            let last = page.units[member.range.upperBound - 1]
+            // "Dear Mother,": something follows.
+            if Self.leadsOn.contains(last) { return false }
+            let endsSentence = table[Int(last)] & CharacterTable.sentenceEnd != 0
+            return isCapitals || ((isCaseless || capitalized == words.count) && !endsSentence)
         }
-        return looksLikeHeader * 10 >= members.count * 7 && count >= (cluster.edge == .bottom ? 5 : 3) && members[0].key.count >= 5
+        guard looksLikeHeader * 10 >= members.count * 7, count >= (cluster.edge == .bottom || isCaseless ? 5 : 3), members[0].key.count >= 5 else { return false }
+        // In a stack of letters a name looks like that too. What it can't do is stand in the middle of a sentence: a text that runs on over the page breaks has been interrupted by it. Asked for where the line itself says little — at the foot, where names stand, and without capitals — and where no page has a number, as nothing shows then that this is a book.
+        guard cluster.edge == .bottom || isCaseless || !sureNumbers.contains(where: { !$0.isEmpty }) else { return true }
+        let breaks = Set(members.map { cluster.edge == .bottom ? $0.page : $0.page - 1 }).filter { $0 >= 0 && $0 + 1 < pages.count }
+        let running = breaks.count { runsOn(after: $0) }
+        // (More of them without capitals, where each says less.)
+        return running >= 2 && running * (isCaseless ? 2 : 4) >= breaks.count
+    }
+
+    /// , : and their relatives.
+    private static let leadsOn: Set<UInt16> = [0x2C, 0x3A, 0x060C, 0x3001, 0xFF0C, 0xFF1A]
+
+    /// Whether a page's text goes on on the next page in the middle of a sentence: it doesn't end like one, and the next page begins with a small letter.
+    ///
+    /// Without capitals the next page doesn't say, and a missing full stop alone says little: a form ends in a sum, a slide in an item, a letter in a name. There the page itself has to look like text that was cut off: sentences that go on from line to line, and a last line as long as the longest. (Where every paragraph is one line, that is rare, and the header stays uncertain.)
+    private func runsOn(after page: Int) -> Bool {
+        guard pages.indices.contains(page), let last = outermostText(on: page, atEnd: true), let begins = beginning(of: page + 1) else { return false }
+        let table = CharacterTable.shared.entries, scanned = pages[page]
+        func isStopped(_ range: Range<Int>) -> Bool { table[Int(scanned.units[range.upperBound - 1])] & (CharacterTable.sentenceEnd | CharacterTable.closing) != 0 }
+        guard !isStopped(last), begins & CharacterTable.letter != 0, begins & CharacterTable.uppercase == 0 else { return false }
+        if begins & CharacterTable.lowercase != 0 { return true }
+        let others = scanned.lines.filter { !$0.range.overlaps(last) && $0.letters > 2 }
+        return others.count >= 3 && last.count * 4 >= (others.map(\.length).max() ?? 0) * 3
+            && others.count { !isStopped($0.range) } * 2 >= others.count && hasSentences(scanned)
+    }
+
+    /// Whether a page's text begins in the middle of a sentence.
+    private func continuesSentence(_ page: Int) -> Bool {
+        (beginning(of: page) ?? 0) & CharacterTable.lowercase != 0 || runsOn(after: page - 1)
+    }
+
+    /// What the first letter or digit of a page's text is.
+    private func beginning(of page: Int) -> UInt16? {
+        guard pages.indices.contains(page), let first = outermostText(on: page, atEnd: false) else { return nil }
+        return first.lazy.map { CharacterTable.shared.entries[Int(pages[page].units[$0])] }.first { $0 & CharacterTable.alphanumeric != 0 }
+    }
+
+    /// Whether a sentence ends anywhere on a page: a stop behind a word, with no letter or digit on its other side unless the script has no spaces. ("3.50" and "Ph.D" are none.)
+    private func hasSentences(_ page: ScannedPage) -> Bool {
+        let table = CharacterTable.shared.entries, units = page.units
+        return units.indices.dropFirst(2).contains { position in
+            table[Int(units[position])] & CharacterTable.sentenceEnd != 0
+                && table[Int(units[position - 1])] & CharacterTable.letter != 0 && table[Int(units[position - 2])] & CharacterTable.letter != 0
+                && (units[position] > 0x2FFF || position + 1 == units.count || table[Int(units[position + 1])] & CharacterTable.alphanumeric == 0)
+        }
+    }
+
+    /// The first or the last piece of a page's text: a line, or what a header and a page number leave of it.
+    private func outermostText(on page: Int, atEnd: Bool) -> Range<Int>? {
+        let scanned = pages[page], table = CharacterTable.shared.entries
+        let heads = candidateIndices(on: page).map { candidates[$0] }.filter { $0.cluster >= 0 && clusters[$0.cluster].isAccepted }
+        func text(in line: Int) -> Range<Int>? {
+            var pieces = Self.pieces(of: scanned.lines[line], at: line, without: numbers.numbers[page])
+            for head in heads where head.line == line { pieces = Self.cutting(head.range, from: pieces) }
+            pieces = pieces.map { scanned.trimmed($0) }.filter { piece in piece.count { table[Int(scanned.units[$0])] & CharacterTable.alphanumeric != 0 } > 2 }
+            return atEnd ? pieces.last : pieces.first
+        }
+        return atEnd ? scanned.lines.indices.reversed().lazy.compactMap(text).first : scanned.lines.indices.lazy.compactMap(text).first
     }
 
     /// The reading that is closest to all the others: with a header misread differently on every page, that is the one with the fewest mistakes of its own.
@@ -622,19 +704,27 @@ nonisolated struct RunningHeadFinder {
             let lines = pages[page].lines
             guard !lines.isEmpty, !isTitlePage(page) else { continue }
             // Only where a page lacks a header at an edge its neighbors have one at.
-            let hasTop = result.heads[page].contains { $0.text >= 0 && result.texts[$0.text].isAtTop }
-            let hasFoot = result.heads[page].contains { $0.text >= 0 && !result.texts[$0.text].isAtTop }
+            var hasTop = result.heads[page].contains { $0.text >= 0 && result.texts[$0.text].isAtTop }
+            var hasFoot = result.heads[page].contains { $0.text >= 0 && !result.texts[$0.text].isAtTop }
             if hasTop && hasFoot { continue }
-            let texts = nearbyTexts(page, in: result).filter { result.texts[$0].isAtTop ? !hasTop : !hasFoot }.filter { !result.texts[$0].openings.contains(page) }
-            guard !texts.isEmpty else { continue }
+            let texts = nearbyTexts(page, in: result).filter { result.texts[$0].isAtTop ? !hasTop : !hasFoot }.filter { !result.texts[$0].titlePages.contains(page) }
+            /// (On a page with next to nothing on it, the line may be a head already, of a text at the other edge.)
+            func take(_ heads: [FoundHead]) -> Bool {
+                guard !heads.isEmpty, !heads.contains(where: { head in result.heads[page].contains { $0.range.overlaps(head.range) } }) else { return false }
+                result.heads[page] += heads
+                return true
+            }
             for text in texts {
                 let key = result.texts[text].key
-                guard key.count >= 5 else { continue }
-                if result.texts[text].isAtTop {
-                    if let heads = brokenHead(key, text: text, on: page) { result.heads[page] += heads; break }
-                    if let head = attachedHead(key, text: text, on: page, in: result) { result.heads[page].append(head); break }
-                } else if let head = attachedFoot(key, text: text, on: page) { result.heads[page].append(head); break }
-                if !hasTop, !hasFoot, let head = strayHead(key, text: text, on: page) { result.heads[page].append(head); break }
+                let isAtTop = result.texts[text].isAtTop
+                guard key.count >= 5, isAtTop ? !hasTop : !hasFoot else { continue }
+                var isFound = isAtTop
+                    ? take(brokenHead(key, text: text, on: page) ?? []) || take(attachedHead(key, text: text, on: page, in: result).map { [$0] } ?? [])
+                    : take(attachedFoot(key, text: text, on: page, in: result).map { [$0] } ?? [])
+                if !isFound, !hasTop, !hasFoot { isFound = take(strayHead(key, text: text, on: page).map { [$0] } ?? []) }
+                guard isFound else { continue }
+                if isAtTop { hasTop = true } else { hasFoot = true }
+                if hasTop && hasFoot { break }
             }
         }
         for (page, heads) in result.heads.enumerated() {
@@ -707,13 +797,21 @@ nonisolated struct RunningHeadFinder {
         // It ends where a word ends, …
         guard end >= Int(line.end) || CharacterTable.shared.entries[Int(scanned.units[end])] & CharacterTable.letter == 0 else { return nil }
         // … and is set like the header: capitals against the text's small letters.
-        let capitals = (start..<end).count { CharacterTable.shared.entries[Int(scanned.units[$0])] & CharacterTable.uppercase != 0 }
-        guard capitals * 10 >= match.length * 6 else { return nil }
+        guard isSetApart(start..<end, letters: match.length, from: end < Int(line.end) ? scanned.units[end] : nil, on: scanned, pages: result.texts[text].pages.count) else { return nil }
         return FoundHead(text: text, line: lineIndex, range: scanned.trimmed(start..<end), evidence: .part)
     }
 
+    /// Whether a header can be told from the text it is stuck to: by its capitals, or, in a script that has none, by the space between them — which says less, so more pages have to have the header.
+    private func isSetApart(_ range: Range<Int>, letters: Int, from neighbor: UInt16?, on page: ScannedPage, pages count: Int) -> Bool {
+        let table = CharacterTable.shared.entries
+        let capitals = range.count { table[Int(page.units[$0])] & CharacterTable.uppercase != 0 }
+        if capitals * 10 >= letters * 6 { return true }
+        guard count >= 5, !range.contains(where: { table[Int(page.units[$0])] & (CharacterTable.uppercase | CharacterTable.lowercase) != 0 }) else { return false }
+        return neighbor.map { table[Int($0)] & CharacterTable.space != 0 } ?? true
+    }
+
     /// The same at the end of the page's last line.
-    private mutating func attachedFoot(_ key: LineKey, text: Int, on page: Int) -> FoundHead? {
+    private mutating func attachedFoot(_ key: LineKey, text: Int, on page: Int, in result: Result) -> FoundHead? {
         let scanned = pages[page]
         guard let lineIndex = scanned.lines.indices.suffix(3).last(where: { index in !numbers.numbers[page].contains { $0.line == index && $0.isWholeLine } && scanned.lines[index].letters > 2 }) else { return nil }
         let line = scanned.lines[lineIndex]
@@ -724,8 +822,7 @@ nonisolated struct RunningHeadFinder {
         guard whole.count > key.count - 3, let match = distance.prefix(of: Array(whole.bytes.reversed()), matching: Array(key.bytes.reversed()), limit: Self.allowedEdits(key.count) * 2 / 3), match.length > 0 else { return nil }
         let start = Int(positions[positions.count - match.length])
         guard start == 0 || CharacterTable.shared.entries[Int(scanned.units[start - 1])] & CharacterTable.letter == 0 else { return nil }
-        let capitals = (start..<end).count { CharacterTable.shared.entries[Int(scanned.units[$0])] & CharacterTable.uppercase != 0 }
-        guard capitals * 10 >= match.length * 6 else { return nil }
+        guard isSetApart(start..<end, letters: match.length, from: start > Int(line.start) ? scanned.units[start - 1] : nil, on: scanned, pages: result.texts[text].pages.count) else { return nil }
         return FoundHead(text: text, line: lineIndex, range: scanned.trimmed(start..<end), evidence: .part)
     }
 
@@ -736,7 +833,7 @@ nonisolated struct RunningHeadFinder {
         /// What stands beside the page number of each page: the line's index, and whether it is known to be a head already.
         var beside: [(line: Int, range: Range<Int>, isKnown: Bool)?] = Array(repeating: nil, count: pages.count)
         for page in pages.indices {
-            for number in numbers.numbers[page] {
+            for number in sureNumbers[page] {
                 let lines = pages[page].lines
                 let isTop = number.line < Self.edgeDepth && number.line <= lines.count - 1 - number.line
                 if !number.isWholeLine {

@@ -117,7 +117,6 @@ nonisolated struct ScannedLine: Sendable {
     var end: Int32
     var letters: Int32 = 0
     var digits: Int32 = 0
-    var uppercase: Int32 = 0
     /// Spaces beyond the first of each run of them.
     var extraSpaces: Int32 = 0
 
@@ -164,7 +163,6 @@ nonisolated struct ScannedPage: Sendable {
                         line.end = Int32(index + 1)
                         if entry & CharacterTable.letter != 0 {
                             line.letters += 1
-                            if entry & CharacterTable.uppercase != 0 { line.uppercase += 1 }
                         } else if entry & CharacterTable.digit != 0 {
                             line.digits += 1
                         }
@@ -276,7 +274,6 @@ nonisolated struct LineKey: Sendable, Equatable {
     var numbers: [Int32] = []
 
     var count: Int { bytes.count }
-    var isEmpty: Bool { bytes.isEmpty }
 
     /// Whether keys with these signatures can be within `limit` edits of each other at all.
     static func mayBeWithin(_ limit: Int, _ a: SIMD4<UInt64>, _ b: SIMD4<UInt64>) -> Bool {

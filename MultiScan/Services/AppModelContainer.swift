@@ -19,6 +19,14 @@ enum AppModelContainer {
     /// Whether `shared` is the user's library and this build may use it. `false` when the store couldn't be loaded (`shared` is then an empty in-memory stand-in) and when it was written by a newer build. The recovery screen keeps the *interface* away from the store in those cases; this is for everything that reaches the store from outside the view tree — App Intents, the Spotlight reconcile — which would otherwise create projects that vanish at quit, or take an empty stand-in to mean every project was deleted and wipe the index.
     private(set) static var isStoreUsable = true
 
+    /// Whether the store was opened with iCloud sync on, so that what changes here goes to the user's other devices for as long as this process runs. **This and not the setting** is what to go by when telling the user what a deletion does: the setting changes as soon as it is switched, the store only at the next launch. `false` for the in-memory stand-ins. It doesn't say that anyone is signed in to iCloud.
+    private(set) static var isSyncing = false
+
+    /// Whether the store is a copy of what is in iCloud, or was one before sync was turned off (`SchemaVersioning.hasBeenMirrored`). **This and not `isSyncing`** is what to go by before giving pages new numbers or counting them: a project can have pages that are still in iCloud, whether or not they are on their way right now. `false` for the in-memory stand-ins of tests and previews, whatever this device has noted.
+    static var hasBeenMirrored: Bool {
+        isSyncing || (!isHostingTestsOrCanvas && SchemaVersioning.hasBeenMirrored())
+    }
+
     /// Where the on-disk store is (or would be). Recorded before the container is created, because `shared` is an in-memory stand-in when creation fails — and that is exactly when "Reset All Data" has to find the real store.
     private(set) static var storeURL: URL?
 
@@ -82,6 +90,8 @@ enum AppModelContainer {
                 configurations: modelConfiguration
             )
             SchemaValidationService.recordSuccessfulLoad()
+            isSyncing = iCloudSyncEnabled
+            SchemaVersioning.noteOpening(syncEnabled: iCloudSyncEnabled)
             return container
         } catch {
             // Don't crash: remember the error (recovery UI) and fall back to an in-memory container.
@@ -94,53 +104,123 @@ enum AppModelContainer {
 
     // MARK: - Post-load maintenance
 
-    /// Runs once the UI is up: validates the store against `SchemaMetadata` (catching data CloudKit synced from a newer build), self-heals minor integrity issues, backfills identity/plain-text columns, refreshes App Shortcuts, and brings the Spotlight index up to date.
-    /// - Returns: the newer schema version found in the store, if any — the caller shows the "Update Required" screen.
-    static func performPostLoadMaintenance() async -> Int? {
+    /// Runs once the UI is up: looks for data CloudKit synced from a newer build, backfills identity/plain-text columns, checks the store and self-heals minor integrity issues, refreshes App Shortcuts, and brings the Spotlight index up to date.
+    ///
+    /// Data from a newer build ends it, with `isStoreUsable` off and the "Update Required" screen up (`LibraryStatus`). The caller asks `isStoreUsable` before going on.
+    ///
+    /// This device's own record comes first of all (see `SchemaValidationService.recordThisDevice`): the first backfill after an update from 1.6 reads the text of every page in the library.
+    ///
+    /// The backfill comes before the repairs. It names pages from before 2.0 and looks for lost text by what 1.x stored, page numbers included, and the repairs need the names: they decide the order of two pages with the same number.
+    static func performPostLoadMaintenance() async {
+        guard checkForNewerData() else { return }
         let context = shared.mainContext
+        SchemaValidationService.recordThisDevice(in: context)
 
-        let issues = await SchemaValidationService.validatePostLoad(context: context)
+        await backfill()
+        guard isStoreUsable else { return }
 
-        for issue in issues {
-            if case .newerSchemaVersion(let stored, _) = issue {
-                // Data from a newer build has synced in. From here on the store is off limits to intents and the indexer, and the pre-load gate remembers it — so the next launch stops before the store is opened, not after another round of loading, mounting the interface and draining the share inbox.
-                isStoreUsable = false
-                SchemaValidationService.recordNewerVersion(stored)
-                return stored
-            }
-        }
+        let issues = await SchemaValidationService.validatePostLoad(context: context, syncEnabled: isSyncing)
 
+        // Again: a download can have ended while the projects were looked at.
+        guard checkForNewerData() else { return }
         if issues.contains(where: { !$0.isCritical }) {
-            let unfixable = SchemaValidationService.attemptSelfHeal(issues: issues, context: context)
+            let unfixable = SchemaValidationService.attemptSelfHeal(issues: issues, context: context, syncEnabled: isSyncing)
             if !unfixable.isEmpty {
                 print("Some integrity issues could not be auto-fixed: \(unfixable.map { $0.description })")
             }
         }
 
-        await ProjectMaintenance.backfillIdentityAndPlainText(context: context)
         MultiScanShortcuts.updateAppShortcutParameters()
+        checkForOlderDevices()
         await SpotlightIndexer.shared.scheduleReconcile()
-        return nil
     }
 
-    /// Deletes the on-disk store and clears the version gate. The user must relaunch afterwards.
+    // MARK: - After a download
+
+    /// iCloud has finished a download, or given up on one (`CloudSyncMonitor`). What it brought may be from a newer version of the app, which has to be noticed now, or from 1.6, whose pages come without an identity and without searchable text.
+    ///
+    /// The second waits until things have been quiet for a moment. Downloads come in rows, and the pass looks at every project. The integrity check isn't repeated: it is for what stays wrong, and what has just arrived is only unfinished.
+    static func downloadDidEnd() {
+        guard checkForNewerData() else { return }
+        pendingDownloadPass?.cancel()
+        pendingDownloadPass = Task {
+            try? await Task.sleep(for: .seconds(5))
+            // A download that has started meanwhile asks for a pass of its own when it ends.
+            guard !Task.isCancelled, !CloudSyncMonitor.shared.isDownloading else { return }
+            await backfill()
+            checkForOlderDevices()
+        }
+    }
+
+    private static var pendingDownloadPass: Task<Void, Never>?
+
+    /// Looks whether another device has noted a newer schema version in the store. If one has, the store is off limits from here on, to intents and the indexer as well, and the pre-load gate remembers it, so the next launch stops before the store is opened.
+    ///
+    /// Called after a download and whenever the app comes to the front: the record that says so can arrive after the pages it is about.
+    /// - Returns: whether the store can be used.
+    @discardableResult
+    static func checkForNewerData() -> Bool {
+        guard !isHostingTestsOrCanvas, isStoreUsable else { return isStoreUsable }
+        guard let version = SchemaValidationService.newerSchemaVersion(in: shared) else { return true }
+        isStoreUsable = false
+        SchemaValidationService.recordNewerVersion(version)
+        // What is still only in memory was made from data this build may have misread. `saveOrReport()` and the editor ask `isStoreUsable` as well before they save.
+        shared.mainContext.autosaveEnabled = false
+        LibraryStatus.shared.foundData(fromNewerVersion: version)
+        return false
+    }
+
+    private static func checkForOlderDevices() {
+        guard isSyncing, isStoreUsable else { return }
+        let date = Date(timeIntervalSinceNow: -LibraryStatus.olderDeviceWindow)
+        LibraryStatus.shared.foundDevices(onOlderVersion: SchemaValidationService.devicesOnOlderVersion(in: shared, usedSince: date))
+    }
+
+    private static var isBackfilling = false
+    private static var needsAnotherBackfill = false
+
+    /// One pass at a time: the pass lets other work in between projects, so a download can end while the one from launch is still going. It is then followed by another.
+    private static func backfill() async {
+        guard !isBackfilling else {
+            needsAnotherBackfill = true
+            return
+        }
+        isBackfilling = true
+        defer { isBackfilling = false }
+        repeat {
+            needsAnotherBackfill = false
+            guard isStoreUsable else { return }
+            // Pages whose text is lost are marked as unread only in a store of this device's own. In one that has been in iCloud, the mark would be sent to devices that may still have the text.
+            await ProjectMaintenance.backfillIdentityAndPlainText(context: shared.mainContext, syncEnabled: SchemaVersioning.hasBeenMirrored())
+        } while needsAnotherBackfill
+    }
+
+    // MARK: - Reset
+
+    /// Deletes the on-disk store and clears the version gate. The user must relaunch afterwards. What is in iCloud stays there, and so does the sync setting.
     ///
     /// Goes by `storeURL`, never by `shared.configurations`: after a failed load `shared` is the in-memory fallback, whose URL is `/dev/null`.
-    static func resetStore() {
+    /// - Returns: `false` when the store, or a part of it, couldn't be deleted. Everything kept about it is then left alone too.
+    static func resetStore() -> Bool {
         _ = shared // makes sure the store's location has been worked out
-        if let storeURL {
-            SchemaValidationService.resetDatabase(containerURL: storeURL)
+        guard let storeURL, resetStore(at: storeURL, defaults: .standard) else { return false }
+        if !isHostingTestsOrCanvas {
+            // The index holds every page's text and was otherwise only cleared if a later reconcile happened to run. (The reconcile that follows `reindexAll` does nothing while the store is unusable; the index is simply emptied.)
+            Task { await SpotlightIndexer.shared.reindexAll() }
         }
-        let defaults = UserDefaults.standard
-        defaults.removeObject(forKey: SchemaVersioning.userDefaultsKey)
+        return true
+    }
 
-        // What was kept *about* the deleted projects goes with them: imports to resume, the notes on projects and pages waiting to be repaired — and the Spotlight index, which holds every page's text and was otherwise only cleared if a later reconcile happened to run. (The reconcile that follows `reindexAll` does nothing while the store is unusable; the index is simply emptied.)
+    /// The part of `resetStore()` that works on files and preferences, for tests to run on a store of their own.
+    static func resetStore(at url: URL, defaults: UserDefaults) -> Bool {
+        guard SchemaValidationService.resetDatabase(containerURL: url, defaults: defaults) else { return false }
+        // What was kept *about* the deleted projects goes with them: imports to resume, the notes on projects and pages waiting to be repaired, and that the store has been in iCloud. (`false` and not simply gone: without a note, a sync setting that was ever changed counts as one.)
         ImportJournal.removeAll(from: defaults)
         defaults.removeObject(forKey: SchemaValidationService.documentQuarantineKey)
         defaults.removeObject(forKey: SchemaValidationService.orphanQuarantineKey)
-        if !isHostingTestsOrCanvas {
-            Task { await SpotlightIndexer.shared.reindexAll() }
-        }
+        defaults.removeObject(forKey: CloudSyncMonitor.lastSuccessfulImportKey)
+        defaults.set(false, forKey: SchemaVersioning.storeHasBeenMirroredKey)
+        return true
     }
 
     // MARK: - Once per process

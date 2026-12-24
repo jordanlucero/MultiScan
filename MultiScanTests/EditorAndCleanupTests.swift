@@ -54,10 +54,12 @@ struct SmartCleanupRemovalTests {
         let bodies = (1...4).map { "It took \($0) days to get there.\n\(Fixtures.prose($0, sentences: 1)[0])" }
         let document = Fixtures.makeProject(texts: zip(bodies, 1...4).map { "\($0)\n\($1)" }, in: container.mainContext)
 
-        let cache = try #require(TextExportCacheService.loadFreshCache(from: document))
-        let option = try #require(SmartCleanupOption.options(from: DocumentStructure.analyze(cache), forPage: 1).first { $0.id == "numbers" })
+        let model = SmartCleanupModel(document: document)
+        let structure = try #require(await model.structure())
+        let option = try #require(SmartCleanupOption.options(from: structure, forPage: 1, labels: document.pageLabels()).first { $0.id == "numbers" })
 
-        SmartCleanupModel(document: document).apply(option, currentPageNumber: nil, liveController: nil)
+        model.apply(option, currentPageNumber: 1, liveController: nil)
+        model.scheduleAnalysis(forPage: nil)
         #expect(Fixtures.sortedPages(of: document).map(\.plainText) == bodies)
     }
 }
@@ -119,7 +121,7 @@ struct EditorViewLifetimeTests {
     @Test func theEditorsHistoryStartsWithTheReadingThatPutItsTextThere() async throws {
         let document = Fixtures.makeProject(texts: ["typed by hand"], in: container.mainContext)
         let page = Fixtures.sortedPages(of: document)[0]
-        let state = NavigationState(settings: NavigationSettings(defaults: Fixtures.defaults("editor-origin-\(UUID().uuidString)")))
+        let state = NavigationState(settings: NavigationSettings(defaults: Fixtures.defaults("editor-origin")))
         state.setupNavigation(for: document)
 
         // The page's text is replaced by a reading (Apple Vision's, put back), and the editor is built on the result — what `ReviewView` does.

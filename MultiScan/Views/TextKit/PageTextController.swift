@@ -13,16 +13,25 @@
 //  - `detach()` performs a final save and severs the view link, so a debounce that fires after a page switch can never read another page's storage.
 //
 //  ## Undo
-//  Typing undo is native to NSTextView/UITextView. On macOS the text view uses this controller's `editorUndoManager` (handed over by `PageTextEditor`'s delegate), so clearing it on page load leaves the window's page-reorder history intact. Programmatic edits (formatting, Remove Line Breaks, Smart Cleanup, inserting/removing captures) register snapshot-based undo actions on the same manager, so they participate in the same stack on both platforms.
+//  Typing undo is native to NSTextView/UITextView. Programmatic edits (formatting, Remove Line Breaks, Smart Cleanup, inserting/removing captures) register a snapshot of the text on the same undo manager, so they are steps in one history on both platforms.
+//  - **macOS:** the text view uses this controller's `editorUndoManager` (handed over by `PageTextEditor`'s delegate), so clearing it on page load leaves the window's page-reorder history intact.
+//  - **iOS:** the text view has its own undo manager, and **empties it whenever its storage is changed from outside**. So programmatic edits go in the way typing does, with `replace(_:withAttributedText:)`. Only loading a page, or another version of it, sets the storage.
 //
-//  ## Tables (macOS)
-//  On the Mac, table reference attachments are expanded into `NSTextTable` paragraphs when the page loads (`TextTableRendering.expandingTableAttachments`) and collapsed back on save, so the stored page is the same cross-platform attachment form. iOS shows the attachment view read-only.
+//  A text view that takes over from another one for the same page (the iPhone's text sheet coming back, a change of layout) starts with an empty history, since typing steps belong to the view they were typed in. What was changed before can be taken back there in one step (`historyStart`).
+//
+//  ## Tables
+//  A table is an attachment in the editor as it is in the stored page; its view shows the cells and, on the Mac, edits them (`TableAttachmentView.swift`). `cellTextDidChange` and `cellWasEdited` bring that into the page's saving and undo.
+//
+//  ## The page changes elsewhere
+//  Another window can show the same page, and iCloud brings in what was written on other devices. `saved` is what the page said when this editor last read or wrote it. When the page says something else, an editor without unsaved edits takes it over (`takeOverOutsideChanges`), and one with unsaved edits brings the two together before it saves (`PageTextMerge`). It never writes its own text over one it hasn't seen.
 //
 //  ## Where the editor is (the Line Guide)
 //  `readingPosition()` says where the insertion point is — or the two ends of the selection — with the text around it, and `onReadingPositionChanged` says when that has changed (the selection moved, or the text was edited). `LineGuideSession` finds the place on the page from that. Nothing is worked out unless it is asked for.
 //
 //  ## Captures
-//  `insertCapture(_:)` places a reference attachment on its own paragraph at the caret; `removeCapture(_:)` deletes the attachment *and* the model; `toggleDraft(forCapture:)` flips the flag and refreshes the attachment view. The controller is the `CaptureImageStore.actionHandler` while attached, so the attachment views' menus reach it.
+//  `insertCapture(_:)` places a reference attachment on its own paragraph at the caret; `removeCapture(_:)` deletes the attachment *and* the model; `toggleDraft(forCapture:)` flips the flag and refreshes the attachment view. The attachment views' menus reach the controller through the text view they are in (`PageTextView.controller`).
+//
+//  An illustration can be moved or copied to another page through the clipboard (`preparedForPasting`): that page gets an illustration of its own.
 //
 
 import SwiftUI
@@ -32,6 +41,25 @@ import AppKit
 #else
 import UIKit
 #endif
+
+/// Tells its controller when it was used.
+final class EditorUndoManager: UndoManager {
+    fileprivate weak var controller: PageTextController?
+
+    #if os(macOS)
+    override func undo() {
+        controller?.didHandleHistoryStep = false
+        super.undo()
+        controller?.historyDidStep()
+    }
+
+    override func redo() {
+        controller?.didHandleHistoryStep = false
+        super.redo()
+        controller?.historyDidStep()
+    }
+    #endif
+}
 
 @Observable
 final class PageTextController {
@@ -53,9 +81,12 @@ final class PageTextController {
     @ObservationIgnored private var displayBaseSize: CGFloat
 
     /// macOS: the editor's own undo manager (see the file comment). Unused on iOS, where the text view provides one.
-    @ObservationIgnored let editorUndoManager = UndoManager()
+    @ObservationIgnored let editorUndoManager = EditorUndoManager()
 
-    /// What this editor's history begins with, when its page's text was put there wholesale just now — read again, or restored to Apple Vision's — instead of typed: undoing past the first edit made here undoes that. `ReviewView` sets it on the controller it builds after such a replacement; `attach` puts it at the bottom of the history it has just cleared.
+    /// `false` while the history takes a step, until one of this controller's own steps says that it has taken care of the rest (see `historyDidStep`).
+    @ObservationIgnored fileprivate var didHandleHistoryStep = false
+
+    /// What this editor's history begins with, when its page's text was put there wholesale just now — read again, restored to Apple Vision's, or cleaned up together with other pages (`NavigationState.registerCleanup`; undoing that here undoes it on every page) — instead of typed: undoing past the first edit made here undoes that. `ReviewView` sets it on the controller it builds after such a replacement; `attach` puts it at the bottom of the history it has just cleared.
     ///
     /// The replacement itself is an action of the window's undo manager (`NavigationState.registerTextReplacement`), since it can happen to any page. But undo goes to *this* editor while it has focus (the Mac's `editorUndoManager`, the text view's own on iOS), and a ⌘Z right after Recognize Text Again that found nothing to undo would be the confirmation's removal made worse.
     @ObservationIgnored var historyOrigin: HistoryOrigin?
@@ -80,31 +111,31 @@ final class PageTextController {
     @ObservationIgnored private var lastSelectedRange = NSRange(location: 0, length: 0)
 
     /// Illustrations removed from this page while the controller has been open, by capture uuid — what `reconcileCaptures(with:)` needs to bring one back when the removal is undone.
-    @ObservationIgnored private var removedCaptures: [UUID: RemovedCapture] = [:]
+    @ObservationIgnored private var removedCaptures: [UUID: CaptureArchive] = [:]
+
+    /// The illustrations whose pictures `CaptureImageStore` holds for this editor.
+    @ObservationIgnored private var heldCaptureIDs: Set<UUID> = []
 
     /// The illustrations this editor has had in its text: those the page's text referred to when it was loaded, and those inserted since. Only these are ever deleted for having left the text — a capture that was never in this editor's text (one that reached the store ahead of the text over iCloud, one appended to the stored text behind the editor) is not this editor's to judge.
     @ObservationIgnored private var editorCaptureIDs: Set<UUID> = []
 
-    /// Everything a `PageCapture` holds, as a value that outlives the deleted model.
-    private struct RemovedCapture {
-        let imageData: Data?
-        let thumbnailData: Data?
-        let normalizedRect: CGRect
-        let pixelSize: CGSize
-        let isDraft: Bool
-        let caption: String?
-        let createdAt: Date
+    /// The illustrations the clipboard refers to, from whichever page they were copied or cut. A cut one is deleted from its page with the next save, long before it is pasted into another. The text on the clipboard has only its identity.
+    private static var copiedCaptures: [UUID: CaptureArchive] = [:]
 
-        init(_ capture: PageCapture) {
-            imageData = capture.imageData
-            thumbnailData = capture.thumbnailData
-            normalizedRect = capture.normalizedRect
-            pixelSize = capture.pixelSize
-            isDraft = capture.isDraft
-            caption = capture.caption
-            createdAt = capture.createdAt
-        }
+    /// The page as it was when this editor last read or wrote it.
+    private struct SavedState {
+        var modified: Date
+        let data: Data?
+        let text: PageTextVersion
     }
+    @ObservationIgnored private var saved: SavedState
+
+    /// The text at the beginning of the editor's history, and whether it has been changed since: what a new text view for the same page can go back to.
+    @ObservationIgnored private var historyStart: NSAttributedString
+    @ObservationIgnored private var isEditedSinceHistoryStart = false
+
+    /// `true` while a programmatic edit is being made, which reports itself.
+    @ObservationIgnored private var isApplyingEdit = false
 
     /// Live statistics for the Statistics pane.
     private(set) var wordCount: Int
@@ -119,33 +150,54 @@ final class PageTextController {
         self.displayBaseSize = PageTextStyle.displayFont.pointSize
         let display = Self.displayText(of: page)
         self.snapshot = display
-        self.wordCount = TextStatistics.wordCount(of: display.string)
-        self.charCount = TextStatistics.characterCount(of: display.string)
+        self.historyStart = InlineAttachments.copyingTables(in: display)
+        self.saved = SavedState(modified: page.lastModified, data: page.richTextData, text: PageTextVersion(display))
+        let words = InlineAttachments.searchablePlainText(of: display)
+        self.wordCount = TextStatistics.wordCount(of: words)
+        self.charCount = TextStatistics.characterCount(of: words)
         registerCaptures(referencedIn: display)
+        editorUndoManager.controller = self
     }
 
-    /// The page's stored text as the editor shows it: on the display font at the current text size, tables expanded on the Mac.
+    /// The page's stored text as the editor shows it: on the display font at the current text size.
     private static func displayText(of page: Page) -> NSAttributedString {
         var stored = page.attributedText
-        // The blob gave nothing back although the page has text (an encoding this build can't read, a damaged file): show the plain-text mirror, the copy that is left. An empty editor here looks like an empty page, and the first keystroke would save over that last copy as well.
+        // The blob gave nothing back although the page has text (it is damaged in a way that decodes to nothing; one that is missing or doesn't decode at all is taken care of in `Page.attributedText`): show the plain-text mirror, the copy that is left. An empty editor here looks like an empty page, and the first keystroke would save over that last copy as well.
         if stored.length == 0, !page.plainText.isEmpty {
             stored = NSAttributedString(string: page.plainText, attributes: [.font: PageTextStyle.storageFont])
         }
-        var display = RichTextArchiver.normalizedForDisplay(stored)
-        #if os(macOS)
-        // Tables become native NSTextTable paragraphs in the Mac editor (collapsed back to attachments on save).
-        display = TextTableRendering.expandingTableAttachments(in: display, font: PageTextStyle.displayFont)
-        #endif
-        return display
+        return RichTextArchiver.normalizedForDisplay(stored)
     }
 
     /// Hands the page's illustrations to the store the attachment views draw from — before any view can ask — and notes which of them `display` refers to (see `editorCaptureIDs`).
     private func registerCaptures(referencedIn display: NSAttributedString) {
         let captures = page.unwrappedCaptures
-        CaptureImageStore.shared.register(captures)
+        captures.forEach(showPicture)
         if !captures.isEmpty {
             editorCaptureIDs.formUnion(Set(InlineAttachments.captureIDs(in: display)).intersection(captures.compactMap(\.uuid)))
         }
+    }
+
+    /// Has the store hold a capture's picture for the attachment views, or read it again.
+    private func showPicture(of capture: PageCapture) {
+        guard let id = capture.uuid else { return }
+        if heldCaptureIDs.insert(id).inserted {
+            CaptureImageStore.shared.hold(capture)
+        } else {
+            CaptureImageStore.shared.refresh(capture)
+        }
+    }
+
+    private func updateStatistics() {
+        // Tables count with their words, illustrations with none.
+        let words = InlineAttachments.searchablePlainText(of: textView?.contentStorage ?? snapshot)
+        wordCount = TextStatistics.wordCount(of: words)
+        charCount = TextStatistics.characterCount(of: words)
+    }
+
+    /// Notes that the page and the editor say the same now.
+    private func rememberSavedState(_ text: NSAttributedString) {
+        saved = SavedState(modified: page.lastModified, data: page.richTextData, text: PageTextVersion(text))
     }
 
     /// Shows the page's stored text again after it was swapped behind this editor by an undo or redo *of this editor's history* (`historyOrigin`). Whatever the editor held was saved before the swap. Unlike a controller built anew, the history stays — the redo that brings the other text back is in it.
@@ -156,23 +208,85 @@ final class PageTextController {
         displayBaseSize = PageTextStyle.displayFont.pointSize
         let display = Self.displayText(of: page)
         registerCaptures(referencedIn: display)
-        apply(display, selection: NSRange(location: 0, length: 0))
-        wordCount = TextStatistics.wordCount(of: display.string)
-        charCount = TextStatistics.characterCount(of: display.string)
+        load(display, selection: NSRange(location: 0, length: 0))
+        beginHistory(at: display)
+        rememberSavedState(display)
+        updateStatistics()
+    }
+
+    private func beginHistory(at text: NSAttributedString) {
+        historyStart = InlineAttachments.copyingTables(in: text)
+        isEditedSinceHistoryStart = false
+    }
+
+    // MARK: - Changes from elsewhere
+
+    /// Whether the page's text was written by someone other than this editor since it last read or wrote it.
+    private func pageWasWrittenElsewhere() -> Bool {
+        // The page object goes on saying what it said until its row is looked up again.
+        page.refetch()
+        // Compared for difference, not for order: the clocks of two devices don't agree.
+        guard page.lastModified != saved.modified else { return false }
+        guard page.richTextData != saved.data else {
+            saved.modified = page.lastModified
+            return false
+        }
+        return true
+    }
+
+    /// Shows what was written to the page behind this editor: in another window, or on another device whose changes just arrived. Nothing happens when nothing was. Called by the text panel when something was written, and before a programmatic edit, which can happen with no panel on screen.
+    func takeOverOutsideChanges() {
+        guard page.existsInStore, pageWasWrittenElsewhere() else { return }
+        // Saving brings the two together.
+        guard !hasUnsavedChanges else { return saveNow() }
+        saveTask?.cancel()
+        saveTask = nil
+        displayBaseSize = PageTextStyle.displayFont.pointSize
+        editorCaptureIDs = []
+        let display = Self.displayText(of: page)
+        registerCaptures(referencedIn: display)
+        replaceHistory(with: display, selection: textView?.selectedRange ?? lastSelectedRange)
+        rememberSavedState(display)
+        updateStatistics()
+        onReadingPositionChanged?(true)
+    }
+
+    /// Puts another version of the page's text into the editor. The history goes: its steps are for the text before.
+    private func replaceHistory(with text: NSAttributedString, selection: NSRange) {
+        #if os(macOS)
+        textView?.closeTableCell()
+        #endif
+        load(text, selection: selection)
+        lastSelectedRange = Self.clamped(selection, to: text.length)
+        // What put the text here before isn't what is here now.
+        historyOrigin = nil
+        activeUndoManager?.removeAllActions()
+        beginHistory(at: text)
+    }
+
+    /// The editor's unsaved text together with what was written to the page elsewhere; puts it into the editor.
+    private func mergeOutsideChanges() {
+        let mine = RichTextArchiver.normalizedForStorage(currentText, displayBaseSize: displayBaseSize)
+        let theirs = RichTextArchiver.normalizedForStorage(Self.displayText(of: page))
+        let merged = PageTextMerge.merging(theirs, into: mine, since: saved.text)
+        displayBaseSize = PageTextStyle.displayFont.pointSize
+        let display = RichTextArchiver.normalizedForDisplay(merged.text)
+        registerCaptures(referencedIn: display)
+        replaceHistory(with: display, selection: merged.moved(textView?.selectedRange ?? lastSelectedRange))
+        updateStatistics()
     }
 
     /// Puts `historyOrigin` into the editor's history: as something to undo when called from `attach`, as the redo (and then the undo again) when called while it is being undone (redone).
     private func registerHistoryOrigin() {
         guard let origin = historyOrigin, let undoManager = activeUndoManager else { return }
         undoManager.registerUndo(withTarget: self) { target in
-            MainActor.assumeIsolated {
-                // What the editor holds is the text about to be swapped out; saved, it is what the way back restores.
-                target.saveNow()
-                guard target.historyOrigin?.toggle() == true else { return }
-                target.historyOriginIsUndone.toggle()
-                target.reloadFromPage()
-                target.registerHistoryOrigin()
-            }
+            target.didHandleHistoryStep = true
+            // What the editor holds is the text about to be swapped out; saved, it is what the way back restores.
+            target.saveNow()
+            guard target.historyOrigin?.toggle() == true else { return }
+            target.historyOriginIsUndone.toggle()
+            target.reloadFromPage()
+            target.registerHistoryOrigin()
         }
         undoManager.setActionName(origin.actionName)
     }
@@ -191,18 +305,28 @@ final class PageTextController {
 
     // MARK: - View Attachment
 
-    /// Loads the controller's content into a platform text view. Idempotent for the same view; reloads when a new view instance appears (e.g., sheet reopened).
+    /// Loads the controller's content into a platform text view. Idempotent for the same view; reloads when a new view instance appears (e.g., sheet reopened), and goes on where the one before it was.
     func attach(_ textView: PageTextView) {
         if self.textView === textView { return }
-        // A previous view's content is the latest text; keep it before switching views.
-        if let previous = self.textView { snapshot = NSAttributedString(attributedString: previous.contentStorage) }
+        // A previous view's content is the latest text, and its selection the latest place; keep them before switching views.
+        if let previous = self.textView {
+            snapshot = NSAttributedString(attributedString: previous.contentStorage)
+            lastSelectedRange = previous.selectedRange
+            previous.controller = nil
+        }
         self.textView = textView
+        textView.controller = self
+        textView.tableViews.removeAllObjects()
         #if os(iOS)
         // The text size may have changed while no view was attached (nothing told this controller).
         if PageTextStyle.displayFont.pointSize != displayBaseSize {
+            let oldSize = displayBaseSize
             snapshot = renormalizedToCurrentTextSize(snapshot)
+            historyStart = RichTextArchiver.normalizedForDisplay(RichTextArchiver.normalizedForStorage(historyStart, displayBaseSize: oldSize))
         }
         #endif
+        // Worked out first: loading the text moves the insertion point, and the view reports that.
+        let place = Self.clamped(lastSelectedRange, to: snapshot.length)
         textView.contentStorage.setAttributedString(snapshot)
         // Fresh page, fresh history — but only *this editor's* history (macOS) or the view's own (iOS).
         #if os(macOS)
@@ -212,7 +336,14 @@ final class PageTextController {
         #endif
         // …except for what put this text here, when that was a reading of the page a moment ago. (Once undone it isn't offered again: a view that comes back later finds the earlier text, and nothing in the history to say otherwise.)
         if !historyOriginIsUndone { registerHistoryOrigin() }
-        textView.selectedRange = NSRange(location: 0, length: 0)
+        // …and the changes made since in a view that is gone now, as one step.
+        if isEditedSinceHistoryStart {
+            // A copy: what the step puts into the view is edited there, tables in place, and `historyStart` has to stay what it is.
+            registerUndo(previous: InlineAttachments.copyingTables(in: historyStart), previousSelection: [NSRange(location: 0, length: 0)], actionName: String(localized: "Changes", comment: "Undo menu item: “Undo Changes”, for all edits made to a page's text before its editor was shown again"))
+        }
+        textView.selectedRange = place
+        // The view is used for one page after another, and an empty text has nothing to take the style from: it kept the one of the page before, a heading's or a table's.
+        if snapshot.length == 0 { textView.typingAttributes = PageTextStyle.displayAttributes }
         #if os(macOS)
         textView.scrollToBeginningOfDocument(nil)
         #else
@@ -221,10 +352,17 @@ final class PageTextController {
             self?.dynamicTypeDidChange()
         }
         #endif
-        CaptureImageStore.shared.actionHandler = self
-        // A view begins at the top of the text.
-        lastSelectedRange = NSRange(location: 0, length: 0)
+        if place.location > 0 {
+            // Later: a view that was just made has no size yet, and nowhere to scroll to.
+            Task { [weak textView] in textView?.scrollRangeToVisible(place) }
+        }
+        lastSelectedRange = place
         onReadingPositionChanged?(false)
+    }
+
+    private static func clamped(_ range: NSRange, to length: Int) -> NSRange {
+        let location = min(max(range.location, 0), length)
+        return NSRange(location: location, length: min(max(range.length, 0), length - location))
     }
 
     #if os(iOS)
@@ -247,34 +385,41 @@ final class PageTextController {
         textView.undoManager?.removeAllActions()
         // What put the text here is not such a snapshot, and stays.
         if !historyOriginIsUndone { registerHistoryOrigin() }
-        let location = min(selection.location, renormalized.length)
-        let length = min(selection.length, renormalized.length - location)
-        textView.selectedRange = NSRange(location: location, length: length)
-        textView.typingAttributes = [
-            .font: PageTextStyle.displayFont,
-            .foregroundColor: UIColor.label
-        ]
+        beginHistory(at: renormalized)
+        textView.selectedRange = Self.clamped(selection, to: renormalized.length)
+        textView.typingAttributes = PageTextStyle.displayAttributes
     }
     #endif
 
     /// Saves pending edits and severs the view link. Call before switching pages.
     func detach() {
+        #if os(macOS)
+        textView?.closeTableCell()
+        #endif
         if let textView { snapshot = NSAttributedString(attributedString: textView.contentStorage) }
         saveNow()
         letGo()
     }
 
-    /// The text view is being torn down while this controller stays (same page, the panel or sheet showing it is going away): keep what it holds, save it, and let go of it. The representable's `dismantle` calls this; a view that belongs to another controller by now is ignored.
+    /// The text view is being torn down while this controller stays (same page, the panel or sheet showing it is going away): keep what it holds, save it, and let go of it. `PageTextEditor` calls this when it is dismantled; a view that belongs to another controller by now is ignored.
     func editorViewWillGoAway(_ view: PageTextView) {
         guard textView === view else { return }
+        #if os(macOS)
+        view.closeTableCell()
+        #endif
         lastSelectedRange = view.selectedRange
         saveNow()
         snapshot = NSAttributedString(attributedString: view.contentStorage)
+        view.controller = nil
         textView = nil
     }
 
     /// Severs the view link **without saving**, dropping whatever the editor still holds. For when the page's stored text was just replaced wholesale behind the editor — read again, separated, rejoined — so the editor's content is the *old* text and saving it (what `detach()` does) would put it back over the new one.
     func detachDiscardingEdits() {
+        #if os(macOS)
+        // A cell left open ends its editing when its table is taken out of the view, and reports that to whoever has the view then: the editor of the new text, whose history would begin with a change to a table that isn't there.
+        textView?.closeTableCell()
+        #endif
         saveTask?.cancel()
         saveTask = nil
         hasUnsavedChanges = false
@@ -283,8 +428,10 @@ final class PageTextController {
 
     /// The end of this controller: another page, or none, is edited now.
     private func letGo() {
-        if CaptureImageStore.shared.actionHandler === self { CaptureImageStore.shared.actionHandler = nil }
+        textView?.controller = nil
         textView = nil
+        CaptureImageStore.shared.release(heldCaptureIDs)
+        heldCaptureIDs = []
         // ⚠️ Not only tidiness. This closure holds the whole `ReviewView`, which holds a controller: this one, or the one of the page before. Left in place, every page someone had opened stayed in memory with its text, and the project too, long after it was closed.
         onRecaptureRequested = nil
     }
@@ -293,18 +440,55 @@ final class PageTextController {
 
     /// Called by the view delegate on every user edit.
     func textDidChange() {
-        guard textView != nil else { return }
+        guard textView != nil, !isApplyingEdit else { return }
         markEdited()
+        #if os(iOS)
+        // Typing taken back (or put back) can bring an illustration along that was cut.
+        if isUndoingOrRedoing { syncRemovedCaptures() }
+        #endif
     }
 
     private func markEdited() {
         hasUnsavedChanges = true
-        let plain = currentPlainString
-        wordCount = TextStatistics.wordCount(of: plain)
-        charCount = TextStatistics.characterCount(of: plain)
+        isEditedSinceHistoryStart = true
+        updateStatistics()
         scheduleDebouncedSave()
         onReadingPositionChanged?(true)
     }
+
+    #if os(macOS)
+    /// Undo or redo was chosen in the editor. `NSTextView` takes typing back without telling its delegate (checked on macOS 27.4): the page kept what had been undone, until something else was typed.
+    fileprivate func historyDidStep() {
+        guard textView != nil, !didHandleHistoryStep else { return }
+        markEdited()
+        syncRemovedCaptures()
+    }
+
+    /// Something was typed into a table's cell. The attachment has it already.
+    func cellTextDidChange() {
+        markEdited()
+    }
+
+    /// A table's cell was closed with another text than it was opened with: one step in the editor's history. Not for a table that isn't in the text any more.
+    func cellWasEdited(row: Int, column: Int, of attachment: NSTextAttachment, from original: String) {
+        guard textView?.range(of: attachment) != nil else { return }
+        editorUndoManager.registerUndo(withTarget: self) { target in
+            target.didHandleHistoryStep = true
+            target.setCell(row: row, column: column, of: attachment, to: original)
+        }
+        editorUndoManager.setActionName(String(localized: "Edit Table", comment: "Undo menu item: “Undo Edit Table”"))
+    }
+
+    private func setCell(row: Int, column: Int, of attachment: NSTextAttachment, to text: String) {
+        guard case .table(var table) = InlineAttachments.kind(of: attachment), row < table.rowCount, column < table.columnCount else { return }
+        let current = table.rows[row][column]
+        table.rows[row][column] = text
+        InlineAttachments.setTable(table, of: attachment)
+        textView?.tableViews.object(forKey: attachment)?.reload()
+        cellWasEdited(row: row, column: column, of: attachment, from: current)
+        markEdited()
+    }
+    #endif
 
     // MARK: - Where the editor is
 
@@ -317,9 +501,7 @@ final class PageTextController {
 
     /// Puts the selection (or, with no length, the insertion point) there — in the view when one is attached, and for `readingPosition()` either way.
     func select(_ range: NSRange) {
-        let length = (currentPlainString as NSString).length
-        let location = min(max(range.location, 0), length)
-        let clamped = NSRange(location: location, length: min(max(range.length, 0), length - location))
+        let clamped = Self.clamped(range, to: (currentPlainString as NSString).length)
         lastSelectedRange = clamped
         if let textView {
             // The view's delegate reports the change.
@@ -331,7 +513,15 @@ final class PageTextController {
 
     /// Where the editor is: the insertion point with the text around it, or — with text selected — the two ends of the selection. Without a view, where the selection was last.
     func readingPosition() -> ReadingPosition {
-        Self.readingPosition(in: currentPlainString, selection: textView?.selectedRange ?? lastSelectedRange)
+        #if os(macOS)
+        // In a table's cell: the place in the table's words, which stand in the text where the table is.
+        if let textView, let cell = textView.openTableCell, let place = cell.table?.readingPlace,
+           let table = cell.table?.attachment.flatMap(textView.range) {
+            let text = (textView.contentStorage.string as NSString).replacingCharacters(in: table, with: place.text)
+            return Self.readingPosition(in: text, selection: NSRange(location: table.location + place.selection.location, length: place.selection.length))
+        }
+        #endif
+        return Self.readingPosition(in: currentPlainString, selection: textView?.selectedRange ?? lastSelectedRange)
     }
 
     /// How much of the text on each side of a place is handed over: of its own paragraph, and across paragraphs. In UTF-16 units; several times what the matcher looks at, so that punctuation and spaces don't leave it short.
@@ -396,6 +586,18 @@ final class PageTextController {
         saveTask = nil
 
         guard hasUnsavedChanges else { return }
+        // Data from a newer version of the app has arrived, and this editor is being taken down. The page must not be written in the old format on the way out.
+        guard AppModelContainer.isStoreUsable else { return }
+        // Deleted on another device, perhaps a moment ago. There is nothing to write to, and reading a page that is gone crashes.
+        guard page.existsInStore else {
+            hasUnsavedChanges = false
+            return
+        }
+        if pageWasWrittenElsewhere() {
+            // Not in the middle of an undo, whose history this empties.
+            guard !isUndoingOrRedoing else { return scheduleDebouncedSave() }
+            mergeOutsideChanges()
+        }
         hasUnsavedChanges = false
 
         // What is saved is what a view attaching later must show (see `snapshot`). One copy of the text, at save time — not per keystroke.
@@ -405,14 +607,15 @@ final class PageTextController {
         // Normalize to the canonical storage font (also strips display-only colors). Attachments pass through; the setter picks RTFD when they're present.
         var storageText = RichTextArchiver.normalizedForStorage(current, displayBaseSize: displayBaseSize)
         #if os(macOS)
-        // Native tables go back to the portable attachment form so iOS reads the same page.
+        // None are expected: a table that is pasted becomes an attachment on the way in. One that got here all the same would be lost on iOS.
         storageText = TextTableRendering.collapsingTables(in: storageText)
         #endif
+        // The setter dates the project too, which writes its whole row: as this object has it, a name given on another device would be taken back.
+        page.document?.refetch()
         page.attributedText = storageText
         // The illustrations follow the text that was just written.
-        if reconcileCaptures(with: current) {
-            try? page.modelContext?.save()
-        }
+        reconcileCaptures(with: current)
+        rememberSavedState(current)
 
         if let document = page.document {
             // Read lastModified after the assignment above — the setter just bumped it, and that value is the cache entry's freshness fingerprint.
@@ -423,6 +626,8 @@ final class PageTextController {
                 in: document
             )
         }
+        // Now, not at the next autosave: until it is in the store, a change from elsewhere to the same page can't be seen.
+        page.modelContext?.saveOrReport()
     }
 
     // MARK: - Content Access
@@ -442,8 +647,12 @@ final class PageTextController {
     /// Applies a mutation to the content with snapshot-based undo registration.
     /// The mutation receives a working copy; if it makes no change, nothing happens.
     func performEdit(actionName: String, _ mutate: (NSMutableAttributedString) -> Void) {
+        #if os(macOS)
+        textView?.closeTableCell()
+        #endif
+        takeOverOutsideChanges()
         let before = currentText
-        let selectionBefore = textView?.selectedRange
+        let selectionBefore = selections
 
         let working = NSMutableAttributedString(attributedString: before)
         mutate(working)
@@ -454,16 +663,56 @@ final class PageTextController {
         markEdited()
     }
 
-    /// Replaces view + snapshot content, restoring a clamped selection.
-    private func apply(_ text: NSAttributedString, selection: NSRange?) {
+    /// Changes the text to `text` as an edit, restoring a clamped selection. The caller registers the step in the history.
+    private func apply(_ text: NSAttributedString, selection: [NSRange]) {
+        #if os(iOS)
+        if let textView, let whole = textView.textRange(from: textView.beginningOfDocument, to: textView.endOfDocument) {
+            // ⚠️ Without a step of UIKit's own. Next to the snapshot, the same change would be taken back twice; instead of it, UIKit's step doesn't fit the text any more when it was registered in the middle of an undo, and crashes.
+            isApplyingEdit = true
+            textView.undoManager?.disableUndoRegistration()
+            textView.replace(whole, withAttributedText: text)
+            textView.undoManager?.enableUndoRegistration()
+            isApplyingEdit = false
+            snapshot = text
+            select(selection, in: textView)
+            return
+        }
+        #endif
+        load(text, selection: selection)
+    }
+
+    /// Puts `text` into the view's storage and the snapshot. On iOS the text view's history is empty afterwards.
+    private func load(_ text: NSAttributedString, selection: [NSRange]) {
         snapshot = text
         guard let textView else { return }
         textView.contentStorage.setAttributedString(text)
-        if let selection {
-            let location = min(selection.location, text.length)
-            let length = min(selection.length, text.length - location)
-            textView.selectedRange = NSRange(location: location, length: length)
-        }
+        select(selection, in: textView)
+        if text.length == 0 { textView.typingAttributes = PageTextStyle.displayAttributes }
+    }
+
+    private func load(_ text: NSAttributedString, selection: NSRange) {
+        load(text, selection: [selection])
+    }
+
+    /// The selected ranges: on the Mac there can be several (⌘-drag, or a column with ⌥ held). Empty without a view.
+    private var selections: [NSRange] {
+        #if os(macOS)
+        textView?.selectedRanges.map(\.rangeValue) ?? []
+        #else
+        textView.map { [$0.selectedRange] } ?? []
+        #endif
+    }
+
+    private func select(_ ranges: [NSRange], in textView: PageTextView) {
+        let ranges = ranges.map { Self.clamped($0, to: textView.contentStorage.length) }
+        guard let first = ranges.first else { return }
+        #if os(macOS)
+        // Several insertion points aren't a selection: AppKit refuses them.
+        let selected = ranges.filter { $0.length > 0 }
+        textView.setSelectedRanges((selected.isEmpty ? [first] : selected).map { NSValue(range: $0) }, affinity: .downstream, stillSelecting: false)
+        #else
+        textView.selectedRange = first
+        #endif
     }
 
     private var activeUndoManager: UndoManager? {
@@ -474,21 +723,25 @@ final class PageTextController {
         #endif
     }
 
-    private func registerUndo(previous: NSAttributedString, previousSelection: NSRange?, actionName: String) {
+    private var isUndoingOrRedoing: Bool {
+        guard let undoManager = activeUndoManager else { return false }
+        return undoManager.isUndoing || undoManager.isRedoing
+    }
+
+    private func registerUndo(previous: NSAttributedString, previousSelection: [NSRange], actionName: String) {
         guard let undoManager = activeUndoManager else { return }
         #if os(macOS)
         textView?.breakUndoCoalescing()
         #endif
         undoManager.registerUndo(withTarget: self) { target in
-            MainActor.assumeIsolated {
-                let redoText = target.currentText
-                let redoSelection = target.textView?.selectedRange
-                target.apply(previous, selection: previousSelection)
-                target.registerUndo(previous: redoText, previousSelection: redoSelection, actionName: actionName)
-                target.markEdited()
-                // The text just went back (or forward) across the removal of an illustration: its model has to follow.
-                target.syncRemovedCaptures()
-            }
+            target.didHandleHistoryStep = true
+            let redoText = target.currentText
+            let redoSelection = target.selections
+            target.apply(previous, selection: previousSelection)
+            target.registerUndo(previous: redoText, previousSelection: redoSelection, actionName: actionName)
+            target.markEdited()
+            // The text just went back (or forward) across the removal of an illustration: its model has to follow.
+            target.syncRemovedCaptures()
         }
         undoManager.setActionName(actionName)
     }
@@ -513,9 +766,13 @@ final class PageTextController {
 
     private func toggleFontTrait(actionName: String, isBoldToggle: Bool) {
         guard let textView else { return }
-        let range = textView.selectedRange
+        #if os(macOS)
+        // Cells have no formatting, and what is selected in the text isn't what is being edited.
+        guard textView.openTableCell == nil else { return }
+        #endif
+        let ranges = selections.filter { $0.length > 0 }
 
-        if range.length == 0 {
+        guard let first = ranges.first else {
             // Caret only: flip the typing attributes so upcoming input is styled.
             var attributes = textView.typingAttributes
             let font = (attributes[.font] as? PlatformFont) ?? PageTextStyle.displayFont
@@ -529,28 +786,35 @@ final class PageTextController {
 
         // Uniform target state decided by the first character in the selection.
         let text = currentText
-        let firstFont = text.attribute(.font, at: range.location, effectiveRange: nil) as? PlatformFont
+        let firstFont = text.attribute(.font, at: first.location, effectiveRange: nil) as? PlatformFont
         let targetState = !(isBoldToggle ? (firstFont?.isBold ?? false) : (firstFont?.isItalic ?? false))
 
         performEdit(actionName: actionName) { text in
-            text.enumerateAttribute(.font, in: range) { value, subrange, _ in
-                let font = (value as? PlatformFont) ?? PageTextStyle.displayFont
-                let newFont = font.applyingTraits(
-                    bold: isBoldToggle ? targetState : font.isBold,
-                    italic: isBoldToggle ? font.isItalic : targetState
-                )
-                text.addAttribute(.font, value: newFont, range: subrange)
+            for range in ranges where range.upperBound <= text.length {
+                text.enumerateAttribute(.font, in: range) { value, subrange, _ in
+                    let font = (value as? PlatformFont) ?? PageTextStyle.displayFont
+                    let newFont = font.applyingTraits(
+                        bold: isBoldToggle ? targetState : font.isBold,
+                        italic: isBoldToggle ? font.isItalic : targetState
+                    )
+                    text.addAttribute(.font, value: newFont, range: subrange)
+                }
             }
         }
     }
 
     private func toggleStyleAttribute(_ key: NSAttributedString.Key, actionName: String) {
         guard let textView else { return }
-        let range = textView.selectedRange
+        #if os(macOS)
+        guard textView.openTableCell == nil else { return }
+        #endif
+        let ranges = selections.filter { $0.length > 0 }
+        /// UIKit turns underlining off with a zero, and leaves the attribute there.
+        func isOn(_ value: Any?) -> Bool { (value as? Int ?? 0) != 0 }
 
-        if range.length == 0 {
+        guard let first = ranges.first else {
             var attributes = textView.typingAttributes
-            if attributes[key] != nil {
+            if isOn(attributes[key]) {
                 attributes.removeValue(forKey: key)
             } else {
                 attributes[key] = NSUnderlineStyle.single.rawValue
@@ -559,13 +823,15 @@ final class PageTextController {
             return
         }
 
-        let currentlyOn = currentText.attribute(key, at: range.location, effectiveRange: nil) != nil
+        let currentlyOn = isOn(currentText.attribute(key, at: first.location, effectiveRange: nil))
 
         performEdit(actionName: actionName) { text in
-            if currentlyOn {
-                text.removeAttribute(key, range: range)
-            } else {
-                text.addAttribute(key, value: NSUnderlineStyle.single.rawValue, range: range)
+            for range in ranges where range.upperBound <= text.length {
+                if currentlyOn {
+                    text.removeAttribute(key, range: range)
+                } else {
+                    text.addAttribute(key, value: NSUnderlineStyle.single.rawValue, range: range)
+                }
             }
         }
     }
@@ -574,14 +840,7 @@ final class PageTextController {
 
     func removeLineBreaks() {
         performEdit(actionName: String(localized: "Remove Line Breaks")) { text in
-            #if os(macOS)
-            // A table in the Mac editor is a run of paragraphs, one per cell: joining those would dissolve it (or, when the page starts with one, pour the whole page into its first cell). The line breaks are removed with the tables in their stored form — one attachment each — and the tables are laid out again afterwards.
-            let collapsed = NSMutableAttributedString(attributedString: TextTableRendering.collapsingTables(in: text))
-            TextManipulationService.replaceLineBreaks(in: collapsed)
-            text.setAttributedString(TextTableRendering.expandingTableAttachments(in: collapsed, font: PageTextStyle.displayFont))
-            #else
             TextManipulationService.replaceLineBreaks(in: text)
-            #endif
         }
         saveNow()
     }
@@ -600,34 +859,32 @@ final class PageTextController {
     /// The capture must already be inserted in the model context and attached to `page`.
     func insertCapture(_ capture: PageCapture) {
         guard let id = capture.uuid else { return }
-        CaptureImageStore.shared.register(capture)
+        takeOverOutsideChanges()
+        showPicture(of: capture)
         editorCaptureIDs.insert(id)
 
-        // Clamped: a view with no selection reports `NSNotFound`, and the arithmetic below would overflow.
-        let insertion = min(textView?.selectedRange.location ?? currentText.length, currentText.length)
-        let font = PageTextStyle.displayFont
-        let attachment = InlineAttachments.makeCaptureAttachment(captureID: id)
-        let attachmentString = InlineAttachments.attributedString(for: attachment, font: font)
-
+        var caret = 0
         performEdit(actionName: String(localized: "Insert Illustration")) { text in
-            let location = min(insertion, text.length)
-            // Put the image on its own line: newline before unless at a paragraph start, newline after unless one follows.
+            // Clamped: a view with no selection reports `NSNotFound`, and the arithmetic below would overflow. (With a table's cell open, this is the place behind the table.)
+            let location = min(textView?.selectedRange.location ?? text.length, text.length)
+            // Put the image on its own line: newline before unless at a paragraph start, newline after unless one follows. At the end of the text there is one only for the editor, where typing goes on under the picture.
             let plain = text.string as NSString
-            var prefix = ""
-            var suffix = ""
-            if location > 0, plain.character(at: location - 1) != 0x0A { prefix = "\n" }
-            if location < plain.length, plain.character(at: location) != 0x0A { suffix = "\n" }
+            let isAtEnd = location == plain.length
+            let hasLineBreakAfter = !isAtEnd && plain.character(at: location) == 0x0A
             let piece = NSMutableAttributedString()
-            if !prefix.isEmpty { piece.append(NSAttributedString(string: prefix, attributes: [.font: font])) }
-            piece.append(attachmentString)
-            if !suffix.isEmpty { piece.append(NSAttributedString(string: suffix, attributes: [.font: font])) }
+            if location > 0, plain.character(at: location - 1) != 0x0A { piece.append(NSAttributedString(string: "\n")) }
+            piece.append(NSAttributedString(attachment: InlineAttachments.makeCaptureAttachment(captureID: id)))
+            if isAtEnd ? textView != nil : !hasLineBreakAfter { piece.append(NSAttributedString(string: "\n")) }
+            piece.addAttributes(PageTextStyle.displayAttributes, range: NSRange(location: 0, length: piece.length))
             text.insert(piece, at: location)
+            // At the beginning of the line under the picture.
+            caret = location + piece.length + (hasLineBreakAfter ? 1 : 0)
         }
 
-        // Caret after the inserted paragraph.
         if let textView {
-            let newLocation = min(insertion + 2, textView.contentStorage.length)
-            textView.selectedRange = NSRange(location: newLocation, length: 0)
+            textView.selectedRange = NSRange(location: min(caret, textView.contentStorage.length), length: 0)
+            // The line may be empty, or the picture all there is to take the style from.
+            textView.typingAttributes = PageTextStyle.displayAttributes
         }
         saveNow()
     }
@@ -636,19 +893,76 @@ final class PageTextController {
     ///
     /// ⚠️ It takes both halves, each checked alone on macOS 27.4 and iOS 27.3: the attachment's view gives itself the new proportions when the store changes (`CaptureAttachmentView.reload` — the attachment's box follows its view's bounds), and the layout of its line is invalidated here. With only one of them the picture sat letterboxed in its old box until the page was opened again.
     func captureDidChange(_ capture: PageCapture) {
-        CaptureImageStore.shared.register(capture)
+        showPicture(of: capture)
         guard let id = capture.uuid, let textView,
-              let range = InlineAttachments.range(ofCapture: id, in: textView.contentStorage),
-              let layoutManager = textView.textLayoutManager,
-              let contentManager = layoutManager.textContentManager,
-              let start = contentManager.location(contentManager.documentRange.location, offsetBy: range.location),
-              let end = contentManager.location(start, offsetBy: range.length),
-              let textRange = NSTextRange(location: start, end: end) else { return }
-        layoutManager.invalidateLayout(for: textRange)
+              let range = InlineAttachments.range(ofCapture: id, in: textView.contentStorage) else { return }
+        textView.invalidateLayout(of: range)
     }
 
     private func capture(withID id: UUID) -> PageCapture? {
         page.unwrappedCaptures.first { $0.uuid == id }
+    }
+
+    /// `capture(withID:)` for what comes from a menu, which can be up for a while: neither the page nor the illustration was deleted elsewhere in the meantime.
+    private func existingCapture(withID id: UUID) -> PageCapture? {
+        guard page.existsInStore, let capture = capture(withID: id), capture.existsInStore else { return nil }
+        return capture
+    }
+
+    // MARK: - Copying and pasting
+
+    /// Called once with everything that is copied or cut: keeps the illustrations it refers to, in place of those of the last time, for `preparedForPasting`, in this page's editor or another's.
+    func rememberIllustrations(in text: NSAttributedString) {
+        let captures = InlineAttachments.captureIDs(in: text).compactMap(existingCapture)
+        guard !captures.isEmpty else { return }
+        Self.copiedCaptures = Dictionary(captures.map(CaptureArchive.init).map { ($0.uuid, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    /// Rich text from the clipboard or a drop, as it goes into this page (see `PastedText`).
+    ///
+    /// Illustrations belong to a page. A reference to one of this page's stays: that is one being moved, and the save brings it back if it had been deleted (`reconcileCaptures`). For one of another page, this page gets a copy with an identity of its own. The other page keeps its illustration or, when it was cut, deletes it. A reference to nothing that can be found is left out.
+    func preparedForPasting(_ pasted: NSAttributedString) -> NSAttributedString {
+        let text = NSMutableAttributedString(attributedString: PastedText.prepared(pasted))
+        guard page.existsInStore else { return text }
+        var pieces: [(range: NSRange, copyID: UUID?)] = []
+        InlineAttachments.enumerateAttachments(in: text) { attachment, range in
+            guard case .capture(let id) = InlineAttachments.kind(of: attachment), capture(withID: id) == nil, removedCaptures[id] == nil else { return }
+            pieces.append((range, copyCapture(withID: id)))
+        }
+        for piece in pieces.reversed() {
+            if let copyID = piece.copyID {
+                text.addAttribute(.attachment, value: InlineAttachments.makeCaptureAttachment(captureID: copyID), range: piece.range)
+            } else {
+                text.deleteCharacters(in: piece.range)
+            }
+        }
+        return text
+    }
+
+    /// Gives this page an illustration like another page's.
+    /// - Returns: its identity. If the text it is for doesn't get into the editor after all, the next save deletes it.
+    private func copyCapture(withID id: UUID) -> UUID? {
+        guard let context = page.modelContext else { return nil }
+        let original = try? context.fetch(FetchDescriptor<PageCapture>(predicate: #Predicate { $0.uuid == id })).first { $0.existsInStore }
+        guard let archive = original.map(CaptureArchive.init) ?? Self.copiedCaptures[id] else { return nil }
+        let copy = addCapture(from: archive)
+        let copyID = UUID()
+        copy.uuid = copyID
+        copy.lastModified = Date()
+        // Where it was on the other page's scan means nothing on this one's: recapturing it starts from the whole page.
+        copy.normalizedRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+        showPicture(of: copy)
+        editorCaptureIDs.insert(copyID)
+        return copyID
+    }
+
+    private func addCapture(from archive: CaptureArchive) -> PageCapture {
+        let capture = PageCapture(page: page, imageData: nil, thumbnailData: nil, normalizedRect: archive.normalizedRect, pixelSize: .zero)
+        archive.apply(to: capture)
+        page.modelContext?.insert(capture)
+        page.captures?.append(capture)
+        page.document?.adjustStorageSize(by: capture.storageBytes)
+        return capture
     }
 
     // MARK: - Find
@@ -669,18 +983,18 @@ final class PageTextController {
 
 // MARK: - Capture attachment actions
 
-extension PageTextController: CaptureAttachmentActionHandling {
+extension PageTextController {
     func toggleDraft(forCapture id: UUID) {
-        guard let capture = capture(withID: id) else { return }
+        guard let capture = existingCapture(withID: id) else { return }
         capture.isDraft.toggle()
         capture.lastModified = Date()
         page.document?.lastModified = Date()
         CaptureImageStore.shared.update(id, isDraft: capture.isDraft)
-        try? page.modelContext?.save()
+        page.modelContext?.saveOrReport()
     }
 
     func recapture(_ id: UUID) {
-        guard let capture = capture(withID: id) else { return }
+        guard let capture = existingCapture(withID: id) else { return }
         onRecaptureRequested?(capture)
     }
 
@@ -688,25 +1002,16 @@ extension PageTextController: CaptureAttachmentActionHandling {
     ///
     /// Undo restores a *snapshot of the text*, reference included, so the model has to come back with it — otherwise the page is left pointing at an illustration that no longer exists (a blank box in the editor, "[Illustration]" in exports). The capture's contents are kept in `removedCaptures` for as long as this controller lives, and every save (`reconcileCaptures(with:)`) re-creates or re-deletes the model to match the text. Undo history doesn't outlive the controller (it is cleared when a page loads), so neither does the need.
     func removeCapture(_ id: UUID) {
+        guard page.existsInStore else { return }
         performEdit(actionName: String(localized: "Remove Illustration")) { text in
-            guard let range = InlineAttachments.range(ofCapture: id, in: text) else { return }
-            // Also eat one adjoining newline so the paragraph the image lived on collapses.
-            var removal = range
-            let plain = text.string as NSString
-            if removal.upperBound < plain.length, plain.character(at: removal.upperBound) == 0x0A {
-                removal.length += 1
-            } else if removal.location > 0, plain.character(at: removal.location - 1) == 0x0A {
-                removal.location -= 1
-                removal.length += 1
-            }
-            text.deleteCharacters(in: removal)
+            InlineAttachments.removeReference(to: id, from: text)
         }
-        if let capture = capture(withID: id) {
-            removedCaptures[id] = RemovedCapture(capture)
+        if let capture = existingCapture(withID: id) {
+            removedCaptures[id] = CaptureArchive(capture)
             deleteModel(of: capture, id: id)
         }
         saveNow()
-        try? page.modelContext?.save()
+        page.modelContext?.saveOrReport()
     }
 
     private func deleteModel(of capture: PageCapture, id: UUID) {
@@ -720,55 +1025,34 @@ extension PageTextController: CaptureAttachmentActionHandling {
     private func syncRemovedCaptures() {
         guard !removedCaptures.isEmpty || !editorCaptureIDs.isEmpty else { return }
         saveNow()
-        try? page.modelContext?.save()
+        page.modelContext?.saveOrReport()
     }
 
     /// Makes the page's illustrations match `text`, the editor content that was just saved: **an illustration of this editor's exists as a model exactly when the text refers to it.**
     ///
     /// "Remove Illustration" is not the only way one leaves the text — it can be selected and deleted like any character, go with a cut paragraph, or disappear when its insertion is undone. Left behind, its pixels stayed in storage, a draft kept being reported in the sidebar and in every export with nothing on screen to clear it, and Recognize Text Again put it back at the end of the page. And it comes back the same way it went: typing-undo, or redo, returns the reference, and the model with it.
-    /// - Returns: whether a model was deleted or re-created.
-    @discardableResult
-    private func reconcileCaptures(with text: NSAttributedString) -> Bool {
-        guard !removedCaptures.isEmpty || !editorCaptureIDs.isEmpty, page.modelContext != nil else { return false }
+    private func reconcileCaptures(with text: NSAttributedString) {
+        guard !removedCaptures.isEmpty || !editorCaptureIDs.isEmpty else { return }
         let referenced = Set(InlineAttachments.captureIDs(in: text))
-        var changed = false
 
         // Gone from the text: remembered (for undo), then deleted.
         for id in editorCaptureIDs where !referenced.contains(id) {
-            guard let existing = capture(withID: id) else { continue }
-            removedCaptures[id] = RemovedCapture(existing)
+            guard let existing = existingCapture(withID: id) else { continue }
+            removedCaptures[id] = CaptureArchive(existing)
             deleteModel(of: existing, id: id)
-            changed = true
         }
 
         for (id, removed) in removedCaptures {
             let existing = capture(withID: id)
             if referenced.contains(id), existing == nil {
                 // The removal was undone: the same illustration, under the same identity the reference in the text carries.
-                let restored = PageCapture(
-                    page: page,
-                    imageData: removed.imageData,
-                    thumbnailData: removed.thumbnailData,
-                    normalizedRect: removed.normalizedRect,
-                    pixelSize: removed.pixelSize,
-                    isDraft: removed.isDraft
-                )
-                restored.uuid = id
-                restored.caption = removed.caption
-                restored.createdAt = removed.createdAt
-                page.modelContext?.insert(restored)
-                page.captures?.append(restored)
-                page.document?.adjustStorageSize(by: restored.storageBytes)
-                CaptureImageStore.shared.register(restored)
+                showPicture(of: addCapture(from: removed))
                 editorCaptureIDs.insert(id)
-                changed = true
-            } else if !referenced.contains(id), let existing {
+            } else if !referenced.contains(id), let existing, existing.existsInStore {
                 // Redone. Whatever changed about it while it was back (its draft flag) is remembered for the next undo.
-                removedCaptures[id] = RemovedCapture(existing)
+                removedCaptures[id] = CaptureArchive(existing)
                 deleteModel(of: existing, id: id)
-                changed = true
             }
         }
-        return changed
     }
 }

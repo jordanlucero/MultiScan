@@ -5,7 +5,7 @@
 //  Print-panel-style export view with preview and options.
 //
 //  Cache-based export, and **one way out: Share…**. The share sheet gives each destination what suits it — text to Messages and Notes, a file named after the project to Files, AirDrop, and Mail — and carries Copy and saving to a file itself (see `ExportShareSheet.swift`). There are no separate Copy and Save As… buttons.
-//  The panel also surfaces draft-capture reminders so the user sees what still needs a better scan before the text leaves the app.
+//  The panel also surfaces draft-capture reminders so the user sees what still needs a better scan before the text leaves the app, and says so when pages that haven't been read yet go along without text.
 //
 //  **Several projects at once.** Opened for a selection of projects on Home (`init(projects:)`), the panel has a **Projects** control at the top of the options: a file for each project, or all of them in one file — in an order that is set right there, each under its name as a heading. Either way every project is exported with the same options. With a file each, the preview shows one of them at a time (the menu in its header says which); Share… hands over all of them.
 //
@@ -37,6 +37,9 @@ struct ExportPanelView: View {
     @State private var results: [TextExportResult] = []
     /// Which of several files the preview shows.
     @State private var previewedFile = 0
+    /// Pages in `results` that hadn't been read when the text was put together, and so have none in it.
+    @State private var unreadPageCount = 0
+    /// The text for the current choices is still on its way: from the moment something is changed (not only once the export starts, a little later) until its text is here. `results` still holds the previous text then, and Share… waits, or a page or a reminder just left out would be sent after all.
     @State private var isLoading = false
     @State private var exportTask: Task<Void, Never>?
     @State private var debounceTask: Task<Void, Never>?
@@ -49,8 +52,11 @@ struct ExportPanelView: View {
     }
 
     /// An export of several projects together. `projects` must not be empty; the panel opens with them oldest first, the order a document scanned in parts was scanned in.
+    ///
+    /// Home builds the panel anew whenever its projects change, so one of these can be deleted by now. Such a project goes to the end, unread.
     init(projects: [Document]) {
-        let ordered = ProjectCombiner.defaultOrder(projects)
+        let gone = projects.filter { !$0.existsInStore }
+        let ordered = ProjectCombiner.defaultOrder(projects.filter { project in !gone.contains { $0 === project } }) + gone
         document = ordered[0]
         _scope = State(initialValue: .project)
         _projects = State(initialValue: ordered)
@@ -65,6 +71,7 @@ struct ExportPanelView: View {
 
     /// The selected pages that are still in the project.
     private var selectedPageCount: Int {
+        guard document.existsInStore else { return 0 }
         let ids = Set(selectedPageIDs)
         return document.unwrappedPages.count { ids.contains($0.persistentModelID) }
     }
@@ -76,7 +83,7 @@ struct ExportPanelView: View {
 
     /// How many pages the previewed text holds.
     private var pageCount: Int {
-        if isSeveralProjects { return exportResult.pageCount }
+        if isSeveralProjects || !document.existsInStore { return exportResult.pageCount }
         return exportedPageIDs == nil ? document.unwrappedPages.count : selectedPageCount
     }
 
@@ -139,7 +146,7 @@ struct ExportPanelView: View {
 
                 Divider()
 
-                ExportOptionsPane(settings: settings, draftReminders: draftReminders, scopeChoice: scopeChoice, projectChoice: projectChoice)
+                ExportOptionsPane(settings: settings, draftReminders: draftReminders, unreadPageCount: unreadPageCount, scopeChoice: scopeChoice, projectChoice: projectChoice)
             }
             .navigationTitle("Export")
             .navigationBarTitleDisplayMode(.inline)
@@ -155,6 +162,7 @@ struct ExportPanelView: View {
                     ExportShareButton(richTexts: richTexts) {
                         Image(systemName: "square.and.arrow.up")
                     }
+                    .disabled(isLoading)
                     .buttonStyle(.glassProminent)
                     .accessibilityLabel("Share exported text")
                 }
@@ -178,9 +186,11 @@ struct ExportPanelView: View {
             ExportOptionsPane(
                 settings: settings,
                 draftReminders: draftReminders,
+                unreadPageCount: unreadPageCount,
                 scopeChoice: scopeChoice,
                 projectChoice: projectChoice,
-                richTexts: richTexts
+                richTexts: richTexts,
+                isLoading: isLoading
             )
             .frame(width: 300)
         }
@@ -192,6 +202,9 @@ struct ExportPanelView: View {
     /// Schedule a debounced preview update
     private func schedulePreviewUpdate(immediate: Bool = false) {
         debounceTask?.cancel()
+        // An export that is still running is one of the choices before this one, and must not report itself finished.
+        exportTask?.cancel()
+        isLoading = true
 
         if immediate {
             runExport()
@@ -208,24 +221,39 @@ struct ExportPanelView: View {
 
     /// Run the async export using cache-based TextExporter
     private func runExport() {
-        exportTask?.cancel()
-
         exportTask = Task {
-            isLoading = true
-            defer { isLoading = false }
-
-            let exported: [TextExportResult]
-            if isSeveralProjects {
-                // A project deleted since the panel opened (a change from iCloud) is left out; a deleted model must not be read.
-                let live = projects.filter { $0.modelContext != nil && !$0.isDeleted }
-                exported = await TextExporter.export(live, options: settings.options, combined: combinesProjects)
-            } else {
-                exported = [await TextExporter.export(document, options: settings.options, only: exportedPageIDs)]
+            guard !Task.isCancelled else { return }
+            // A project deleted since the panel opened (a change from iCloud) is left out; a deleted model must not be read. The store is asked, because the context may not know yet.
+            let existing = projects.filter(\.existsInStore)
+            guard let first = existing.first else {
+                dismiss()
+                return
             }
 
+            let pageIDs = isSeveralProjects ? nil : exportedPageIDs
+            let unread = Self.unreadPageCount(in: existing, only: pageIDs)
+            let exported: [TextExportResult]
+            if isSeveralProjects {
+                exported = await TextExporter.export(existing, options: settings.options, combined: combinesProjects)
+            } else {
+                exported = [await TextExporter.export(first, options: settings.options, only: pageIDs)]
+            }
+
+            // Cancelled: something has been changed since, and another export is on its way.
             guard !Task.isCancelled else { return }
+            isLoading = false
             results = exported
+            unreadPageCount = unread
             if !exported.indices.contains(previewedFile) { previewedFile = 0 }
+        }
+    }
+
+    /// The pages an export of `projects` holds that are still waiting to be read: during an import, or left over from one that was interrupted.
+    static func unreadPageCount(in projects: [Document], only pageIDs: Set<PersistentIdentifier>?) -> Int {
+        projects.reduce(0) { count, project in
+            count + project.lightweightPages().count { page in
+                page.recognitionState == .pending && pageIDs?.contains(page.persistentModelID) != false
+            }
         }
     }
 }
@@ -304,12 +332,14 @@ struct ExportPreviewPane: View {
 struct ExportOptionsPane: View {
     @Bindable var settings: ExportSettings
     let draftReminders: [String]
+    let unreadPageCount: Int
     /// The choice between the selected pages and the whole project, when the panel has one to offer.
     var scopeChoice: ExportScopeChoice?
     /// A file each or one file for all, when several projects are exported.
     var projectChoice: ProjectExportChoice?
     #if os(macOS)
     let richTexts: [RichText]
+    let isLoading: Bool
     #endif
 
     var body: some View {
@@ -318,6 +348,7 @@ struct ExportOptionsPane: View {
             VStack(alignment: .leading, spacing: 16) {
                 projectChoice
                 scopeChoice
+                UnreadPagesNotice(count: unreadPageCount)
                 DraftReminderNotice(reminders: draftReminders)
                 ExportOptionControls(settings: settings)
             }
@@ -333,6 +364,7 @@ struct ExportOptionsPane: View {
                 VStack(alignment: .leading, spacing: 16) {
                     projectChoice
                     scopeChoice
+                    UnreadPagesNotice(count: unreadPageCount)
                     DraftReminderNotice(reminders: draftReminders)
                     ExportOptionControls(settings: settings)
                 }
@@ -340,7 +372,7 @@ struct ExportOptionsPane: View {
 
             Spacer(minLength: 0)
 
-            ExportActionButtons(richTexts: richTexts)
+            ExportActionButtons(richTexts: richTexts, isLoading: isLoading)
         }
         .padding()
         #endif
@@ -411,6 +443,26 @@ struct ProjectExportChoice: View {
     }
 }
 
+/// Says that pages without text are among those exported because they haven't been read yet. The export stays possible: the other pages may be all that is wanted.
+struct UnreadPagesNotice: View {
+    let count: Int
+
+    var body: some View {
+        if count > 0 {
+            Label {
+                Text(count == 1 ? "1 page hasn’t been read yet and is exported without text." : "\(count) pages haven’t been read yet and are exported without text.", comment: "Export panel notice; the number is how many pages")
+                    .fixedSize(horizontal: false, vertical: true)
+            } icon: {
+                Image(systemName: "hourglass")
+            }
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.orange)
+            .padding(10)
+            .background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+        }
+    }
+}
+
 /// "You flagged N illustrations as drafts" — shown above the options whenever the project has draft captures.
 struct DraftReminderNotice: View {
     let reminders: [String]
@@ -425,7 +477,8 @@ struct DraftReminderNotice: View {
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.orange)
 
-                ForEach(reminders.prefix(6), id: \.self) { reminder in
+                // By position: two drafts on one page read the same.
+                ForEach(Array(reminders.prefix(6).enumerated()), id: \.offset) { _, reminder in
                     Text(reminder)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -504,9 +557,11 @@ struct ExportOptionControls: View {
 }
 
 #if os(macOS)
-/// Cancel and Share…. Separate so toggling an export option doesn't rebuild the buttons.
+/// Cancel and Share….
 struct ExportActionButtons: View {
     let richTexts: [RichText]
+    /// `richTexts` is the text from before the last change; the new one isn't there yet.
+    let isLoading: Bool
 
     @Environment(\.dismiss) private var dismiss
 
@@ -523,6 +578,7 @@ struct ExportActionButtons: View {
             ExportShareButton(richTexts: richTexts) {
                 Text("Share…")
             }
+            .disabled(isLoading)
             .keyboardShortcut(.defaultAction)
             .help("Share, save, or copy the exported text")
         }

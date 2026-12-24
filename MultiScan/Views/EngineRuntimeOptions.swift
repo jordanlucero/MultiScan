@@ -222,10 +222,10 @@ struct ModelServerOptionsSection: View {
                 }
                 HStack {
                     if selectedModel?.isLoaded == true {
-                        Button("Reload with This Context Length") { loadSelectedModel() }
+                        Button("Reload with This Context Length") { loadSelectedModel(reloads: true) }
                         Button("Unload") { unloadSelectedModel() }
                     } else {
-                        Button("Load Model Now") { loadSelectedModel() }
+                        Button("Load Model Now") { loadSelectedModel(reloads: false) }
                     }
                 }
                 .disabled(selectedModel == nil || modelOperation != nil)
@@ -311,20 +311,28 @@ struct ModelServerOptionsSection: View {
         catalog = fetched
     }
 
-    /// Loads the model with the context length set here — after unloading the copies already in memory, so "reload" never leaves two.
-    private func loadSelectedModel() {
-        guard let model = selectedModel else { return }
+    /// Loads the model with the context length set here. `reloads`: it is in memory already, and those copies are unloaded first, so there are never two.
+    ///
+    /// The server is asked again before anything happens: `catalog` is as old as the pane, and an import or the server's own window may have loaded the model since. Loading it then would put a second copy in memory.
+    private func loadSelectedModel(reloads: Bool) {
+        guard let listed = selectedModel else { return }
         let base = settings.serverBaseURL
         let apiKey = settings.serverAPIKey
-        let requested = settings.serverContextLength > 0 ? min(settings.serverContextLength, model.maxContextLength ?? settings.serverContextLength) : nil
+        let contextLength = settings.serverContextLength
         modelOperation = String(localized: "Loading…")
         operationError = nil
         Task {
             do {
-                for instance in model.loadedInstances {
-                    try await ModelServerAPI.unload(instanceID: instance.id, baseURL: base, apiKey: apiKey)
+                let current = try await ModelServerAPI.catalog(baseURL: base, apiKey: apiKey)
+                let model = current.model(for: listed.id) ?? listed
+                // Loaded in the meantime: that is what was asked for, and it may be reading pages right now.
+                if reloads || !model.isLoaded {
+                    for instance in model.loadedInstances {
+                        try await ModelServerAPI.unload(instanceID: instance.id, baseURL: base, apiKey: apiKey)
+                    }
+                    let requested = contextLength > 0 ? min(contextLength, model.maxContextLength ?? contextLength) : nil
+                    _ = try await ModelServerAPI.load(model: model.id, contextLength: requested, baseURL: base, apiKey: apiKey)
                 }
-                _ = try await ModelServerAPI.load(model: model.id, contextLength: requested, baseURL: base, apiKey: apiKey)
             } catch {
                 operationError = error.localizedDescription
             }

@@ -5,7 +5,7 @@
 //  The pieces of an import that live outside the pipeline's own bookkeeping:
 //  - `ImportActivity` — what is happening in one project right now, for the views that show it (Home's card, the Import Status view, the spinners beside page labels, the text panel of a page that is waiting).
 //  - `EngineChoice` — which engine reads the pages of one user action, possibly not known yet (the user is asked as soon as the import is queued). Asked with Option held, the same answer says whether this import uses Smart Separate, and may be "Don’t Recognize Text".
-//  - `ImportJournal` — the imports this device started and hasn't finished, so they can be resumed.
+//  - `ImportJournal` — the imports this device started and hasn't finished, so they can be resumed, and those still waiting for their turn, so that they aren't lost without a word.
 //
 //  `ProjectImportPipeline` is the only writer of an activity; views read it. It is a class of its own, rather than fields on the pipeline, so that a page being read invalidates the views of *that* project and nothing else.
 //
@@ -60,9 +60,6 @@ final class ImportActivity {
     /// Goes up whenever the import changes which pages the project has — a batch inserted, a scan separated in two. The review view refreshes its page order from it.
     var structureVersion = 0
 
-    /// Jobs working on this project. The pipeline removes the activity when the last one ends.
-    var sessionCount = 0
-
     init(
         documentID: PersistentIdentifier,
         isNewProject: Bool,
@@ -89,12 +86,7 @@ final class ImportActivity {
         return min(1, Double(completedCount) / Double(totalCount))
     }
 
-    /// Where `page` stands, or `nil` once it has been read.
-    func status(of page: Page) -> PageStatus? {
-        Self.status(of: page, in: self)
-    }
-
-    /// `status(of:)` for callers that may not have an activity: a page that is waiting with no import under way is `.waiting`.
+    /// Where `page` stands, or `nil` once it has been read. A page that is waiting with no import under way is `.waiting`.
     static func status(of page: Page, in activity: ImportActivity?) -> PageStatus? {
         guard page.recognitionState == .pending else { return nil }
         guard let activity else { return .waiting }
@@ -118,15 +110,20 @@ final class EngineChoice {
     /// The answer also says whether *this import* separates two-page scans (`OCREngineConfiguration.smartSeparateEnabled` of the answer): the question was asked because Option was held, and its sheet has a Smart Separate switch for the import (`ProjectImportPipeline.EngineRequest.withoutText`). Separating is part of reading a page's layout, so such an import's layouts wait for the answer as well as its text (`ProjectImportPipeline.read`); the pages still go into the project meanwhile. Everywhere else Smart Separate is what Settings says when the job starts.
     let decidesSmartSeparate: Bool
 
+    /// Whether somebody is there while the import runs, to be asked for another model when this one doesn't respond. Not for a shortcut: it runs in the background, and a question would hold it up, and every import behind it, until someone happened to open the app.
+    let isAttended: Bool
+
     /// An engine that is already decided.
-    init(configuration: OCREngineConfiguration) {
+    init(configuration: OCREngineConfiguration, isAttended: Bool = true) {
         resolved = configuration
         decidesSmartSeparate = false
+        self.isAttended = isAttended
     }
 
     /// An engine the user is asked for. `ask` runs once, starting now.
     init(decidesSmartSeparate: Bool = false, asking ask: @escaping () async -> OCREngineConfiguration) {
         self.decidesSmartSeparate = decidesSmartSeparate
+        isAttended = true
         task = Task {
             let configuration = await ask()
             self.resolved = configuration
@@ -188,8 +185,14 @@ struct ModelQuestionKey {
 /// The imports this device started and hasn't finished, in UserDefaults: project uuid → how it was being read. `ProjectImportPipeline.resumeInterruptedImports` reads it at launch.
 ///
 /// Local, not part of the synced model, on purpose: a project that reaches another device half-imported must not be picked up there as well.
+///
+/// ## A page that ends the app
+/// The entry names the page being read. Still there at the next launch, and the page still unread, it means that the app ended on that page: because of the page (a picture that takes more memory than there is), or because someone quit just then. So the first time, the page only goes to the end of the line (`interruptedPageIDs`), and the others are read before it. The second time it is given up on (`pageToGiveUp`).
+///
+/// ## Imports that haven't started
+/// They have no project yet, or haven't touched it, and their files can't be reached again after the app quits. All that can be kept is what they were (`Waiting`), to tell the person at the next launch.
 enum ImportJournal {
-    nonisolated struct Entry: Codable, Sendable {
+    nonisolated struct Entry: Codable, Equatable, Sendable {
         var engineKind: String
         var serverBaseURL: String
         var serverModelID: String
@@ -200,12 +203,18 @@ enum ImportJournal {
         var isNewProject: Bool
         /// The date-placeholder name of a project the on-device model may still title.
         var placeholderName: String?
-        /// How many launches have already picked this import up again (absent = none). See `ProjectImportPipeline.maximumAutomaticResumes`.
+        /// How many launches have started on this import again since a page was last read (absent = none). One in which it only waited for its turn doesn't count. See `ProjectImportPipeline.maximumAutomaticResumes`.
         var resumeCount: Int?
         /// How many pages the project should have once this job's pages are all in (absent in entries written before this was recorded).
         var expectedPageCount: Int?
         /// `false` from the moment the job starts until its last page has been inserted. An import interrupted before that is short of pages — the scans that hadn't gone in were only ever in memory — and `resumeInterruptedImports` says so instead of quietly finishing a shorter project.
         var pagesInserted: Bool?
+        /// How many pages the project has without the ones that were taken out again because not all could go in, when that couldn't be saved (`ProjectImportPipeline.takeOutInsertedPages`).
+        var pagesAfterTakingOut: Int?
+        /// `Page.uuid` of the page that is being read at this moment.
+        var currentPageID: UUID?
+        /// Pages the app has already ended on once: read last, and not a third time.
+        var interruptedPageIDs: [UUID]?
 
         init(configuration: OCREngineConfiguration, smartSeparate: Bool, optimize: Bool, isNewProject: Bool, placeholderName: String?) {
             engineKind = configuration.kind.rawValue
@@ -216,6 +225,12 @@ enum ImportJournal {
             self.optimize = optimize
             self.isNewProject = isNewProject
             self.placeholderName = placeholderName
+        }
+
+        /// Whether the app ended while the job's pages were going in, so that some are missing and nobody has said so: `pagesPresent` is what the project has at the next launch. When the pages were taken out again, the user was told that none went in. That is so, unless the app quit before it could be saved and they are back.
+        func lacksPages(pagesPresent: Int) -> Bool {
+            guard pagesInserted == false, let expectedPageCount, pagesPresent < expectedPageCount else { return false }
+            return pagesAfterTakingOut.map { pagesPresent > $0 } ?? true
         }
     }
 
@@ -237,34 +252,74 @@ enum ImportJournal {
         store(journal, in: defaults)
     }
 
-    /// Records the engine once it is known (it may have been asked for after the import began).
-    static func updateEngine(_ configuration: OCREngineConfiguration, for uuid: UUID, in defaults: UserDefaults = .standard) {
+    /// Changes the entry for `uuid`, if there is one. Written only when something is different: some of this happens for every page.
+    private static func update(_ uuid: UUID, in defaults: UserDefaults, _ change: (inout Entry) -> Void) {
         var journal = load(from: defaults)
-        guard var entry = journal[uuid] else { return }
-        entry.engineKind = configuration.kind.rawValue
-        entry.serverBaseURL = configuration.serverBaseURL.absoluteString
-        entry.serverModelID = configuration.serverModelID
-        entry.skipsText = configuration.skipsText ? true : nil
+        guard let before = journal[uuid] else { return }
+        var entry = before
+        change(&entry)
+        guard entry != before else { return }
         journal[uuid] = entry
         store(journal, in: defaults)
+    }
+
+    /// Records the engine once it is known (it may have been asked for after the import began).
+    static func updateEngine(_ configuration: OCREngineConfiguration, for uuid: UUID, in defaults: UserDefaults = .standard) {
+        update(uuid, in: defaults) { entry in
+            entry.engineKind = configuration.kind.rawValue
+            entry.serverBaseURL = configuration.serverBaseURL.absoluteString
+            entry.serverModelID = configuration.serverModelID
+            entry.skipsText = configuration.skipsText ? true : nil
+        }
     }
 
     /// Records whether the import separates two-page scans, once that is known (an import whose question decides it — `EngineChoice.decidesSmartSeparate`).
     static func updateSmartSeparate(_ smartSeparate: Bool, for uuid: UUID, in defaults: UserDefaults = .standard) {
-        var journal = load(from: defaults)
-        guard var entry = journal[uuid], entry.smartSeparate != smartSeparate else { return }
-        entry.smartSeparate = smartSeparate
-        journal[uuid] = entry
-        store(journal, in: defaults)
+        update(uuid, in: defaults) { $0.smartSeparate = smartSeparate }
     }
 
     /// Records that every page of the job is in the project: from here on an interruption costs nothing but time.
     static func markPagesInserted(for uuid: UUID, in defaults: UserDefaults = .standard) {
-        var journal = load(from: defaults)
-        guard var entry = journal[uuid] else { return }
-        entry.pagesInserted = true
-        journal[uuid] = entry
-        store(journal, in: defaults)
+        update(uuid, in: defaults) { $0.pagesInserted = true }
+    }
+
+    /// Records that the job's pages were taken out of the project again, which isn't saved yet. `count` pages are left.
+    static func markPagesTakenOut(leaving count: Int, for uuid: UUID, in defaults: UserDefaults = .standard) {
+        update(uuid, in: defaults) { $0.pagesAfterTakingOut = count }
+    }
+
+    /// Records which page is about to be read; `nil` when none is (its layout is read and its text has to wait, or it is held until the app is in front again).
+    static func setCurrentPage(_ pageID: UUID?, for uuid: UUID, in defaults: UserDefaults = .standard) {
+        update(uuid, in: defaults) { $0.currentPageID = pageID }
+    }
+
+    /// Records that a page has been read, or couldn't be. Either way the import is getting somewhere, so the launches it took so far no longer count against it.
+    static func markPageDone(_ pageID: UUID?, for uuid: UUID, in defaults: UserDefaults = .standard) {
+        update(uuid, in: defaults) { entry in
+            entry.currentPageID = nil
+            entry.resumeCount = nil
+            entry.interruptedPageIDs?.removeAll { $0 == pageID }
+            if entry.interruptedPageIDs?.isEmpty == true { entry.interruptedPageIDs = nil }
+        }
+    }
+
+    /// At launch: settles what the page the app ended on means for the import (see the top of this type).
+    /// - Parameter pending: the project's unread pages.
+    /// - Returns: the page to give up on, when this was the second time.
+    nonisolated static func pageToGiveUp(in entry: inout Entry, pending: [UUID]) -> UUID? {
+        guard let pageID = entry.currentPageID else { return nil }
+        entry.currentPageID = nil
+        // Read after all, or no longer in the project.
+        guard pending.contains(pageID) else { return nil }
+        var interrupted = entry.interruptedPageIDs ?? []
+        let isSecondTime = interrupted.contains(pageID)
+        if isSecondTime {
+            interrupted.removeAll { $0 == pageID }
+        } else {
+            interrupted.append(pageID)
+        }
+        entry.interruptedPageIDs = interrupted.isEmpty ? nil : interrupted
+        return isSecondTime ? pageID : nil
     }
 
     static func remove(_ uuid: UUID, from defaults: UserDefaults = .standard) {
@@ -276,6 +331,54 @@ enum ImportJournal {
     /// Forgets every import (the store was reset: there are no projects left to resume one in).
     static func removeAll(from defaults: UserDefaults = .standard) {
         defaults.removeObject(forKey: key)
+        defaults.removeObject(forKey: waitingKey)
+    }
+
+    // MARK: Waiting imports
+
+    /// An import that is queued behind another.
+    nonisolated struct Waiting: Codable, Sendable {
+        let id: UUID
+        /// What the person would know it by: a filename, "12 photos".
+        let label: String
+        /// The run of the app that queued it (`thisRun`).
+        let run: UUID
+    }
+
+    private static let waitingKey = "multiScanWaitingImports"
+    static let thisRun = UUID()
+
+    /// Notes an import that has been queued. `removeWaiting` when it has an entry in the journal, or has ended without one.
+    static func addWaiting(_ label: String, run: UUID = thisRun, in defaults: UserDefaults = .standard) -> UUID {
+        let waiting = Waiting(id: UUID(), label: label, run: run)
+        storeWaiting(loadWaiting(from: defaults) + [waiting], in: defaults)
+        return waiting.id
+    }
+
+    static func removeWaiting(_ id: UUID, from defaults: UserDefaults = .standard) {
+        let all = loadWaiting(from: defaults)
+        let kept = all.filter { $0.id != id }
+        if kept.count != all.count { storeWaiting(kept, in: defaults) }
+    }
+
+    /// The labels of the imports an earlier run never got to, in the order they were queued; they are forgotten with this. Those of this run stay: one may have been queued before the launch gets round to asking.
+    static func takeAbandoned(in defaults: UserDefaults = .standard) -> [String] {
+        let all = loadWaiting(from: defaults)
+        let abandoned = all.filter { $0.run != thisRun }
+        if !abandoned.isEmpty { storeWaiting(all.filter { $0.run == thisRun }, in: defaults) }
+        return abandoned.map(\.label)
+    }
+
+    private static func loadWaiting(from defaults: UserDefaults) -> [Waiting] {
+        defaults.data(forKey: waitingKey).flatMap { try? JSONDecoder().decode([Waiting].self, from: $0) } ?? []
+    }
+
+    private static func storeWaiting(_ waiting: [Waiting], in defaults: UserDefaults) {
+        if waiting.isEmpty {
+            defaults.removeObject(forKey: waitingKey)
+        } else {
+            defaults.set(try? JSONEncoder().encode(waiting), forKey: waitingKey)
+        }
     }
 
     private static func store(_ journal: [UUID: Entry], in defaults: UserDefaults) {

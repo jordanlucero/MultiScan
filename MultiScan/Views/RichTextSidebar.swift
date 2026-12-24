@@ -9,7 +9,7 @@
 //  |---|---|---|---|
 //  | has been read | the editor | page label + copy | yes |
 //  | is waiting to be read (`.pending`) | spinner + "Processing…" / "In queue" (`PageTextStatusView`) | page label | no |
-//  | was read and had no text (`.empty`) | "No Text" + Add… (`EmptyPageTextView`) | page label | no |
+//  | has no text (`.empty`) | "No Text", why, and Add… (`EmptyPageTextView`) | page label | no |
 //  | — none: Import Status is showing | "Choose a page" | none | no |
 //
 //  The Statistics and Smart Cleanup panes stay at the bottom in the first three cases when the user has them on. Add… only flips the page to "has been read", which swaps the editor in; a page the user later empties by hand stays an (empty) editor.
@@ -17,6 +17,8 @@
 
 import SwiftUI
 import SwiftData
+import Combine
+import CoreData
 import UniformTypeIdentifiers
 
 struct RichTextSidebar: View {
@@ -88,14 +90,16 @@ struct RichTextSidebar: View {
                 case .pending:
                     PageTextStatusView(page: page, activity: activity, onRecognize: onRecognize.map { recognize in { recognize(page) } })
                 case .empty:
-                    EmptyPageTextView {
+                    EmptyPageTextView(page: page, onRecognize: onRecognize.map { recognize in { recognize(page) } }, isImporting: activity != nil) {
                         // The page keeps an (empty) editor from here on, whatever the user does with it.
+                        page.refetch()
                         page.recognitionState = .recognized
                     }
                 case .recognized:
                     if let textController {
                         // ⚠️ VoiceOver — not yet verified on device since the TextKit 2 migration: these SwiftUI accessibility labels/actions are attached to a representable, and custom actions don't always surface on the wrapped text view's accessibility element the way they did on TextEditor. If they're missing from the VoiceOver rotor/actions menu, reattach them as `accessibilityCustomActions` on PageTextView itself.
                         PageTextEditor(controller: textController)
+                            .background { OutsideChangeFollower(controller: textController) }
                             .accessibilityLabel("Page text editor")
                             .accessibilityHint("Use Actions menu to exit editor")
                             .accessibilityAction(named: "Exit text editor") {
@@ -170,6 +174,29 @@ struct RichTextSidebar: View {
     }
 }
 
+/// Has the editor show what was written to its page elsewhere, as soon as it arrives. A view of its own: both signals also come after each of the editor's saves, which is no reason to run the panel's body again.
+///
+/// Another window writes to the same page object, which says so. What iCloud brings in from another device goes into the store only, and the page object isn't told; the store's notification is the sign of that (it is Core Data's; SwiftData has none).
+///
+/// It looks once when it appears, too. The controller stays while the panel is hidden or the iPhone's text sheet is away, and nobody follows for it then.
+private struct OutsideChangeFollower: View {
+    let controller: PageTextController
+
+    /// An import saves many times a second.
+    private static let storeChanges = NotificationCenter.default.publisher(for: .NSPersistentStoreRemoteChange)
+        .throttle(for: .milliseconds(500), scheduler: DispatchQueue.main, latest: true)
+
+    var body: some View {
+        Color.clear
+            .onChange(of: controller.page.isLive ? controller.page.lastModified : nil, initial: true) {
+                controller.takeOverOutsideChanges()
+            }
+            .onReceive(Self.storeChanges) { _ in
+                controller.takeOverOutsideChanges()
+            }
+    }
+}
+
 // MARK: - Page Header
 
 /// The page's name at the top of the panel — "Page 2 of 10", or its printed number ("Page vii") — which copies the page's text when clicked.
@@ -221,7 +248,7 @@ struct PageTextHeader: View {
             .accessibilityAddTraits(.isHeader)
             .accessibilityLabel("Text Editor, \(title). Select to copy the page text.")
             .accessibilityFocused($isHeaderFocused)
-            .help("Copy the Current Page's Text")
+            .help("Copy the Current Page’s Text")
         } else {
             titleText
                 .accessibilityAddTraits(.isHeader)

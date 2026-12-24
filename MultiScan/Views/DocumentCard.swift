@@ -24,6 +24,7 @@ struct DocumentCard: View {
     let onOpen: () -> Void
     /// Called once the user has confirmed; the card owns the confirmation so it anchors to the card.
     let onDelete: () -> Void
+    /// Called once the user has confirmed, like `onDelete`.
     let onOptimize: () -> Void
     /// Home's selection, where the card can be selected; `nil` where it stands alone (previews).
     var home: HomeSelectionContext? = nil
@@ -31,8 +32,6 @@ struct DocumentCard: View {
     var isSelected = false
     /// Select mode (iOS): the card carries a selection circle and a tap selects it.
     var isSelecting = false
-
-    @AppStorage(SchemaVersioning.iCloudSyncEnabledKey) private var iCloudSyncEnabled = false
 
     // Inline rename state. `editedName` lives in DocumentCardName
     @State private var isEditingName = false
@@ -58,6 +57,7 @@ struct DocumentCard: View {
 
     // Delete confirmation state
     @State private var showingDeleteConfirmation = false
+    @State private var showingOptimizeConfirmation = false
 
     /// The ellipsis menu shows while the card is hovered or keyboard-focused (or the menu itself has focus).
     private var menuButtonVisible: Bool {
@@ -98,7 +98,7 @@ struct DocumentCard: View {
                     isFocused: $isMenuButtonFocused,
                     onRename: startEditing,
                     onExport: { showingExportPanel = true },
-                    onOptimize: onOptimize,
+                    onOptimize: { showingOptimizeConfirmation = true },
                     onDelete: { showingDeleteConfirmation = true }
                 )
                 .padding(.vertical, 2)
@@ -152,7 +152,7 @@ struct DocumentCard: View {
                 home: home,
                 onRename: startEditing,
                 onExport: { showingExportPanel = true },
-                onOptimize: onOptimize,
+                onOptimize: { showingOptimizeConfirmation = true },
                 onDelete: { showingDeleteConfirmation = true }
             )
         }
@@ -160,16 +160,15 @@ struct DocumentCard: View {
         .focused($isCardFocused)
         // A click gives the card the keyboard as well as selecting it; the selected look says both, and a focus ring around a tinted, outlined card was a third outline. (A card reached with Tab that isn't selected still shows its ring.)
         .focusEffectDisabled(isSelected)
-        .onKeyPress(.return) {
+        .onKeyPress(keys: [.return, .space], phases: .down) { _ in
             // Let focused child elements handle their own activation
             guard !isMenuButtonFocused && !isNameFieldFocused && !isEmojiFieldFocused else { return .ignored }
-            openProject()
-            return .handled
-        }
-        .onKeyPress(.space) {
-            // Let focused child elements handle their own activation
-            guard !isMenuButtonFocused && !isNameFieldFocused && !isEmojiFieldFocused else { return .ignored }
-            openProject()
+            // In Select mode (iOS) a key does what a tap does.
+            if isSelecting, let home {
+                home.choose(document, modifiers: [])
+            } else {
+                openProject()
+            }
             return .handled
         }
         .sheet(isPresented: $showingExportPanel) {
@@ -180,12 +179,13 @@ struct DocumentCard: View {
             Button("Delete", role: .destructive, action: onDelete)
             Button("Cancel", role: .cancel) {}
         } message: {
-            if iCloudSyncEnabled {
-                Text("Are you sure you want to delete this project? It will also be removed from your other iCloud devices. This cannot be undone.")
+            if AppModelContainer.isSyncing {
+                Text("Are you sure you want to delete this project? It will also be removed from your other iCloud devices. This can’t be undone.")
             } else {
-                Text("Are you sure you want to delete this project? This cannot be undone.")
+                Text("Are you sure you want to delete this project? This can’t be undone.")
             }
         }
+        .optimizeImagesConfirmation(isPresented: $showingOptimizeConfirmation, optimize: onOptimize)
         // Onscreen awareness: lets Siri/Apple Intelligence refer to a visible project.
         .appEntityIdentifier(document.uuid.map { EntityIdentifier(for: ProjectEntity.self, identifier: $0) })
     }
@@ -239,13 +239,25 @@ struct DocumentCardActions: View {
         Button("Optimize Images…", systemImage: "arrow.down.circle") {
             onOptimize()
         }
-        .disabled(isProcessing)
+        .disabled(isProcessing || ImageOptimizer.shared.isOptimizing(document))
 
         Divider()
 
         // Not disabled while the project imports: deleting it is how an import is stopped.
         Button("Delete…", systemImage: "trash", role: .destructive) {
             onDelete()
+        }
+    }
+}
+
+extension View {
+    /// The question before Optimize Images, for one project's card and for a selection.
+    func optimizeImagesConfirmation(isPresented: Binding<Bool>, optimize: @escaping () -> Void) -> some View {
+        confirmationDialog("Optimize Images?", isPresented: isPresented, titleVisibility: .visible) {
+            Button("Optimize", role: .destructive, action: optimize)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The original images will be replaced with smaller, compressed versions and can’t be restored.")
         }
     }
 }
@@ -374,42 +386,17 @@ struct ImportProgressFill: View {
     }
 }
 
-/// Owns the `lastModifiedPage` scan and the thumbnail decode, so neither runs when the card invalidates for hover, focus, or rename.
+/// The page the project was last worked on, as the page lists show it (`PageThumbnailImage`): turned and adjusted like the page itself. Nothing where that page has no thumbnail.
 ///
-/// The decode happens off the main actor and is kept in `ThumbnailCache`, like the page lists' thumbnails: decoding in `body` put a HEIC decode per card on the main thread every time Home was drawn.
+/// A view of its own so that the look for `lastModifiedPage` doesn't run when the card invalidates for hover, focus, or rename.
 struct DocumentCardPreviewImage: View {
     let document: Document
 
-    @State private var decoded: CGImage?
-
     var body: some View {
-        let page = document.lastModifiedPage
-        let data = page?.thumbnailData
-        let key = page.map { ThumbnailCache.Key(page: $0.persistentModelID, byteCount: data?.count ?? 0) }
-
-        Group {
-            if let key, let image = ThumbnailCache.shared.image(for: key) ?? decoded {
-                Image(decorative: image, scale: 1)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-            } else {
-                // Something must be here while the first decode runs: a task attached to no view at all never starts.
-                Color.clear
-            }
-        }
-        .task(id: key) {
-            guard let key, let data else {
-                decoded = nil
-                return
-            }
-            if let cached = ThumbnailCache.shared.image(for: key) {
-                decoded = cached
-                return
-            }
-            let image = await ThumbnailCache.decode(data)
-            guard !Task.isCancelled else { return }
-            if let image { ThumbnailCache.shared.store(image, for: key) }
-            decoded = image
+        if let page = document.lastModifiedPage, page.thumbnailData != nil {
+            PageThumbnailImage(page: page)
+        } else {
+            Color.clear
         }
     }
 }
@@ -492,6 +479,11 @@ struct DocumentCardName: View {
                 .onExitCommand { isEditing = false }
             #endif
             #if os(iOS)
+                // A hardware keyboard on iPad/iPhone.
+                .onKeyPress(.escape) {
+                    isEditing = false
+                    return .handled
+                }
                 // ⚠️ RENAME TAP-AWAY (iOS only). This card tells Home it is the one being renamed, so a tap on another card or on the grid's empty space ends this rename instead of opening a project — and Home ends it by clearing `renamingProject`, which this sees here. The value is read only while the field exists, i.e. only by the card being renamed.
                 // Ending goes through `commitRename()` — the same as Return or focus leaving the field: what was typed is kept. `commitRename` sets `isEditing` to false first thing it can, so the focus handler above (which runs when the field goes away) finds `isEditing` false and doesn't commit a second time.
                 .onChange(of: renameTracker?.renamingProject) { _, renaming in
@@ -563,13 +555,11 @@ struct DocumentCardName: View {
 
     private func commitRename() {
         let trimmed = editedName.trimmingCharacters(in: .whitespacesAndNewlines)
-        // An unchanged name is not a rename: ending the field by tapping away (or Return) without typing anything must not bump `lastModified` — which moves the project up Home's order and sends a change through iCloud — or take the automatic-title flag away.
+        // An unchanged name is not a rename: ending the field by tapping away (or Return) without typing anything must not bump `lastModified`, which moves the project up Home's order and sends a change through iCloud.
         if !trimmed.isEmpty, trimmed != document.name {
             document.name = trimmed
-            // The name is the user's now; an automatic title still on its way must not replace it (`ProjectTitleSuggester` checks the name, this keeps the flag honest).
-            document.isAutoTitled = false
             document.lastModified = Date()
-            saveDocument(modelContext)
+            modelContext.saveOrReport()
             MultiScanShortcuts.updateAppShortcutParameters()
         }
         isEditing = false
@@ -612,10 +602,14 @@ struct DocumentCardEmojiButton: View {
 
     @State private var showingPopover = false
 
+    private var emoji: String? {
+        document.emoji.flatMap { $0.isEmpty ? nil : $0 }
+    }
+
     var body: some View {
         Button(action: { showingPopover = true }) {
             Group {
-                if let emoji = document.emoji, !emoji.isEmpty {
+                if let emoji {
                     Text(emoji)
                         .font(.title2)
                 } else {
@@ -628,7 +622,7 @@ struct DocumentCardEmojiButton: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Project icon")
-        .accessibilityValue(document.emoji ?? "Default document icon")
+        .accessibilityValue(emoji ?? String(localized: "Default document icon", comment: "VoiceOver: what the Project icon button shows for a project without an emoji"))
         .accessibilityHint("Activate to change the project emoji")
         .popover(isPresented: $showingPopover) {
             DocumentCardEmojiPicker(
@@ -710,7 +704,7 @@ struct DocumentCardEmojiPicker: View {
     private func setEmoji(_ emoji: String?) {
         document.emoji = emoji
         document.lastModified = Date()
-        saveDocument(modelContext)
+        modelContext.saveOrReport()
         emojiInput = ""
         isPresented = false
     }
@@ -723,19 +717,12 @@ struct DocumentCardMetadata: View {
     /// The project is being imported on this device (so pages that aren't here yet are not an iCloud download).
     var isImporting = false
 
-    private let syncMonitor = CloudSyncMonitor.shared
-
-    /// iCloud is downloading *and* this project's own records show it isn't all here yet — see `CloudSyncMonitor`. Either alone says nothing: iCloud is contacted all the time, and a project can sit incomplete with nothing on its way.
-    private var isDownloading: Bool {
-        !isImporting && syncMonitor.isDownloading && document.isAwaitingCloudData
-    }
-
     var body: some View {
-        // One look at the pages for everything this view says about them (`lastModifiedDate`, the reviewed count, and `completionPercentage` each walked the whole project on their own) — and a look at two small columns, not at whole rows: see `Document.lightweightPages()`.
+        // One look at the pages for everything this view says about them (`lastModifiedDate`, the reviewed count, and the percentage each walked the whole project on their own) — and a look at two small columns, not at whole rows: see `Document.lightweightPages()`.
         let pages = document.lightweightPages()
         let reviewed = pages.count(where: \.isDone)
         let total = document.totalPages
-        let percentage = total > 0 ? Int(Double(reviewed) / Double(total) * 100) : 0
+        let percentage = Document.percentReviewed(reviewed, of: total)
         let lastModified = [pages.lazy.map(\.lastModified).max(), document.lastModified, document.createdAt].compactMap { $0 }.max() ?? document.createdAt
 
         VStack(alignment: .leading, spacing: 4) {
@@ -744,32 +731,45 @@ struct DocumentCardMetadata: View {
                 .font(.caption)
                 .foregroundStyle(Color.secondary)
 
-            // Completion status, and — in line, after the percentage — a spinner while the project is coming down from iCloud.
+            // Completion status, and — in line, after the percentage — a spinner while the project is coming down from iCloud or its images are being optimized.
             HStack(alignment: .firstTextBaseline, spacing: 5) {
                 Text("\(reviewed) of \(total) pages reviewed (\(percentage, format: .percent))")
                     .font(.caption)
                     .foregroundStyle(Color.secondary)
 
-                if isDownloading {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .accessibilityLabel("Downloading from iCloud")
-                        .help("Downloading from iCloud")
-                        .transition(.opacity)
-                }
+                DocumentCardSpinner(document: document, isImporting: isImporting)
             }
-            .animation(.default, value: isDownloading)
         }
     }
 }
 
-// MARK: - Helpers
+/// Spins while the project is coming down from iCloud or its images are being optimized. A view of its own, so that a change in either doesn't make every card count its pages again.
+struct DocumentCardSpinner: View {
+    let document: Document
+    var isImporting = false
 
-private func saveDocument(_ modelContext: ModelContext) {
-    do {
-        try modelContext.save()
-    } catch {
-        print("Failed to save document: \(error)")
+    private let syncMonitor = CloudSyncMonitor.shared
+
+    /// iCloud is downloading *and* this project's own records show it isn't all here yet — see `CloudSyncMonitor`. Either alone says nothing: iCloud is contacted all the time, and a project can sit incomplete with nothing on its way.
+    private var isDownloading: Bool {
+        !isImporting && syncMonitor.isDownloading && document.isAwaitingCloudData
+    }
+
+    var body: some View {
+        let isOptimizing = ImageOptimizer.shared.isOptimizing(document)
+        let isShown = isOptimizing || isDownloading
+
+        Group {
+            if isShown {
+                let label = isOptimizing ? Text("Optimizing images") : Text("Downloading from iCloud")
+                ProgressView()
+                    .controlSize(.mini)
+                    .accessibilityLabel(label)
+                    .help(label)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.default, value: isShown)
     }
 }
 

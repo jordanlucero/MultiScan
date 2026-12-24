@@ -23,27 +23,35 @@ import SwiftData
 
 // MARK: - Actions the review view performs
 
-/// What a page's menus can ask the review view to do. Each closure is optional: a menu shows an item only where its host can perform it. One value instead of a growing list of callback parameters on every list, cell, and menu — and the same value reaches the menu bar through `FocusedValues.pageActions`.
-struct PageActions {
-    /// Insert pages at a position; the Int is the page number to insert after (0 = at the beginning). The context menu offers these on iOS only — macOS appends through the File menu.
-    var insertFromPhotos: ((Int) -> Void)?
-    var insertFromFiles: ((Int) -> Void)?
-    /// Starts capturing artwork on a page (which is brought on screen first, if it isn't).
-    var captureArtwork: ((Page) -> Void)?
+/// Something a page's menus can ask the review view to do.
+///
+/// An enumeration, and not a closure for each, because the iPhone's page grid passes the actions on after dismissing itself. It does that for whatever comes, and `ReviewView.carryOut` doesn't compile without a new one. (With closures the grid had a list of its own, and an action missing from it was missing from the menu, without a word.)
+enum PageAction {
+    /// Insert pages before or after a page. The context menu offers these on iOS only — macOS appends through the File menu.
+    case insertFromPhotos(PageInsertion)
+    case insertFromFiles(PageInsertion)
     /// Smart Separate after import: looks at one page / at the whole project.
-    var separate: ((Page) -> Void)?
-    var separateProject: (() -> Void)?
+    case separate(Page)
+    case separateProject
     /// Puts separated scans back on one page each: every scan that one of these pages shows part of.
-    var rejoin: (([Page]) -> Void)?
+    case rejoin([Page])
     /// Shows the whole scan a separated page was cut from.
-    var viewOriginalScan: ((Page) -> Void)?
+    case viewOriginalScan(Page)
     /// Reads the pages' text again with the configured engine / puts Apple Vision's text back.
-    var recognizeAgain: (([Page]) -> Void)?
-    var restoreVisionText: (([Page]) -> Void)?
+    case recognizeAgain([Page])
+    case restoreVisionText([Page])
     /// Opens the export panel on these pages only (the panel can still be switched to the whole project).
-    var exportPages: (([Page]) -> Void)?
+    case exportPages([Page])
     /// Opens the project's Page Numbering sheet.
-    var openPageNumbering: (() -> Void)?
+    case openPageNumbering
+}
+
+/// Who carries those out. One value instead of a growing list of callback parameters on every list, cell, and menu — and the same value reaches the menu bar through `FocusedValues.pageActions`.
+struct PageActions {
+    /// Reading pages again, restoring their text or rejoining them is under way, and there is only one of these at a time: the items that start another wait for it.
+    var isPerformingOperation = false
+    /// Does nothing in previews, and in the menu bar while no project is in front.
+    var perform: (PageAction) -> Void = { _ in }
 }
 
 extension Page {
@@ -161,35 +169,31 @@ struct SmartSeparateMenuItems: View {
         let isImporting = pages.first?.isInImportingProject ?? false
 
         if pages.count > 1 {
-            if let rejoin = actions.rejoin, pages.contains(where: \.isSeparated) {
-                Button { rejoin(pages.filter(\.isSeparated)) } label: {
+            if pages.contains(where: \.isSeparated) {
+                Button { actions.perform(.rejoin(pages.filter(\.isSeparated))) } label: {
                     Label("Rejoin Separated Pages…", systemImage: "rectangle.portrait.on.rectangle.portrait")
                 }
-                .disabled(isImporting)
+                .disabled(isImporting || actions.isPerformingOperation)
             }
         } else {
             let page = pages.first
             if let page, page.isSeparated {
-                if let rejoin = actions.rejoin {
-                    Button { rejoin([page]) } label: {
-                        Label("Rejoin Separated Pages…", systemImage: "rectangle.portrait.on.rectangle.portrait")
-                    }
-                    .disabled(isImporting)
+                Button { actions.perform(.rejoin([page])) } label: {
+                    Label("Rejoin Separated Pages…", systemImage: "rectangle.portrait.on.rectangle.portrait")
                 }
-            } else if let separate = actions.separate {
-                Button { if let page { separate(page) } } label: {
+                .disabled(isImporting || actions.isPerformingOperation)
+            } else {
+                Button { if let page { actions.perform(.separate(page)) } } label: {
                     Label("Separate into Two Pages…", systemImage: "rectangle.split.2x1")
                 }
                 .disabled(isImporting || (page.map { !PageSeparationService.canSeparate($0) } ?? true))
             }
 
-            if let viewOriginalScan = actions.viewOriginalScan {
-                // Only a separated page has an original that differs from what the viewer already shows.
-                Button { if let page { viewOriginalScan(page) } } label: {
-                    Label("View Original Scan…", systemImage: "photo")
-                }
-                .disabled(page?.isSeparated != true)
+            // Only a separated page has an original that differs from what the viewer already shows.
+            Button { if let page { actions.perform(.viewOriginalScan(page)) } } label: {
+                Label("View Original Scan…", systemImage: "photo")
             }
+            .disabled(page?.isSeparated != true)
         }
     }
 }
@@ -204,19 +208,17 @@ struct PageRecognitionMenuItems: View {
     var body: some View {
         let isImporting = pages.first?.isInImportingProject ?? false
 
-        if let recognizeAgain = actions.recognizeAgain {
-            Button { recognizeAgain(pages) } label: {
-                Label(OCREngineSettings.shared.asksForModelNow ? "Recognize Text Again…" : "Recognize Text Again", systemImage: "text.viewfinder")
-            }
-            .disabled(pages.isEmpty || isImporting)
+        Button { actions.perform(.recognizeAgain(pages)) } label: {
+            Label(OCREngineSettings.shared.asksForModelNow ? "Recognize Text Again…" : "Recognize Text Again", systemImage: "text.viewfinder")
         }
+        .disabled(pages.isEmpty || isImporting || actions.isPerformingOperation)
 
         let fromModel = pages.filter(PageRecognitionService.textCameFromModel)
-        if let restore = actions.restoreVisionText, !fromModel.isEmpty {
-            Button { restore(fromModel) } label: {
+        if !fromModel.isEmpty {
+            Button { actions.perform(.restoreVisionText(fromModel)) } label: {
                 Label("Restore Apple Vision Text…", systemImage: "arrow.uturn.backward")
             }
-            .disabled(isImporting)
+            .disabled(isImporting || actions.isPerformingOperation)
         }
     }
 }
@@ -235,6 +237,8 @@ struct PageScanMenu: View {
                     }
                     if page.ocrEngine == OCREngineKind.noTextProvenance {
                         Text("Imported Without Text", comment: "Scan submenu: the page was imported with “Don’t Recognize Text”")
+                    } else if let reason = page.ocrEngine.flatMap(RecognitionProblem.failureReason(inProvenance:)) {
+                        Text("Couldn’t Be Read: \(reason)", comment: "Scan submenu: nothing could read the page's text; the placeholder is the reason, e.g. “its image wasn’t available”")
                     } else if let engine = page.ocrEngine, engine != "vision" {
                         Text("Recognized by \(OCREngineKind.displayName(forProvenance: engine))", comment: "Scan submenu: OCR engine that produced the page text")
                     }
@@ -280,7 +284,7 @@ struct PageNumberMenu: View {
     let document: Document
     /// Asks for the number printed on this page (an alert with a text field, owned by the host).
     let onSetPrintedNumber: () -> Void
-    /// Opens the Page Numbering sheet. The item is left out where the host can't — or where the host's menu already has Page Numbering… elsewhere (the iOS overflow menu's Project section).
+    /// Opens the Page Numbering sheet. The item is left out where the host's menu already has Page Numbering… elsewhere (the iOS overflow menu's Project section).
     var onOpenNumbering: (() -> Void)?
 
     var body: some View {
@@ -324,6 +328,8 @@ struct PageNumberMenu: View {
                     Button(action: onOpenNumbering) {
                         Label("Page Numbering…", systemImage: "list.number")
                     }
+                    // The sheet works on the project's pages as they are; an import is still putting them in.
+                    .disabled(page.isInImportingProject)
                 }
             }
         } label: {
@@ -333,22 +339,36 @@ struct PageNumberMenu: View {
 }
 
 extension View {
-    /// "What is printed on this page?" — digits ("41") continue in digits from here, a Roman numeral ("xii") in Roman numerals. For getting the count back on track when a scan skipped a page.
-    func printedPageNumberEditor(page: Binding<Page?>, draft: Binding<String>) -> some View {
-        alert(
+    /// "What is printed on this page?" — digits ("41") continue in digits from here, a Roman numeral ("xii") in Roman numerals. For getting the count back on track when a scan skipped a page. Anything else can't be counted on from, and a second alert says so.
+    func printedPageNumberEditor(_ requests: PageMenuRequests) -> some View {
+        modifier(PrintedPageNumberEditor(requests: requests))
+    }
+}
+
+private struct PrintedPageNumberEditor: ViewModifier {
+    @Bindable var requests: PageMenuRequests
+
+    func body(content: Content) -> some View {
+        content.alert(
             "Printed Page Number",
-            isPresented: Binding(get: { page.wrappedValue != nil }, set: { if !$0 { page.wrappedValue = nil } }),
-            presenting: page.wrappedValue
+            isPresented: Binding(get: { requests.printedNumberPage != nil }, set: { if !$0 { requests.printedNumberPage = nil } }),
+            presenting: requests.printedNumberPage
         ) { page in
-            TextField("Number", text: draft)
+            TextField("Number", text: $requests.printedNumberDraft)
             Button("Set") {
                 if let document = page.document {
-                    PageNumbering.setPrintedLabel(draft.wrappedValue, for: page, in: document)
+                    requests.isPrintedNumberRefused = !PageNumbering.setPrintedLabel(requests.printedNumberDraft, for: page, in: document)
                 }
             }
             Button("Cancel", role: .cancel) {}
         } message: { page in
-            Text("Enter the number printed on \(page.displayLabel.importOrder). The pages after it count on from there. Use Roman numerals (xii) for front matter.")
+            // By its place in the import, whatever it is called now: that may be the very number that is wrong.
+            Text("Enter the number printed on page \(PageDisplayLabel.numeral(page.pageNumber)) of the import. The pages after it count on from there. Use Roman numerals (xii) for front matter.", comment: "Message of the Printed Page Number alert; the placeholder is the page's place in the import")
+        }
+        .alert("Page Number Not Set", isPresented: $requests.isPrintedNumberRefused) {
+            Button("OK") {}
+        } message: {
+            Text("Enter a number (41) or a Roman numeral (xii). MultiScan can’t count on from other forms, such as A-3 or 12a.")
         }
     }
 }
@@ -370,6 +390,8 @@ struct PageReviewStatusButton: View {
                 systemImage: isDone ? "checkmark.circle.fill" : "checkmark.circle"
             )
         }
+        // No page is on screen while Import Status is.
+        .disabled(pages.isEmpty)
     }
 }
 
@@ -427,8 +449,8 @@ struct RemoveChapterMarkButton: View {
     var body: some View {
         if let page, page.sectionTitle != nil {
             Button {
-                page.sectionTitle = nil
-                page.sectionTitleIsAutomatic = false
+                page.refetch()
+                page.chapterMark = nil
                 page.document?.lastModified = Date()
             } label: {
                 Label("Remove Chapter Mark", systemImage: "bookmark.slash")
@@ -446,7 +468,8 @@ extension View {
     func deletePagesConfirmation(isPresented: Binding<Bool>, pages: [Page], onDelete: @escaping () -> Void) -> some View {
         confirmationDialog(
             pages.count == 1
-                ? Text("Delete Page \(pages.first?.pageNumber ?? 0)?")
+                // By the name it has in the lists. In a project with printed numbering, its place in the import is some other page's name.
+                ? Text("Delete \(pages[0].displayLabel.short)?", comment: "Confirmation title; the placeholder is what the page is called, e.g. “Page 12”")
                 : Text("Delete \(pages.count) Pages?", comment: "Confirmation title; the count is two or more"),
             isPresented: isPresented,
             titleVisibility: .visible
@@ -455,7 +478,7 @@ extension View {
             Button("Cancel", role: .cancel) {}
         } message: {
             if pages.count == 1 {
-                Text("This page will be deleted from your project..")
+                Text("This page will be deleted from your project.")
             } else {
                 Text("These pages will be deleted from your project.")
             }
@@ -475,13 +498,11 @@ final class PageMenuRequests {
     var printedNumberPage: Page?
     var printedNumberDraft = ""
 
+    /// What was entered can't be counted on from, and the alert that says so is up. Here and not inside the modifier that shows it, because on iPhone `ReviewView` has to keep its text sheet out of the way for this alert too (`isShowingDialog`). When it didn't, the sheet and the alert were asked for at once and neither came up (a small copy of these views in the simulator, iOS 27).
+    var isPrintedNumberRefused = false
+
     /// Text on its way to the share sheet.
     var shareItem: ExportShareItem?
-
-    /// A confirmation or alert of this list's is up. (The iPhone review view's text sheet steps aside for these.)
-    var isPresentingDialog: Bool {
-        !pagesToDelete.isEmpty || printedNumberPage != nil
-    }
 
     func setPrintedNumber(of page: Page) {
         printedNumberDraft = page.printedPageLabel ?? ""
@@ -490,6 +511,7 @@ final class PageMenuRequests {
 
     /// Shares one page's text. The payload is built here, when the user asks — never while a menu is merely being attached to a cell.
     func share(_ page: Page, in document: Document) {
+        guard page.existsInStore else { return }
         let text = TextExporter.exportableText(for: page)
         shareItem = ExportShareItem(RichText(text, suggestedName: "\(document.name) — \(page.displayLabel.short)"))
     }
@@ -525,7 +547,7 @@ struct PageContextMenuItems: View {
                 page: page,
                 document: document,
                 onSetPrintedNumber: { requests.setPrintedNumber(of: page) },
-                onOpenNumbering: actions.openPageNumbering
+                onOpenNumbering: { actions.perform(.openPageNumbering) }
             )
         }
 
@@ -578,11 +600,9 @@ struct PageContextMenuItems: View {
         }
 
         #if os(iOS)
-        if actions.insertFromPhotos != nil || actions.insertFromFiles != nil {
-            Section {
-                insertMenu("Insert Pages Before", insertAfter: page.pageNumber - 1)
-                insertMenu("Insert Pages After", insertAfter: page.pageNumber)
-            }
+        Section {
+            insertMenu("Insert Pages Before", at: PageInsertion(.before, page))
+            insertMenu("Insert Pages After", at: PageInsertion(.after, page))
         }
         #endif
 
@@ -597,17 +617,13 @@ struct PageContextMenuItems: View {
     }
 
     #if os(iOS)
-    private func insertMenu(_ title: LocalizedStringKey, insertAfter: Int) -> some View {
+    private func insertMenu(_ title: LocalizedStringKey, at insertion: PageInsertion) -> some View {
         Menu {
-            if let insertFromPhotos = actions.insertFromPhotos {
-                Button("From Photos…", systemImage: "photo.on.rectangle") {
-                    insertFromPhotos(insertAfter)
-                }
+            Button("From Photos…", systemImage: "photo.on.rectangle") {
+                actions.perform(.insertFromPhotos(insertion))
             }
-            if let insertFromFiles = actions.insertFromFiles {
-                Button("From Files…", systemImage: "folder") {
-                    insertFromFiles(insertAfter)
-                }
+            Button("From Files…", systemImage: "folder") {
+                actions.perform(.insertFromFiles(insertion))
             }
         } label: {
             Label(title, systemImage: "doc.badge.plus")
@@ -634,13 +650,11 @@ struct PageSelectionMenuItems: View {
         let allReviewed = !pages.isEmpty && pages.allSatisfy(\.isDone)
 
         Section {
-            if let exportPages = actions.exportPages {
-                Button { exportPages(pages) } label: {
-                    Label(pages.count == 1 ? "Export Selected Page…" : "Export Selected Pages…", systemImage: "square.and.arrow.up")
-                }
-                // Pages that haven't been read have no text to export.
-                .disabled(pages.allSatisfy { $0.recognitionState == .pending })
+            Button { actions.perform(.exportPages(pages)) } label: {
+                Label(pages.count == 1 ? "Export Selected Page…" : "Export Selected Pages…", systemImage: "square.and.arrow.up")
             }
+            // Pages that haven't been read have no text to export.
+            .disabled(pages.allSatisfy { $0.recognitionState == .pending })
 
             Button { navigationState.toggleReviewed(pages) } label: {
                 Label(
@@ -715,7 +729,7 @@ private struct PageMenuDialogs: ViewModifier {
                     }
                 }
             }
-            .printedPageNumberEditor(page: $requests.printedNumberPage, draft: $requests.printedNumberDraft)
+            .printedPageNumberEditor(requests)
             .exportShareSheet(item: $requests.shareItem)
     }
 }
@@ -794,10 +808,7 @@ struct PageStatisticsLabel: View {
 
     let navigationState = NavigationState()
     navigationState.setupNavigation(for: numbered)
-    let actions = PageActions(
-        separate: { _ in }, rejoin: { _ in }, viewOriginalScan: { _ in },
-        recognizeAgain: { _ in }, restoreVisionText: { _ in }, exportPages: { _ in }, openPageNumbering: {}
-    )
+    let actions = PageActions()
 
     return Form {
         ForEach([plain.sortedPages[0]] + numberedPages) { page in
@@ -838,10 +849,7 @@ struct PageStatisticsLabel: View {
     let navigationState = NavigationState()
     navigationState.setupNavigation(for: document)
     navigationState.selectPages(pages.prefix(3).map(\.persistentModelID))
-    let actions = PageActions(
-        separate: { _ in }, rejoin: { _ in }, viewOriginalScan: { _ in },
-        recognizeAgain: { _ in }, restoreVisionText: { _ in }, exportPages: { _ in }, openPageNumbering: {}
-    )
+    let actions = PageActions()
 
     return Menu("Three pages selected") {
         PageSelectionMenuItems(pages: navigationState.selectedPages, document: document, navigationState: navigationState, actions: actions, requests: PageMenuRequests())

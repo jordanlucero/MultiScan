@@ -4,12 +4,13 @@
 //
 //  Resolve entities by identifier or search string (Shortcuts, Siri), offer suggestions, answer the Shortcuts "Find…" action (`EntityPropertyQuery`), and re-donate to Spotlight when the system asks (`IndexedEntityQuery`).
 //
-//  The framework only *parses* a Find filter into `ComparatorMappingType` values — executing it is ours, so the filter/sort vocabulary below is handed to `ProjectStore`, which runs it against SwiftData. `EnumerableEntityQuery` is deliberately not used: the page store is unbounded.
+//  The framework only *parses* a Find filter into `ComparatorMappingType` values — executing it is ours, so the filter/sort vocabulary below is handed to `ProjectStore`, which runs it against SwiftData: projects, of which there are few, in memory; pages in the store. `EnumerableEntityQuery` is deliberately not used: the page store is unbounded.
 //
 
 import AppIntents
 import CoreSpotlight
 import Foundation
+import SwiftData
 
 // MARK: - Parsed Find-action filters
 
@@ -40,12 +41,6 @@ nonisolated enum PageQueryFilter: Sendable {
     case reviewedIs(Bool)
     case modifiedAfter(Date)
     case modifiedBefore(Date)
-
-    /// The text term, when this filter is a full-text match — the only one worth pushing down into the SwiftData fetch rather than evaluating in memory.
-    var fullTextTerm: String? {
-        if case .textContains(let term) = self { return term }
-        return nil
-    }
 }
 
 nonisolated enum ProjectSortKey: Sendable { case name, pageCount, createdAt, lastModified }
@@ -84,19 +79,45 @@ nonisolated extension ProjectQueryFilter {
 }
 
 nonisolated extension PageQueryFilter {
-    func matches(_ page: Page) -> Bool {
+    /// The filters as one condition the store can check by itself. `nil` when there are none: every page.
+    /// - Parameter documents: the projects. Only asked for when a filter is about their names, which are compared here (the store has no comparison that ignores case the way the current language does) and handed over as a list of projects.
+    static func predicate(for filters: [PageQueryFilter], matchAll: Bool, among documents: () -> [Document]) -> Predicate<Page>? {
+        let conditions = filters.map { $0.predicate(among: documents) }
+        guard let first = conditions.first else { return nil }
+        return conditions.dropFirst().reduce(first) { result, condition in
+            matchAll
+                ? #Predicate { result.evaluate($0) && condition.evaluate($0) }
+                : #Predicate { result.evaluate($0) || condition.evaluate($0) }
+        }
+    }
+
+    private func predicate(among documents: () -> [Document]) -> Predicate<Page> {
         switch self {
-        case .textContains(let value): page.plainText.localizedStandardContains(value)
+        case .textContains(let value):
+            return #Predicate { $0.plainText.localizedStandardContains(value) }
         case .projectNameEqualTo(let value):
-            page.document?.name.localizedCaseInsensitiveCompare(value) == .orderedSame
+            return Self.pages(of: documents().filter { $0.name.localizedCaseInsensitiveCompare(value) == .orderedSame })
         case .projectNameContains(let value):
-            page.document?.name.localizedStandardContains(value) == true
-        case .pageNumberEqualTo(let value): page.pageNumber == value
-        case .pageNumberGreaterThan(let value): page.pageNumber > value
-        case .pageNumberLessThan(let value): page.pageNumber < value
-        case .reviewedIs(let value): page.isDone == value
-        case .modifiedAfter(let value): page.lastModified > value
-        case .modifiedBefore(let value): page.lastModified < value
+            return Self.pages(of: documents().filter { $0.name.localizedStandardContains(value) })
+        case .pageNumberEqualTo(let value):
+            return #Predicate { $0.pageNumber == value }
+        case .pageNumberGreaterThan(let value):
+            return #Predicate { $0.pageNumber > value }
+        case .pageNumberLessThan(let value):
+            return #Predicate { $0.pageNumber < value }
+        case .reviewedIs(let value):
+            return #Predicate { $0.isDone == value }
+        case .modifiedAfter(let value):
+            return #Predicate { $0.lastModified > value }
+        case .modifiedBefore(let value):
+            return #Predicate { $0.lastModified < value }
+        }
+    }
+
+    private static func pages(of documents: [Document]) -> Predicate<Page> {
+        let ids = documents.map(\.persistentModelID)
+        return #Predicate { page in
+            page.document.flatMap { ids.contains($0.persistentModelID) } == true
         }
     }
 }
@@ -120,17 +141,13 @@ nonisolated extension QuerySortOrder where Key == ProjectSortKey {
 }
 
 nonisolated extension QuerySortOrder where Key == PageSortKey {
-    func compare(_ a: Page, _ b: Page) -> Bool? {
-        switch key {
-        case .pageNumber:
-            return resolve(a.pageNumber < b.pageNumber, a.pageNumber == b.pageNumber)
-        case .projectName:
-            let lhs = a.document?.name ?? ""
-            let rhs = b.document?.name ?? ""
-            let order = lhs.localizedStandardCompare(rhs)
-            return resolve(order == .orderedAscending, order == .orderedSame)
-        case .lastModified:
-            return resolve(a.lastModified < b.lastModified, a.lastModified == b.lastModified)
+    /// The order as the store sorts by it. By name, projects of the same name follow one another whole.
+    var sortDescriptors: [SortDescriptor<Page>] {
+        let order: SortOrder = ascending ? .forward : .reverse
+        return switch key {
+        case .pageNumber: [SortDescriptor(\.pageNumber, order: order)]
+        case .projectName: [SortDescriptor(\.document?.name, comparator: .localizedStandard, order: order), SortDescriptor(\.document?.uuid)]
+        case .lastModified: [SortDescriptor(\.lastModified, order: order)]
         }
     }
 }

@@ -20,10 +20,10 @@
 //
 //  Every tab ends in `IntelligenceSamples.shown(…)`. It does nothing: a playground's values are for the canvas, and without a use the compiler warns about each of them on every build.
 //
-//  Debug builds only, and only where the Playgrounds and Foundation Models modules exist.
+//  Debug builds only, and only where the Playgrounds module exists.
 //
 
-#if DEBUG && canImport(Playgrounds) && canImport(FoundationModels)
+#if DEBUG && canImport(Playgrounds)
 import Foundation
 import CoreGraphics
 import CoreText
@@ -150,7 +150,7 @@ import Playgrounds
     let page = IntelligenceSamples.page(pointSize: 34, columns: 1)
 
     // Vision's layout of it — what every import has, whatever the engine.
-    let layout = try await VisionDocumentRecognizer.recognize(page.image, orientation: .up)
+    let layout = try await VisionDocumentRecognizer.recognize(page.image)
     let lineCount = layout.allLines.count
 
     // How this machine's model takes pictures in (`.coreAdvanced3` is the measured geometry of AFM 3 Core Advanced, for a machine without the model).
@@ -184,9 +184,9 @@ import Playgrounds
         // page.plansPictures = false
     }
 
-    let layout = try await VisionDocumentRecognizer.recognize(page.image, orientation: .up)
+    let layout = try await VisionDocumentRecognizer.recognize(page.image)
     let transcriber = AppleIntelligenceTranscriber(options: options, page: pageOptions)
-    let reading = try await transcriber.read(page.image, orientation: .up, prompt: configuration.transcriptionPrompt, layout: layout)
+    let reading = try await transcriber.read(page.image, prompt: configuration.transcriptionPrompt, layout: layout)
 
     let markdown = reading.text
     // PICTURE PLANNER (consider removing): empty when the scan went as it is.

@@ -5,7 +5,7 @@
 //  Which engine turns a page image into text, and the user's configuration for it.
 //
 //  ## The model
-//  - **Vision always runs.** Every import produces a `VisionDocumentLayout` (paragraphs, lines, tables, regions) and Vision's transcript, stored on the page whatever the primary engine is. Smart Separate, inline tables, and the layout-aware features depend on that geometry, and keeping Vision's text around means a transformer's hallucination is always one tap from the conventional read.
+//  - **Vision always runs.** Every import produces a `VisionDocumentLayout` (paragraphs, lines, tables, regions) and Vision's transcript, stored on the page whatever the primary engine is. Smart Separate, chapter detection, and the other layout-aware features depend on that geometry, and keeping Vision's text around means a transformer's hallucination is always one tap from the conventional read.
 //  - **The primary engine decides what goes into `richTextData`.** With `.vision` that is Vision's transcript on the storage font. With a transformer engine the model is asked for *markdown* (headings, emphasis, lists, tables — the structure OCR traditionally loses), which `MarkdownTranscriptConverter` turns into the TextKit attributed string MultiScan already stores.
 //
 //  ## Engines
@@ -22,7 +22,7 @@
 //  ## What ships
 //  Settings ▸ OCR Engine is in every build with the two engines everyone has: **Fast** (Apple Vision) and **Quality** (Apple Intelligence). Quality is what a device uses until someone chooses otherwise — *when Apple Intelligence can run there*; anywhere else, and whenever it is switched off or still downloading, imports use Vision and the picker is dimmed (`OCREngineSettings.configuration` resolves this each time it is read, so the stored preference is never rewritten).
 //  Below the picker, also in every build: **Always ask which model to use** (`asksEachImport`). The question is a sheet (`EngineChoiceSheet`) listing every model there is to choose from — in a Debug build with the chosen engine's runtime options under the list — and at its top a checkbox, **Remember until MultiScan quits**: the answer then stands for every question until the app is quit (`rememberedEngineChoice`, kept in memory only). Holding Option while starting an import asks anyway — with a choice remembered, and with "Always ask" off.
-//  `coreAI` and `modelServer` stay **DEBUG builds only** (the sections below that): Release builds never use them, whatever is stored. The runtime options are a Debug feature too — Apple Intelligence's included (`AppleIntelligenceOptions` and `AppleIntelligencePageOptions`, in `AppleIntelligenceOptions.swift`; a Release build always reads with the standard ones). The macOS sandbox's outgoing-network entitlement that the model server needs is likewise granted to Debug builds only (`ENABLE_OUTGOING_NETWORK_CONNECTIONS[config=Debug]`); when that engine ships, drop the condition.
+//  `coreAI` and `modelServer` are in **DEBUG builds only, so far** (the sections below that): Release builds never use them, whatever is stored. Local models are to ship in the Mac app, with an interface of their own in place of the Debug one. The runtime options are a Debug feature too — Apple Intelligence's included (`AppleIntelligenceOptions` and `AppleIntelligencePageOptions`, in `AppleIntelligenceOptions.swift`; a Release build always reads with the standard ones). What the model server needs from the system is granted to every build already (`ModelTranscriber.swift`).
 //
 
 import Foundation
@@ -91,7 +91,7 @@ nonisolated enum OCREngineKind: String, CaseIterable, Codable, Sendable {
         for prefix in ["vision(fallback: ", "vision(failed: "] where provenance.hasPrefix(prefix) {
             var reason = String(provenance.dropFirst(prefix.count))
             if reason.hasSuffix(")") { reason.removeLast() }
-            return String(localized: "\(String(localized: OCREngineKind.vision.label)) (\(reason))", comment: "Scan submenu: the page kept Apple Vision's text, and why the model's wasn't used")
+            return String(localized: "\(String(localized: OCREngineKind.vision.label)) (\(RecognitionProblem.text(forStored: reason)))", comment: "Scan submenu: the page kept Apple Vision's text, and why the model's wasn't used")
         }
         return provenance
     }
@@ -190,7 +190,15 @@ nonisolated struct OCREngineConfiguration: Equatable, Sendable {
 /// The user's OCR engine preferences. One shared instance (like `NavigationSettings`): the import pipeline and the settings UI must agree.
 @Observable
 final class OCREngineSettings {
-    static let shared = OCREngineSettings(defaults: .standard)
+    static let shared = OCREngineSettings(defaults: AppModelContainer.isRunningTests ? testDefaults : .standard)
+
+    /// Unit tests run inside the app, where `.standard` is the preferences of whoever runs them. Some tests change a setting, and one that crashed or was stopped left it changed for the next real import.
+    private static var testDefaults: UserDefaults {
+        let suite = "co.jservices.MultiScan.UnitTestSettings"
+        guard let defaults = UserDefaults(suiteName: suite) else { return .standard }
+        defaults.removePersistentDomain(forName: suite)
+        return defaults
+    }
 
     private static let kindKey = "ocrEngineKind"
     private static let smartSeparateKey = "ocrSmartSeparateEnabled"
@@ -260,9 +268,10 @@ final class OCREngineSettings {
         didSet { defaults.set(coreAIModelURL?.path, forKey: Self.coreAIModelURLKey) }
     }
 
+    /// Without a user name or password: those are credentials, and this is written to UserDefaults, here and in the import journal. Settings refuses such an address and names the API key field.
     var serverBaseURL: URL {
         didSet {
-            defaults.set(serverBaseURL.absoluteString, forKey: Self.serverBaseURLKey)
+            defaults.set(ModelServerCredentialStore.displayAddress(of: serverBaseURL), forKey: Self.serverBaseURLKey)
             // A different server: its own key, or none. The key in memory was entered for the previous one and must not go out with the next request (see `ModelServerCredentialStore`).
             guard persistsAPIKey, ModelServerCredentialStore.origin(of: serverBaseURL) != ModelServerCredentialStore.origin(of: oldValue) else { return }
             isSwitchingServer = true
@@ -388,7 +397,13 @@ final class OCREngineSettings {
         smartSeparateEnabled = defaults.object(forKey: Self.smartSeparateKey) == nil ? fallback.smartSeparateEnabled : defaults.bool(forKey: Self.smartSeparateKey)
         asksEachImport = defaults.bool(forKey: Self.asksEachImportKey)
         coreAIModelURL = defaults.string(forKey: Self.coreAIModelURLKey).map { URL(fileURLWithPath: $0) }
-        let storedServerURL = defaults.string(forKey: Self.serverBaseURLKey).flatMap(URL.init(string:)) ?? fallback.serverBaseURL
+        var storedServerURL = defaults.string(forKey: Self.serverBaseURLKey).flatMap(URL.init(string:)) ?? fallback.serverBaseURL
+        if ModelServerCredentialStore.hasCredentials(storedServerURL) {
+            // Stored by a build that took any address: the password must not stay in the preferences file.
+            let address = ModelServerCredentialStore.displayAddress(of: storedServerURL)
+            defaults.set(address, forKey: Self.serverBaseURLKey)
+            storedServerURL = URL(string: address) ?? fallback.serverBaseURL
+        }
         serverBaseURL = storedServerURL
         serverModelID = defaults.string(forKey: Self.serverModelIDKey) ?? fallback.serverModelID
         persistsAPIKey = defaults === UserDefaults.standard

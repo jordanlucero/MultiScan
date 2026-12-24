@@ -69,6 +69,8 @@ struct FootnotesDebugView: View {
 
     private func load() async {
         defer { isLoading = false }
+        guard document.existsInStore, page.existsInStore else { return }
+        document.refetchWithPages()
         guard let cacheData = document.textExportCache else { return }
         findings = await Findings.make(
             cacheData: cacheData, fingerprints: TextExportCacheService.fingerprints(of: document),

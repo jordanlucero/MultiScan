@@ -5,7 +5,7 @@
 //  The Vision side of OCR, on the Swift-native Vision API (iOS/macOS 26+): `RecognizeDocumentsRequest` instead of the Objective-C era `VNRecognizeTextRequest`.
 //
 //  ## Why RecognizeDocumentsRequest
-//  `RecognizeTextRequest` returns a flat list of lines. `RecognizeDocumentsRequest` understands the *page*: it groups lines into paragraphs (so two narrow columns with a thin gutter don't get read straight across), detects tables and lists, flags a title, and still exposes every line with its geometry. That structure is what Smart Separate (gutter detection), inline tables, chapter detection, and the per-page layout store all need — so Vision runs on **every** import, even when the user picked a transformer model as the primary OCR engine (see `OCRService`).
+//  `RecognizeTextRequest` returns a flat list of lines. `RecognizeDocumentsRequest` understands the *page*: it groups lines into paragraphs (so two narrow columns with a thin gutter don't get read straight across), detects tables and lists, flags a title, and still exposes every line with its geometry. That structure is what Smart Separate (gutter detection), chapter detection, and the per-page layout store all need — so Vision runs on **every** import, even when the user picked a transformer model as the primary OCR engine (see `OCRService`).
 //
 //  ## Orientation
 //  Vision analyzes the pixels it is given. A phone photo stored with an EXIF orientation is *rotated pixels + a tag*, so the recognizer turns the bitmap upright first (`PlatformImage.oriented`) and then reads it; the old implementation read sideways text. Regions come back normalized to the upright image, which is also what the viewer shows, so `VisionDocumentLayout` records the upright pixel size.
@@ -63,11 +63,6 @@ nonisolated struct NormalizedBox: Codable, Sendable, Equatable, Hashable {
     /// Converts a Vision `NormalizedRect` (lower-left origin) to upper-left origin.
     init(flippingVision rect: CGRect) {
         self.init(x: rect.origin.x, y: 1 - (rect.origin.y + rect.height), width: rect.width, height: rect.height)
-    }
-
-    /// Scales to pixel coordinates (upper-left origin, as Core Graphics image contexts expect after flipping).
-    func pixelRect(in size: CGSize) -> CGRect {
-        CGRect(x: x * size.width, y: y * size.height, width: width * size.width, height: height * size.height)
     }
 
     /// Smallest box containing both.
@@ -188,11 +183,8 @@ nonisolated struct VisionDocumentLayout: Codable, Sendable, Equatable {
 
     struct Table: Codable, Sendable, Equatable {
         var box: NormalizedBox
-        /// Rows of cells, in reading order. Row/column counts come from the ranges.
+        /// Rows of cells, in reading order.
         var rows: [[TableCell]]
-
-        var rowCount: Int { (rows.flatMap { $0 }.map(\.rowEnd).max() ?? -1) + 1 }
-        var columnCount: Int { (rows.flatMap { $0 }.map(\.columnEnd).max() ?? -1) + 1 }
     }
 
     struct ListBlock: Codable, Sendable, Equatable {
@@ -202,7 +194,7 @@ nonisolated struct VisionDocumentLayout: Codable, Sendable, Equatable {
 
     var version: Int = currentVersion
 
-    /// Pixel size of the *oriented* image the regions are normalized against.
+    /// Pixel size of the *oriented* image the regions are normalized against — as it was read, which for a very large scan is smaller than the scan (`PlatformImage.recognitionPixels`). Good for its proportions.
     var imageWidth: Int
     var imageHeight: Int
 
@@ -216,7 +208,7 @@ nonisolated struct VisionDocumentLayout: Codable, Sendable, Equatable {
     var tables: [Table]
     var lists: [ListBlock]
 
-    /// BCP-47 identifiers of the recognized languages, when Vision reports them.
+    /// BCP-47 identifiers of the recognized languages, when Vision reports them. Nothing reads them, nor a list's `items`, but both have to be written: a build that knows this version of the layout can't decode one without them.
     var languages: [String]
 
     /// The page's user rotation (degrees clockwise) that was already applied to the bitmap Vision read; `nil` = none, which is every layout written at import. A page read again after the user turned it (`PageRecognitionService`, `PageSeparationService`) is read the way it is displayed, so its boxes are in *display* space. Geometry consumers compare this with `Page.rotation` and re-run Vision when they differ. Optional so layouts stored before this field decode unchanged.
@@ -241,14 +233,6 @@ nonisolated struct VisionDocumentLayout: Codable, Sendable, Equatable {
               layout.version == currentVersion else { return nil }
         return layout
     }
-
-    /// The legacy `boundingBoxesData` shape (lower-left-origin `CGRect`s per line), so older code paths that still read `Page.boundingBoxes` keep working for new pages if ever needed.
-    func legacyBoundingBoxesData() -> Data? {
-        let rects = allLines.map { line -> CGRect in
-            CGRect(x: line.box.x, y: 1 - line.box.maxY, width: line.box.width, height: line.box.height)
-        }
-        return try? JSONEncoder().encode(rects)
-    }
 }
 
 // MARK: - Recognizer
@@ -259,18 +243,10 @@ nonisolated enum VisionDocumentRecognizer {
     /// Images shorter than this are read in one pass: there is nothing a band could enlarge usefully.
     static let minimumHeightForDetailPass = 600
 
-    /// Runs document recognition on an already-decoded image: the whole image plus the detail bands (see the file header), merged.
-    /// - Parameters:
-    ///   - cgImage: the raw decoded bitmap (NOT pre-rotated).
-    ///   - orientation: the EXIF orientation of `cgImage`, so Vision reads the text upright. Regions are returned relative to the upright image.
-    static func recognize(_ cgImage: CGImage, orientation: CGImagePropertyOrientation) async throws -> VisionDocumentLayout {
-        // Bands are cut from the upright bitmap, so turn it once up front. If that fails, read the image as given and let Vision apply the orientation.
-        guard let upright = PlatformImage.oriented(cgImage, orientation) else {
-            return try await recognizeSinglePass(cgImage, orientation: orientation)
-        }
-
+    /// Runs document recognition on a decoded bitmap that is already upright (`PlatformImage.decoded` turns it): the whole image plus the detail bands (see the file header), merged.
+    static func recognize(_ upright: CGImage) async throws -> VisionDocumentLayout {
         let regions = detailBands(forImageWidth: upright.width, height: upright.height)
-        async let wholePass = recognizeSinglePass(upright, orientation: .up)
+        async let wholePass = recognizeSinglePass(upright)
         let bands = await readBands(regions, of: upright)
         return merging(whole: try await wholePass, bands: bands)
     }
@@ -281,7 +257,7 @@ nonisolated enum VisionDocumentRecognizer {
             for region in regions {
                 group.addTask {
                     guard let crop = PlatformImage.cropped(upright, to: region.cgRect),
-                          let layout = try? await recognizeSinglePass(crop, orientation: .up) else { return nil }
+                          let layout = try? await recognizeSinglePass(crop) else { return nil }
                     return (region, layout)
                 }
             }
@@ -298,7 +274,7 @@ nonisolated enum VisionDocumentRecognizer {
     /// The lines of an upright, page-sized bitmap, read as closely as Vision will: the whole image and the narrow bands of `fineBands`, with a band's reading of a line taken over the whole image's (see the file header). For the Line Guide, which has to find a line by its words; nothing here is stored.
     static func recognizeLines(_ upright: CGImage) async throws -> [VisionDocumentLayout.Line] {
         let regions = fineBands(forImageWidth: upright.width, height: upright.height)
-        async let wholePass = recognizeSinglePass(upright, orientation: .up)
+        async let wholePass = recognizeSinglePass(upright)
         let bands = await readBands(regions, of: upright)
         return mergingLines(whole: try await wholePass, bands: bands)
     }
@@ -312,7 +288,7 @@ nonisolated enum VisionDocumentRecognizer {
         return spans.map { NormalizedBox(x: 0, y: $0.start, width: 1, height: $0.end - $0.start) }
     }
 
-    /// The lines of a page from a whole-image pass and its bands, **the bands first**: every line a band read whole (not one its cut went through), once, in the bands' order from the top; then the whole pass's lines that no band has anything for — a heading too tall for a band, most of all. Pure; unit-tested.
+    /// The lines of a page from a whole-image pass and its bands, **the bands first**: every line a band read whole (not one its cut went through), once; then the whole pass's lines that no band has anything for — a heading too tall for a band, most of all. In the order the page is read in (`inReadingOrder`). Pure; unit-tested.
     ///
     /// The other way round from `merging(whole:bands:)`, which keeps the whole pass's reading and only fills its gaps: that one makes the stored layout, where the whole pass's paragraphs and transcript are the page's structure. Here only the lines matter, and a band reads them better.
     ///
@@ -320,30 +296,83 @@ nonisolated enum VisionDocumentRecognizer {
     static func mergingLines(whole: VisionDocumentLayout, bands: [(region: NormalizedBox, layout: VisionDocumentLayout)]) -> [VisionDocumentLayout.Line] {
         var lines: [VisionDocumentLayout.Line] = []
         for band in bands {
-            let region = band.region
             for line in band.layout.allLines {
-                // Cut through by the band's edge? By the line's own height — the box around a slanted line is far taller than the line.
-                let corners = line.corners
-                let height = ((corners.bottomLeft.y - corners.topLeft.y) + (corners.bottomRight.y - corners.topRight.y)) / 2
-                let margin = abs(height) * 0.25
-                if region.minY > 0.0001, line.box.minY < margin { continue }
-                if region.maxY < 0.9999, line.box.maxY > 1 - margin { continue }
-                let placed = VisionDocumentLayout.Line(
-                    text: line.text,
-                    box: NormalizedBox(x: line.box.x, y: region.y + line.box.y * region.height, width: line.box.width, height: line.box.height * region.height),
-                    quad: corners.placed(inBand: region)
-                )
+                guard let placed = placed(line, inBand: band.region) else { continue }
                 // The band above saw the same line, in the part the two share.
                 if lines.contains(where: { isSameLine($0, placed) }) { continue }
                 lines.append(placed)
             }
         }
         for line in whole.allLines where !lines.contains(where: { isSameLine($0, line) }) {
-            // Where it is on the page: before the first line that begins below its middle.
-            let index = lines.firstIndex { $0.box.minY > line.box.midY } ?? lines.count
-            lines.insert(line, at: index)
+            lines.append(line)
         }
-        return lines
+        return inReadingOrder(lines, following: whole.allLines)
+    }
+
+    /// A line of a band on the page itself; `nil` for one the band's cut went through, which the neighboring band sees whole. Only the cuts count: the image's own top and bottom are real edges.
+    private static func placed(_ line: VisionDocumentLayout.Line, inBand region: NormalizedBox) -> VisionDocumentLayout.Line? {
+        // How near the cut is too near, by the line's own height — the box around a slanted line is far taller than the line.
+        let corners = line.corners
+        let height = ((corners.bottomLeft.y - corners.topLeft.y) + (corners.bottomRight.y - corners.topRight.y)) / 2
+        let margin = abs(height) * 0.25
+        if region.minY > 0.0001, line.box.minY < margin { return nil }
+        if region.maxY < 0.9999, line.box.maxY > 1 - margin { return nil }
+        return VisionDocumentLayout.Line(
+            text: line.text,
+            box: NormalizedBox(x: line.box.x, y: region.y + line.box.y * region.height, width: line.box.width, height: line.box.height * region.height),
+            quad: line.quad?.placed(inBand: region)
+        )
+    }
+
+    /// `lines` in the order the page is read in. Bands go across the whole page, so on a page in columns their own order is a piece of the left column, a piece of the right one, and back to the left — which ended the Line Guide's band at the foot of the first band, and sent VoiceOver from column to column.
+    ///
+    /// The whole-image pass knows the order (`reference`): a line it has too takes that line's place. One it missed goes after the last line above it in its column — under a heading over several columns, after the columns to its left. With no reference at all, as for print too small for the whole pass, that alone puts the columns one after the other.
+    static func inReadingOrder(_ lines: [VisionDocumentLayout.Line], following reference: [VisionDocumentLayout.Line]) -> [VisionDocumentLayout.Line] {
+        /// Where the middle of the line is at `x`, along its slant.
+        func height(of line: VisionDocumentLayout.Line, at x: Double) -> Double {
+            let corners = line.corners
+            let start = CGPoint(x: (corners.topLeft.x + corners.bottomLeft.x) / 2, y: (corners.topLeft.y + corners.bottomLeft.y) / 2)
+            let end = CGPoint(x: (corners.topRight.x + corners.bottomRight.x) / 2, y: (corners.topRight.y + corners.bottomRight.y) / 2)
+            // Not for text that runs down the page.
+            guard abs(end.x - start.x) > abs(end.y - start.y) else { return line.box.midY }
+            return start.y + (x - start.x) * (end.y - start.y) / (end.x - start.x)
+        }
+        func isAbove(_ a: VisionDocumentLayout.Line, _ b: VisionDocumentLayout.Line) -> Bool {
+            height(of: a, at: b.box.midX) < b.box.midY
+        }
+        func sharesColumn(_ a: VisionDocumentLayout.Line, _ b: VisionDocumentLayout.Line) -> Bool {
+            min(a.box.maxX, b.box.maxX) - max(a.box.minX, b.box.minX) > 0.25 * min(a.box.width, b.box.width)
+        }
+        func isLeft(_ a: VisionDocumentLayout.Line, of b: VisionDocumentLayout.Line) -> Bool {
+            a.box.midX < b.box.midX && !sharesColumn(a, b)
+        }
+
+        var known: [(place: Int, line: VisionDocumentLayout.Line)] = []
+        var missed: [VisionDocumentLayout.Line] = []
+        for line in lines {
+            if let place = reference.firstIndex(where: { isSameLine($0, line) }) {
+                known.append((place, line))
+            } else {
+                missed.append(line)
+            }
+        }
+        // Several lines in one place: the whole pass ran them together, one under the other or side by side.
+        var ordered = known.sorted {
+            if $0.place != $1.place { return $0.place < $1.place }
+            return sharesColumn($0.line, $1.line) ? $0.line.box.midY < $1.line.box.midY : $0.line.box.midX < $1.line.box.midX
+        }.map(\.line)
+
+        for line in missed.sorted(by: { $0.box.midY < $1.box.midY }) {
+            var index: Int
+            if let above = ordered.lastIndex(where: { sharesColumn($0, line) && isAbove($0, line) }) {
+                index = above + 1
+                while index < ordered.count, isLeft(ordered[index], of: line), sharesColumn(ordered[above], ordered[index]) { index += 1 }
+            } else {
+                index = ordered.firstIndex { sharesColumn($0, line) } ?? ordered.firstIndex { isLeft(line, of: $0) } ?? ordered.count
+            }
+            ordered.insert(line, at: index)
+        }
+        return ordered
     }
 
     /// Whether two readings are of one line of the page: the middle of either lies within the corners of the other. (One reading may be the line whole and the other a part of it, or two lines run together and one of them.) Not whether their boxes overlap: on a page turned by 3° the upright boxes of neighboring lines overlap by more than half, and every second line was thrown out as a repeat (9 of 13 read).
@@ -380,37 +409,27 @@ nonisolated enum VisionDocumentRecognizer {
 
     /// Adds to `whole` every line the band passes found that the whole-image pass has no counterpart for. Pure; unit-tested.
     ///
-    /// - A band line counts as already known when it overlaps a whole-pass line (or lies inside a whole-pass table or list, whose text isn't necessarily repeated in `paragraphs`), or a line an earlier band already contributed.
+    /// - A band line counts as already known when it is one of the whole pass's lines (`isSameLine`; or lies inside a whole-pass table or list, whose text isn't necessarily repeated in `paragraphs`), or one an earlier band already contributed.
     /// - Lines touching a band's cut edge are ignored: they may be sliced, and the neighboring band sees them whole.
     /// - Recovered lines keep the band's paragraph grouping and are placed by vertical position; their text is spliced into the transcript after the paragraph that precedes them (or appended when that can't be located).
     static func merging(whole: VisionDocumentLayout, bands: [(region: NormalizedBox, layout: VisionDocumentLayout)]) -> VisionDocumentLayout {
         guard !bands.isEmpty else { return whole }
 
-        var knownLines = whole.allLines.map(\.box)
+        var knownLines = whole.allLines
         let structuredRegions = whole.tables.map(\.box) + whole.lists.map(\.box)
         var recovered: [VisionDocumentLayout.Paragraph] = []
         var languages = whole.languages
 
         for band in bands {
-            let region = band.region
             for paragraph in band.layout.paragraphs {
                 var newLines: [VisionDocumentLayout.Line] = []
                 for line in paragraph.lines {
-                    // Sliced by the cut? (Only internal edges count — the image's own top and bottom are real edges.)
-                    let margin = line.box.height * 0.25
-                    if region.minY > 0.0001, line.box.minY < margin { continue }
-                    if region.maxY < 0.9999, line.box.maxY > 1 - margin { continue }
-
-                    let box = NormalizedBox(
-                        x: line.box.x,
-                        y: region.y + line.box.y * region.height,
-                        width: line.box.width,
-                        height: line.box.height * region.height
-                    )
-                    if structuredRegions.contains(where: { $0.cgRect.contains(CGPoint(x: box.midX, y: box.midY)) }) { continue }
-                    if knownLines.contains(where: { overlapShare($0, box) > 0.25 }) { continue }
-                    knownLines.append(box)
-                    newLines.append(VisionDocumentLayout.Line(text: line.text, box: box, quad: line.quad?.placed(inBand: region)))
+                    guard let placed = placed(line, inBand: band.region) else { continue }
+                    let middle = CGPoint(x: placed.box.midX, y: placed.box.midY)
+                    if structuredRegions.contains(where: { $0.cgRect.contains(middle) }) { continue }
+                    if knownLines.contains(where: { isSameLine($0, placed) }) { continue }
+                    knownLines.append(placed)
+                    newLines.append(placed)
                 }
                 guard !newLines.isEmpty, let union = NormalizedBox.union(of: newLines.map(\.box)) else { continue }
                 recovered.append(VisionDocumentLayout.Paragraph(text: newLines.map(\.text).joined(separator: "\n"), box: union, lines: newLines))
@@ -466,8 +485,8 @@ nonisolated enum VisionDocumentRecognizer {
 
     // MARK: One Vision pass
 
-    /// One `RecognizeDocumentsRequest` over one bitmap.
-    static func recognizeSinglePass(_ cgImage: CGImage, orientation: CGImagePropertyOrientation) async throws -> VisionDocumentLayout {
+    /// One `RecognizeDocumentsRequest` over one upright bitmap.
+    static func recognizeSinglePass(_ upright: CGImage) async throws -> VisionDocumentLayout {
         var request = RecognizeDocumentsRequest()
         request.textRecognitionOptions.useLanguageCorrection = true
         request.textRecognitionOptions.automaticallyDetectLanguage = true
@@ -477,15 +496,14 @@ nonisolated enum VisionDocumentRecognizer {
         let preferred = preferredRecognitionLanguages(supported: request.supportedRecognitionLanguages)
         if !preferred.isEmpty { request.textRecognitionOptions.recognitionLanguages = preferred }
 
-        let handler = ImageRequestHandler(cgImage, orientation: orientation)
+        let handler = ImageRequestHandler(upright)
         let observations = try await handler.perform(request)
 
-        let orientedSize = orientedPixelSize(of: cgImage, orientation: orientation)
-        let layouts = observations.map { layout(from: $0.document, orientedSize: orientedSize) }
+        let layouts = observations.map { layout(from: $0.document, imageWidth: upright.width, imageHeight: upright.height) }
         guard var combined = layouts.first else {
             // Vision found no document structure at all (blank page, photo of a wall). Return an empty layout so the page still gets created.
             return VisionDocumentLayout(
-                imageWidth: Int(orientedSize.width), imageHeight: Int(orientedSize.height),
+                imageWidth: upright.width, imageHeight: upright.height,
                 transcript: "", title: nil, paragraphs: [], tables: [], lists: [], languages: []
             )
         }
@@ -517,7 +535,7 @@ nonisolated enum VisionDocumentRecognizer {
     }
 
     /// Builds the stored layout from a Vision container. Separate so a cell's nested container can reuse the paragraph/line mapping.
-    private static func layout(from document: DocumentObservation.Container, orientedSize: CGSize) -> VisionDocumentLayout {
+    private static func layout(from document: DocumentObservation.Container, imageWidth: Int, imageHeight: Int) -> VisionDocumentLayout {
         let paragraphs: [VisionDocumentLayout.Paragraph] = document.paragraphs.map { paragraph in
             let lines: [VisionDocumentLayout.Line] = paragraph.lines.map { line in
                 VisionDocumentLayout.Line(
@@ -571,8 +589,8 @@ nonisolated enum VisionDocumentRecognizer {
         }
 
         return VisionDocumentLayout(
-            imageWidth: Int(orientedSize.width),
-            imageHeight: Int(orientedSize.height),
+            imageWidth: imageWidth,
+            imageHeight: imageHeight,
             transcript: document.text.transcript,
             title: document.title?.transcript,
             paragraphs: paragraphs,
@@ -580,25 +598,5 @@ nonisolated enum VisionDocumentRecognizer {
             lists: lists,
             languages: languages
         )
-    }
-
-    /// Pixel size after applying `orientation` (90°/270° orientations swap width and height).
-    static func orientedPixelSize(of cgImage: CGImage, orientation: CGImagePropertyOrientation) -> CGSize {
-        switch orientation {
-        case .left, .leftMirrored, .right, .rightMirrored:
-            return CGSize(width: cgImage.height, height: cgImage.width)
-        default:
-            return CGSize(width: cgImage.width, height: cgImage.height)
-        }
-    }
-
-    /// EXIF orientation of the first image in `source` (`.up` when absent).
-    static func exifOrientation(of source: CGImageSource) -> CGImagePropertyOrientation {
-        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let raw = properties[kCGImagePropertyOrientation] as? UInt32,
-              let orientation = CGImagePropertyOrientation(rawValue: raw) else {
-            return .up
-        }
-        return orientation
     }
 }

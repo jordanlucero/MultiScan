@@ -20,7 +20,7 @@ struct ChapterSectionTests {
         let pages = Fixtures.sortedPages(of: document)
         pages[2].sectionTitle = "One"
         pages[5].sectionTitle = "Two"
-        let state = NavigationState(settings: NavigationSettings(defaults: Fixtures.defaults("chapters-\(UUID().uuidString)")))
+        let state = NavigationState(settings: NavigationSettings(defaults: Fixtures.defaults("chapters")))
         state.setupNavigation(for: document)
         let undo = UndoManager()
         undo.groupsByEvent = false
@@ -45,6 +45,19 @@ struct ChapterSectionTests {
         #expect(outline(document) == "a b | One: c d e | Two: f g h")
         let sections = ChapterSections.sections(for: Fixtures.sortedPages(of: document))
         #expect(sections.map(\.id) == [page("a", in: document), page("c", in: document), page("f", in: document)].map(\.persistentModelID))
+    }
+
+    /// A mark's title and where it came from are read and written as one, and an empty title is no mark.
+    @Test func aPagesMarkIsOneThing() {
+        let page = Page(pageNumber: 1, text: "", imageData: nil)
+        #expect(page.chapterMark == nil)
+        page.chapterMark = ChapterMark(title: "One", isAutomatic: true)
+        #expect(page.sectionTitle == "One" && page.sectionTitleIsAutomatic)
+        #expect(page.chapterMark == ChapterMark(title: "One", isAutomatic: true))
+        page.chapterMark = nil
+        #expect(page.sectionTitle == nil && !page.sectionTitleIsAutomatic)
+        page.sectionTitle = ""
+        #expect(page.chapterMark == nil)
     }
 
     @Test func droppingAtTheTopOfAChapterJoinsThatChapter() {

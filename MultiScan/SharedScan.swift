@@ -33,8 +33,8 @@ nonisolated final class SharedScan {
 
     var createdAt: Date = Date()
 
-    /// The scan as imported (or as "Optimize images" re-encoded it). EXIF orientation is part of the data; pages' crops are expressed against the EXIF-upright image.
-    @Attribute(.externalStorage)
+    /// The scan as imported (or as "Optimize images" re-encoded it). EXIF orientation is part of the data; pages' crops are expressed against the EXIF-upright image. Encrypted in CloudKit for the same reason as `PageCapture.imageData`.
+    @Attribute(.externalStorage, .allowsCloudEncryption)
     var imageData: Data?
 
     /// File name of the imported scan, before the "(1 of 2)" suffix the pages show.

@@ -67,7 +67,7 @@ struct ProjectProgress: Equatable {
     /// `nil` when there is no project to speak of — none in front, or one that is gone from the store. (A window or popover can outlive its project by a moment when it is deleted; reading a deleted model traps.)
     init?(_ navigationState: NavigationState?) {
         guard let navigationState, let document = navigationState.selectedDocument,
-              document.modelContext != nil, !document.isDeleted else { return nil }
+              document.isLive else { return nil }
         donePageCount = navigationState.donePageCount
         totalPageCount = navigationState.totalPageCount
     }

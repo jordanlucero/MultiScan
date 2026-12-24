@@ -5,21 +5,27 @@
 //  Owns Smart Cleanup for one project: the analysis of its pages (`DocumentStructure`), the suggestions for the page on screen, and the edits that apply them. `ReviewView` owns one per project and surfaces it in the Smart Cleanup pane (macOS/iPad) or the toolbar's overflow menu (iPhone).
 //
 //  ## When it is analyzed
-//  The analysis is of the whole project, so turning a page needs no new one: its suggestions are there at once. It is made when the first page has been looked at for a moment, and again when the pages' text or order have changed. That is told by the pages' fingerprints (`TextExportCacheService.fingerprints(of:)`), checked once the page turning has settled — it is a query, and there is no hurry: a suggestion made from an older text does no harm, because an edit only touches what is still there exactly as it was found (`TextManipulationService.remove(_:from:)`).
+//  The analysis is of the whole project, so turning a page needs no new one: its suggestions are there at once. It is made when the first page has been looked at for a moment, and again when the pages' text or order have changed. That is told by the pages' fingerprints (`TextExportCacheService.fingerprints(of:)`), checked once the page turning has settled. There is no hurry: a suggestion made from an older text can be on screen for a while, but it can't be applied. What another device has written is in the store only, so the store is asked, off the main actor (`storedFingerprints()`). The pages themselves are only looked up again (`Document.refetchWithPages()`) when something has changed: that takes the main actor 60 ms in a project of 3,000 pages, just when someone who turned the page begins to scroll or type.
+//
+//  **An option is only ever applied from an analysis of the pages as they are now.** That each piece is looked up again in the text (`TextManipulationService.remove(_:from:)`) isn't enough. A page number deleted by hand is still "found" in a list that has a line with the same number, and once a page was inserted in front, "THE SIEGE" at the top of page 6 is the chapter's title and no longer its running head. So `apply` checks the fingerprints, takes the pieces from the current analysis, and does nothing when the option isn't among its suggestions any more. Even a new analysis can take the figure in the list for the page's number, once the real one is gone. So a page that was edited since the option was offered only loses what was offered: what is still as far from its end of the page as it was then, on a page with as many lines that say the same (`SmartCleanupOption.asOffered(by:)`). Whoever calls it awaits `structure()` first, which makes that analysis if there is none.
 //
 //  Anything else on screen that needs the analysis of the open project can have the same one (`structure()`).
 //
 //  ## Where edits land
-//  The current page may be open in a live `PageTextController`. When it is, its edits go through the controller so they join the editor's undo stack. Every other page is edited model-side, reading from the export cache entry rather than the page's external storage. Batch edits load the cache once, mutate every entry in memory, and save it once.
+//  The current page may be open in a live `PageTextController`. When it is, its edits go through the controller so they join the editor's undo stack. Every other page is edited model-side. Such an edit loads the cache once, changes every entry in memory, and saves it once. It can take something from every page of the project, so it comes back as a `SmartCleanupChange`, which the caller registers for undo.
+//
+//  The text that is edited is the page's own, never the copy in the cache. The two are the same, except where an entry has no date to tell by (`PageCacheEntry.pageLastModified`): the old text would then be written over a newer one. The page is read anyway, for the undo.
 //
 
 import Foundation
 import Observation
+import SwiftData
 
 // MARK: - Suggestions
 
 /// Something Smart Cleanup can take out: a page number or a header, from one page or from all that have it.
 nonisolated struct SmartCleanupOption: Identifiable, Equatable, Sendable {
+    /// What is removed and from which pages, by their place in the project. Two analyses that give an option the same `id` mean the same by it.
     let id: String
     let label: String
     /// What undoing it is called.
@@ -32,7 +38,8 @@ nonisolated struct SmartCleanupOption: Identifiable, Equatable, Sendable {
     /// The suggestions for a page: its page numbers, then its headers — each from this page and from every page that has it — and last the page numbers of the whole project.
     ///
     /// A page number is called what the page says, not what it should say: "Remove page number (108)" has to be recognizable on a page 103 that was misread.
-    static func options(from structure: DocumentStructure, forPage pageNumber: Int) -> [SmartCleanupOption] {
+    /// - Parameter labels: what the project's pages are called on screen, for the options that name some.
+    static func options(from structure: DocumentStructure, forPage pageNumber: Int, labels: PageLabels) -> [SmartCleanupOption] {
         guard let page = structure[page: pageNumber] else { return [] }
         var options: [SmartCleanupOption] = []
 
@@ -71,9 +78,12 @@ nonisolated struct SmartCleanupOption: Identifiable, Equatable, Sendable {
             for number in structure.runningTexts[text].pages {
                 pieces[number] = structure[page: number]?.furniture.filter { $0.kind == .runningText(text) }
             }
+            let running = structure.runningTexts[text].text
+            // From the first to the last, as one stretch: a header of the left pages is on every other one, and all of them listed would say less.
+            let pages = labels.rangeDescription(ofPages: Array(first...last))
             options.append(SmartCleanupOption(
-                id: "headers-\(text)-\(first)-\(last)",
-                label: String(localized: "Remove \"\(structure.runningTexts[text].text)\" from pages \(first)–\(last)"),
+                id: "headers-\(text)-\(first)-\(last)-\(running)",
+                label: String(localized: "Remove \"\(running)\" from pages \(pages)", comment: "A Smart Cleanup suggestion. The placeholders are the header and the pages it runs on, e.g. Remove \"The Siege\" from pages 6–312"),
                 actionName: String(localized: "Remove Header"),
                 pieces: pieces
             ))
@@ -94,6 +104,21 @@ nonisolated struct SmartCleanupOption: Identifiable, Equatable, Sendable {
             ))
         }
         return options
+    }
+
+    /// This option, as the current analysis has it, without what `earlier` — the same option as it was offered — didn't have: on a page edited since, another line with the same words. `nil` when nothing is left.
+    ///
+    /// Typing in the body of a page leaves its header where it was, and its foot as far from the end as it was. That tells them from everything in between, but not from a line that has moved up into the place of a deleted one: the chapter's title under a header with the same words, the last figure in a list above the page's number. The page then has one such line fewer than it had.
+    func asOffered(by earlier: SmartCleanupOption) -> SmartCleanupOption? {
+        var kept: [Int: [PageFurniture]] = [:]
+        for (page, current) in pieces {
+            let offered = earlier.pieces[page] ?? []
+            let same = current.filter { piece in
+                offered.contains { $0.text == piece.text && $0.copies == piece.copies && ($0.isAtTop ? $0.range.location == piece.range.location : $0.lengthAfter == piece.lengthAfter) }
+            }
+            if !same.isEmpty { kept[page] = same }
+        }
+        return kept.isEmpty ? nil : SmartCleanupOption(id: id, label: label, actionName: actionName, pieces: kept)
     }
 
     /// A page number without its dashes, brackets and the word "Page".
@@ -125,6 +150,8 @@ final class SmartCleanupModel {
         var fingerprints: [Int: Date]
     }
     @ObservationIgnored private var analysis: Analysis?
+    /// Counts `forgetAnalysis()`, so that an analysis that was under way then isn't kept.
+    @ObservationIgnored private var analysisGeneration = 0
 
     /// How long a page has to stay on screen before anything is computed for it.
     private static let settlingDelay: Duration = .milliseconds(600)
@@ -144,22 +171,30 @@ final class SmartCleanupModel {
             isAnalyzing = false
             return
         }
-        options = analysis.map { SmartCleanupOption.options(from: $0.structure, forPage: pageNumber) } ?? []
+        options = analysis.map { options(from: $0.structure, forPage: pageNumber) } ?? []
         isAnalyzing = analysis == nil
-        analysisTask = Task {
+        // Weakly: an analysis nobody waits for ends with the project it is of.
+        analysisTask = Task { [weak self] in
             do {
                 try await Task.sleep(for: Self.settlingDelay)
             } catch {
                 return // Cancelled — the user navigated away
             }
-            await showOptions(forPage: pageNumber)
+            await self?.showOptions(forPage: pageNumber)
         }
     }
 
-    /// Analyzes again with no delay. Used after a cleanup action, so what was applied disappears.
-    func reanalyzeImmediately(forPage pageNumber: Int?, liveController: PageTextController? = nil) {
-        analysisTask?.cancel()
+    /// Lets go of the analysis and what was suggested from it, because the pages have been moved or rewritten. Without this, every page turn would bring the old suggestions back until the new analysis is done. Follow it with `scheduleAnalysis`.
+    func forgetAnalysis() {
+        analysisGeneration += 1
+        analysis = nil
         options = []
+    }
+
+    /// Analyzes again with no delay. Used after a cleanup action, so what was applied disappears.
+    private func reanalyzeImmediately(forPage pageNumber: Int?) {
+        analysisTask?.cancel()
+        forgetAnalysis()
 
         guard let pageNumber else {
             isAnalyzing = false
@@ -167,17 +202,27 @@ final class SmartCleanupModel {
         }
 
         isAnalyzing = true
-        analysisTask = Task {
-            // Flush pending editor edits so the cache reflects the latest text
-            liveController?.saveNow()
-            await showOptions(forPage: pageNumber)
+        analysisTask = Task { [weak self] in
+            await self?.showOptions(forPage: pageNumber)
         }
     }
 
+    private func options(from structure: DocumentStructure, forPage pageNumber: Int) -> [SmartCleanupOption] {
+        guard document.isLive else { return [] }
+        return SmartCleanupOption.options(from: structure, forPage: pageNumber, labels: document.pageLabels())
+    }
+
     private func showOptions(forPage pageNumber: Int) async {
+        guard !Task.isCancelled else { return }
         let structure = await structure()
         guard !Task.isCancelled else { return }
-        let current = structure.map { SmartCleanupOption.options(from: $0, forPage: pageNumber) } ?? []
+        // Nothing can be suggested yet; `ReviewView` asks again when the last page has been read.
+        guard structure != nil || !isCacheBehind else {
+            options = []
+            isAnalyzing = true
+            return
+        }
+        let current = structure.map { options(from: $0, forPage: pageNumber) } ?? []
         // The usual case is that nothing has changed. Left alone then, so the list doesn't blink.
         if options != current { options = current }
         isAnalyzing = false
@@ -187,93 +232,138 @@ final class SmartCleanupModel {
     func structure() async -> DocumentStructure? {
         if let structure = await currentStructure() { return structure }
 
-        // No cache that can be used: none yet (a project from before the cache existed), an older version of it, or one that no longer matches the pages (two devices edited the project; one cache blob survived the merge). Nothing else ever puts that right — the options that rebuild the cache can't be offered without one — so the pane said "No suggestions" for that project for good. Rebuilt here, once per open project, and not while an import is still writing pages.
-        guard !hasRebuiltCache, !Task.isCancelled, isLive, !ProjectImportPipeline.shared.isImporting(document) else { return nil }
-        hasRebuiltCache = true
+        // No cache that can be used: none yet (a project from before the cache existed), an older version of it, or one that no longer matches the pages (two devices edited the project; one cache blob survived the merge). Nothing else puts that right — the options that write the cache can't be offered without one — so the pane said "No suggestions" for that project for good. Rebuilt here, as often as it happens: another device can bring it about again at any time. Not while an import is still writing pages or several are being read again, and not while two pages have the same number (no fingerprints), when no cache can match.
+        guard !Task.isCancelled, document.existsInStore, !isCacheBehind, !ProjectImportPipeline.shared.isImporting(document) else { return nil }
+        // Again, after the wait: rebuilding reads the text of every page.
+        document.refetchWithPages()
+        let fingerprints = TextExportCacheService.fingerprints(of: document)
+        guard !fingerprints.isEmpty, fingerprints != unmatchedPages else { return nil }
         TextExportCacheService.rebuildCache(for: document)
-        return await currentStructure()
+        let structure = await currentStructure()
+        unmatchedPages = structure == nil ? fingerprints : nil
+        return structure
     }
 
-    /// The cache was rebuilt for this project during this session (see `structure()`). Once is enough: a cache that still doesn't match afterwards won't by being rebuilt again.
-    @ObservationIgnored private var hasRebuiltCache = false
+    /// Set while several pages are being read again. The cache is behind on purpose then, and written once after the last of them (`NavigationState.finishBatch`). Rebuilding it reads every page of the project, on the main actor, and would be wasted with the next page that is read.
+    @ObservationIgnored var isCacheBehind = false
 
-    private var isLive: Bool { document.modelContext != nil && !document.isDeleted }
+    /// The pages for which a rebuilt cache didn't match either. It won't by being rebuilt again until something about them has changed, and rebuilding reads every page.
+    @ObservationIgnored private var unmatchedPages: [Int: Date]?
+
+    /// The pages' fingerprints as the store has them, which can be ahead of what the page objects here say. `nil` when they can't be told: the project isn't saved yet, or two pages have the same number.
+    private func storedFingerprints() async -> [Int: Date]? {
+        guard document.isLive, let container = document.modelContext?.container, !document.persistentModelID.isTemporary else { return nil }
+        return await Self.storedFingerprints(ofProject: document.persistentModelID, in: container)
+    }
+
+    @concurrent
+    private static func storedFingerprints(ofProject id: PersistentIdentifier, in container: ModelContainer) async -> [Int: Date]? {
+        let context = ModelContext(container)
+        var descriptor = FetchDescriptor<Page>(predicate: #Predicate { $0.document?.persistentModelID == id })
+        descriptor.propertiesToFetch = [\.pageNumber, \.lastModified]
+        guard let pages = try? context.fetch(descriptor) else { return nil }
+        var result: [Int: Date] = [:]
+        for page in pages {
+            guard result.updateValue(page.lastModified, forKey: page.pageNumber) == nil else { return nil }
+        }
+        return result
+    }
 
     private func currentStructure() async -> DocumentStructure? {
-        guard isLive else { return nil }
+        // Nothing has changed, neither in the store nor here, where a change may not be saved yet. In this order: once the store has the pages that were analyzed, none of them was deleted elsewhere, and they can be read.
+        if let analysis, case let generation = analysisGeneration, await storedFingerprints() == analysis.fingerprints,
+           generation == analysisGeneration, document.existsInStore,
+           TextExportCacheService.fingerprints(of: document) == analysis.fingerprints {
+            return analysis.structure
+        }
+        guard document.existsInStore else { return nil }
+        document.refetchWithPages()
         // Collected here (cheap — stored columns only) so the freshness check can run alongside the decode off the main actor. Suggesting removals from a cache that diverged from the pages would delete text the user never sees.
         let fingerprints = TextExportCacheService.fingerprints(of: document)
         if let analysis, analysis.fingerprints == fingerprints { return analysis.structure }
+        let generation = analysisGeneration
         guard let cacheData = document.textExportCache,
               let structure = await DocumentStructure.analysis(ofCache: cacheData, fingerprints: fingerprints) else { return nil }
-        analysis = Analysis(structure: structure, fingerprints: fingerprints)
+        if generation == analysisGeneration {
+            analysis = Analysis(structure: structure, fingerprints: fingerprints)
+        }
         return structure
     }
 
     // MARK: Applying options
 
-    /// Applies a cleanup option and re-analyzes.
+    /// Applies a cleanup option and re-analyzes. **Await `structure()` first**: without an analysis of the pages as they are now, or when that one doesn't suggest `option` any more, nothing is edited and the suggestions are only worked out again (see the top of the file).
     ///
     /// - Parameters:
-    ///   - currentPageNumber: the page shown in the editor, if any.
-    ///   - liveController: the editor for that page. Edits to the current page alone go through it so they join its undo stack; pass `nil` (the compact layout) to edit model-side.
-    /// - Returns: `true` when the current page's stored text was rewritten *behind* the editor's back, meaning the host must reload it.
+    ///   - currentPageNumber: the page the option was offered for, which is the one shown in the editor.
+    ///   - liveController: the editor for that page. Edits to the current page alone go through it so they join its undo stack; pass `nil` to edit model-side.
+    /// - Returns: what was rewritten *behind* the editor's back: to be registered for undo, and when it covers the current page, the host must reload the editor. `nil` when the edit went through the editor, or there was none.
     @discardableResult
     func apply(
         _ option: SmartCleanupOption,
-        currentPageNumber: Int?,
+        currentPageNumber: Int,
         liveController: PageTextController?
-    ) -> Bool {
-        var currentPageNeedsReload = false
-        if let currentPageNumber, let liveController, option.pieces.count == 1, let pieces = option.pieces[currentPageNumber] {
-            liveController.removeFurniture(pieces, actionName: option.actionName)
-        } else {
-            currentPageNeedsReload = removeFromPages(option.pieces, currentPageNumber: currentPageNumber, liveController: liveController)
+    ) -> SmartCleanupChange? {
+        // What was typed and not saved yet is part of the pages as they are now.
+        liveController?.saveNow()
+        var change: SmartCleanupChange?
+        if let option = upToDate(option, forPage: currentPageNumber) {
+            if let liveController, option.pieces.count == 1, let pieces = option.pieces[currentPageNumber] {
+                liveController.removeFurniture(pieces, actionName: option.actionName)
+            } else {
+                change = removeFromPages(option)
+            }
         }
-
-        // A reloaded editor has no pending edits to flush
-        reanalyzeImmediately(
-            forPage: currentPageNumber,
-            liveController: currentPageNeedsReload ? nil : liveController
-        )
-        return currentPageNeedsReload
+        reanalyzeImmediately(forPage: currentPageNumber)
+        return change
     }
 
-    /// Edits pages model-side: loads the cache once (no page's external storage), changes every entry in memory, writes each page's text, and saves the cache once.
-    /// - Returns: whether the page currently in the editor was among those modified.
-    private func removeFromPages(
-        _ pieces: [Int: [PageFurniture]],
-        currentPageNumber: Int?,
-        liveController: PageTextController?
-    ) -> Bool {
-        liveController?.saveNow()
+    /// `option` as an analysis of the pages as they are now has it. `nil` when there is no such analysis, the option isn't in it, or nothing is left of what it offered.
+    private func upToDate(_ option: SmartCleanupOption, forPage pageNumber: Int) -> SmartCleanupOption? {
+        guard let analysis, document.existsInStore else { return nil }
+        document.refetchWithPages()
+        let fingerprints = TextExportCacheService.fingerprints(of: document)
+        // None when two pages have the same number: a piece's page number then doesn't say which page it is on.
+        guard !fingerprints.isEmpty, fingerprints == analysis.fingerprints else { return nil }
+        return options(from: analysis.structure, forPage: pageNumber).first { $0.id == option.id }?.asOffered(by: option)
+    }
 
-        guard var cache = TextExportCacheService.loadFreshCache(from: document, rebuildIfStale: true) else { return false }
+    /// Edits pages model-side: changes each page's text and its cache entry in memory, and writes the cache and the store once.
+    /// - Returns: the pages' texts before and after, or `nil` when nothing was changed.
+    private func removeFromPages(_ option: SmartCleanupOption) -> SmartCleanupChange? {
+        // Only with a cache that matches: it is what the pages were analyzed from, and it knows a page by its number, as `option` does. One that doesn't match (another device's came in just now) is rebuilt by the analysis that follows.
+        guard var cache = TextExportCacheService.loadFreshCache(from: document) else { return nil }
         let pages = Dictionary(document.unwrappedPages.map { ($0.pageNumber, $0) }, uniquingKeysWith: { first, _ in first })
-        var modifiedPages: Set<Int> = []
+        var changed: [(page: Page, before: SmartCleanupChange.StoredText, after: SmartCleanupChange.StoredText)] = []
 
         for index in cache.pages.indices {
-            let pageNumber = cache.pages[index].pageNumber
-            guard let furniture = pieces[pageNumber], let page = pages[pageNumber],
-                  let decoded = cache.pages[index].decodedText() else { continue }
+            let entry = cache.pages[index]
+            guard let furniture = option.pieces[entry.pageNumber], let page = pages[entry.pageNumber] else { continue }
 
-            let working = NSMutableAttributedString(attributedString: decoded)
+            let text = page.attributedText
+            let working = NSMutableAttributedString(attributedString: text)
             TextManipulationService.remove(furniture, from: working)
-            guard working.length != decoded.length else { continue }
+            guard working.length != text.length else { continue }
 
+            let before = SmartCleanupChange.StoredText(of: page)
             let cleaned = NSAttributedString(attributedString: working)
             page.attributedText = cleaned
+            changed.append((page, before, SmartCleanupChange.StoredText(of: page)))
             cache.pages[index] = PageCacheEntry(
-                pageNumber: pageNumber,
-                fileName: cache.pages[index].fileName,
+                pageNumber: entry.pageNumber,
+                fileName: entry.fileName,
                 attributedText: cleaned,
+                encoded: page.richTextData,
                 pageLastModified: page.lastModified
             )
-            modifiedPages.insert(pageNumber)
         }
 
-        guard !modifiedPages.isEmpty else { return false }
+        guard !changed.isEmpty else { return nil }
         TextExportCacheService.saveCache(cache, to: document)
-        return currentPageNumber.map(modifiedPages.contains) ?? false
+        document.modelContext?.saveOrReport()
+        // Identities last: a page that had never been saved has its lasting one only now.
+        return SmartCleanupChange(actionName: option.actionName, pages: changed.map {
+            SmartCleanupChange.PageChange(pageID: $0.page.persistentModelID, before: $0.before, after: $0.after)
+        })
     }
 }

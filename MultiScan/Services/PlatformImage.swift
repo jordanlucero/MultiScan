@@ -5,88 +5,43 @@
 //  Cross-platform image decoding and encoding on CGImage/ImageIO — the one place that knows about EXIF orientation, HEIC/JPEG encoding, and thumbnail generation.
 //  `nonisolated`: called from the main actor (thumbnails), `@concurrent` work (OCR, PDF rendering, the viewer decode), and `ProjectStore`.
 //
+//  ## A stored picture becomes a bitmap in one place
+//  `decoded(_:maximumPixels:…)` decodes every page picture, for the viewer and for the recognizers. It is `CGImageSourceCreateThumbnailAtIndex` at the picture's full size, not `CGImageSourceCreateImageAtIndex`, because that one:
+//  - **is finished when it returns.** The other gives an image that is decoded when it is first drawn — on the main actor, for the viewer — and again for every reader: a color TIFF of an A4 page at 600 dpi, LZW-compressed, took Vision 7 s instead of 0.7, and 5 s to draw once it was rotated. Asking for the pixels at once (`kCGImageSourceShouldCacheImmediately`) didn't change that for `CreateImageAtIndex`.
+//  - **can be told how large.** Pictures of any size may be imported, and are stored as they came. What is bounded is the bitmap (`displayPixels`, `recognitionPixels`), and asked for smaller, a 200-megapixel photo never takes up its full size in memory either (HEIC: 0.35 GB instead of 1.6).
+//  - keeps what the other keeps — the color space, 16 bits, HDR — and can turn the picture upright on the way.
+//  Everything measured on a bitmap is a fraction of it (0…1), so a smaller one changes nothing about where things are.
+//
+//  ## And is rendered in one place
+//  `rendered(_:from:like:)` ends every Core Image chain, `PictureWarp`'s too.
+//
 
 import SwiftUI
 import SwiftData
 import CoreGraphics
 import CoreImage
+import CoreVideo
 import ImageIO
+import VideoToolbox
 import UniformTypeIdentifiers
 
 nonisolated enum PlatformImage {
 
-    // MARK: - SwiftUI Image (thumbnails)
+    // MARK: - The user's rotation
 
-    /// Create SwiftUI Image from raw image Data
-    /// - Parameters:
-    ///   - data: Image data in any system-supported format
-    ///   - userRotation: User-applied rotation in degrees (0, 90, 180, 270). Default is 0.
-    /// - Returns: A SwiftUI Image, or nil if the data couldn't be decoded
-    static func from(data: Data, userRotation: Int = 0) -> Image? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-            return nil
-        }
-
-        // Read EXIF orientation and combine with user rotation
-        let exifOrientation = exifOrientation(from: source)
-        let finalOrientation = combinedOrientation(exif: exifOrientation, userRotation: userRotation)
-        return Image(decorative: cgImage, scale: 1.0, orientation: finalOrientation)
+    /// A page's user rotation (degrees clockwise) as the orientation SwiftUI draws its thumbnail in. Thumbnails are stored upright, so there is no EXIF orientation to add.
+    static func imageOrientation(rotation: Int) -> Image.Orientation {
+        [.up, .right, .down, .left][quarterTurns(rotation)]
     }
 
-    // MARK: - Orientation
-
-    /// Combine EXIF orientation with user-applied rotation
-    /// - Parameters:
-    ///   - exif: The EXIF orientation from the image metadata
-    ///   - userRotation: User rotation in degrees (0, 90, 180, 270)
-    /// - Returns: The combined orientation
-    static func combinedOrientation(exif: Image.Orientation, userRotation: Int) -> Image.Orientation {
-        // Normalize rotation to 0, 1, 2, or 3 (representing 0°, 90°, 180°, 270°)
-        let rotationSteps = ((userRotation % 360) + 360) % 360 / 90
-
-        guard rotationSteps > 0 else { return exif }
-
-        // Non-mirrored orientations rotate clockwise
-        // Mirrored orientations rotate counter-clockwise (due to horizontal flip)
-        let nonMirroredSequence: [Image.Orientation] = [.up, .right, .down, .left]
-        let mirroredSequence: [Image.Orientation] = [.upMirrored, .leftMirrored, .downMirrored, .rightMirrored]
-
-        let (sequence, currentIndex): ([Image.Orientation], Int) = switch exif {
-        case .up: (nonMirroredSequence, 0)
-        case .right: (nonMirroredSequence, 1)
-        case .down: (nonMirroredSequence, 2)
-        case .left: (nonMirroredSequence, 3)
-        case .upMirrored: (mirroredSequence, 0)
-        case .leftMirrored: (mirroredSequence, 1)
-        case .downMirrored: (mirroredSequence, 2)
-        case .rightMirrored: (mirroredSequence, 3)
-        }
-
-        let newIndex = (currentIndex + rotationSteps) % 4
-        return sequence[newIndex]
+    /// The same for a bitmap that is already upright.
+    private static func orientation(rotation: Int) -> CGImagePropertyOrientation {
+        [.up, .right, .down, .left][quarterTurns(rotation)]
     }
 
-    /// Read EXIF orientation from image source and convert to SwiftUI Image.Orientation
-    private static func exifOrientation(from source: CGImageSource) -> Image.Orientation {
-        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let exifOrientation = properties[kCGImagePropertyOrientation] as? UInt32 else {
-            return .up
-        }
-
-        // EXIF orientation values map to SwiftUI Image.Orientation
-        // https://developer.apple.com/documentation/imageio/kcgimagepropertyorientation
-        switch exifOrientation {
-        case 1: return .up
-        case 2: return .upMirrored
-        case 3: return .down
-        case 4: return .downMirrored
-        case 5: return .leftMirrored
-        case 6: return .right
-        case 7: return .rightMirrored
-        case 8: return .left
-        default: return .up
-        }
+    /// 0…3, whatever multiple of 90 `degrees` is.
+    private static func quarterTurns(_ degrees: Int) -> Int {
+        ((degrees % 360) + 360) % 360 / 90
     }
 
     // MARK: - Capture date
@@ -136,35 +91,128 @@ nonisolated enum PlatformImage {
         return date.addingTimeInterval(fraction)
     }
 
-    /// Convert SwiftUI Image.Orientation to CGImagePropertyOrientation
-    private static func cgImagePropertyOrientation(from orientation: Image.Orientation) -> CGImagePropertyOrientation {
-        switch orientation {
-        case .up: .up
-        case .upMirrored: .upMirrored
-        case .down: .down
-        case .downMirrored: .downMirrored
-        case .left: .left
-        case .leftMirrored: .leftMirrored
-        case .right: .right
-        case .rightMirrored: .rightMirrored
+    // MARK: - Decoding
+
+    /// The largest bitmap a picture is decoded to for being shown, in pixels. Not a limit on what can be imported, and never a reason to refuse a picture: one with more pixels than this is shown scaled down.
+    ///
+    /// From the memory of the device, so that a larger one shows more. Showing a picture takes 13 to 25 bytes for each of its pixels at the worst moment (the decoder's copies and the rendered one; the most for HDR and for 16 bits per component), and a quarter of the memory is about half of what iOS lets an app use before ending it. That makes 53 megapixels with 4 GB — everything an iPhone's camera takes — and an A4 page at 1200 dpi whole with 12.
+    ///
+    /// Not from the memory free at the moment (`os_proc_available_memory`): the same page has to come out at the same size each time, because the viewer puts an adjusted picture in the place of the one before.
+    static let displayPixels = Int(ProcessInfo.processInfo.physicalMemory / 4 / 20)
+
+    /// The largest bitmap the recognizers are given, in pixels: an A4 page at about 650 dpi. Vision reads at a fixed working resolution and gains nothing from more. A number of pixels and not a longest side, which would leave a long, narrow scan too few across.
+    static let recognitionPixels = min(40_000_000, displayPixels)
+
+    /// A stored picture as a bitmap (`decoded`).
+    struct DecodedPicture {
+        let image: CGImage
+        /// What is still to be applied to `image`: `.up` when it was turned while decoding.
+        let orientation: CGImagePropertyOrientation
+        /// Whether the decoder made the bitmap on a surface, which an image view shows without another copy (see `rendered`). HEIC is, and so is anything HDR.
+        let isOnSurface: Bool
+    }
+
+    /// `data` decoded, at full size or — with more pixels than `maximumPixels` — scaled down to that. See the file comment. Blocking, and up to a second of work for the largest scans: not for the main actor.
+    /// - Parameters:
+    ///   - decodingHDR: HDR as HDR; otherwise it comes out tone-mapped.
+    ///   - turnedUpright: Have the decoder apply the EXIF orientation. It costs nothing there, but an HDR picture turned by it loses what says how to tone-map it (its highlights then clip where it is shown in standard range), so the viewer's path turns the picture itself.
+    static func decoded(
+        _ data: Data,
+        maximumPixels: Int,
+        decodingHDR: Bool = false,
+        turnedUpright: Bool = true
+    ) -> DecodedPicture? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Double,
+              let height = properties[kCGImagePropertyPixelHeight] as? Double,
+              width >= 1, height >= 1 else { return nil }
+        let scale = min(1, (Double(maximumPixels) / (width * height)).squareRoot())
+        var options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: turnedUpright,
+            kCGImageSourceShouldCacheImmediately: true,
+            // Always given: left out, the longest side is held to 10,000 pixels. A picture is never enlarged to it.
+            kCGImageSourceThumbnailMaxPixelSize: max(1, Int((max(width, height) * scale).rounded(.down)))
+        ]
+        var image: CGImage?
+        if decodingHDR {
+            // SDR sources decode normally under this request. Without it is the fallback for any decoder that rejects it.
+            options[kCGImageSourceDecodeRequest] = kCGImageSourceDecodeToHDR
+            image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+            options[kCGImageSourceDecodeRequest] = nil
         }
+        guard let image = image ?? CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        let orientation = (properties[kCGImagePropertyOrientation] as? UInt32).flatMap(CGImagePropertyOrientation.init(rawValue:))
+        let type = (CGImageSourceGetType(source) as String?).flatMap { UTType($0) }
+        return DecodedPicture(
+            image: image,
+            orientation: turnedUpright ? .up : orientation ?? .up,
+            isOnSurface: type?.conforms(to: .heif) == true || type?.conforms(to: .heic) == true || image.contentHeadroom > 1
+        )
+    }
+
+    /// The bitmap the recognizers read for a page: standard dynamic range, EXIF-upright, cut to the page's region of the scan, and turned by the user's rotation — i.e. the page as displayed, minus the display adjustments.
+    static func recognitionImage(from source: PageImageSource, userRotation: Int) -> CGImage? {
+        guard var image = decoded(source.data, maximumPixels: recognitionPixels)?.image else { return nil }
+        if let crop = source.crop, let region = cropped(image, to: crop) {
+            image = region
+        }
+        return rotated(image, clockwise: userRotation) ?? image
+    }
+
+    // MARK: - Rendering
+
+    /// Shared CIContext for image processing (thread-safe, reusable).
+    private static let ciContext = CIContext()
+
+    /// Renders the part `region` of `image`, which was made from `source`, to a bitmap that is finished when this returns.
+    ///
+    /// - **Color**: the source's own space and depth where a bitmap can have them, so that a Display P3 picture keeps its colors and an HDR one its headroom (half floats). Anything that isn't RGB — grayscale, CMYK, a palette — becomes sRGB: Core Image renders nothing at all when a pixel format and a color space don't go together, which made "No Image" of every 16-bit grayscale scan that was rotated.
+    /// - **Backed by a surface**: what an image view shows without another copy. From an ordinary bitmap that copy is made on the main actor, at the moment the picture is put up: 95 ms for 48 megapixels, 650 ms for a 16-bit A3 scan, against none (measured with an `NSImageView`). A picture larger than a surface can be gets the ordinary bitmap.
+    static func rendered(_ image: CIImage, from region: CGRect, like source: CGImage) -> CGImage? {
+        let region = region.integral
+        guard region.width >= 1, region.height >= 1, !region.isInfinite else { return nil }
+        let isDeep = source.bitsPerComponent > 8
+        guard let sRGB = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        let colorSpace = source.colorSpace.flatMap { $0.model == .rgb && $0.supportsOutput ? $0 : nil } ?? sRGB
+
+        if let onSurface = renderedOnSurface(image, from: region, isDeep: isDeep, colorSpace: colorSpace) { return onSurface }
+        return ciContext.createCGImage(image, from: region, format: isDeep ? .RGBAh : .RGBA8, colorSpace: colorSpace, deferred: false)
+    }
+
+    /// `nil` when there can be no surface of that size, or the rendering failed.
+    private static func renderedOnSurface(_ image: CIImage, from region: CGRect, isDeep: Bool, colorSpace: CGColorSpace) -> CGImage? {
+        guard max(region.width, region.height) <= 16_384 else { return nil }
+        var buffer: CVPixelBuffer?
+        CVPixelBufferCreate(
+            nil, Int(region.width), Int(region.height),
+            isDeep ? kCVPixelFormatType_64RGBAHalf : kCVPixelFormatType_32BGRA,
+            [kCVPixelBufferIOSurfacePropertiesKey: [:], kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary,
+            &buffer
+        )
+        guard let buffer else { return nil }
+        CVBufferSetAttachment(buffer, kCVImageBufferCGColorSpaceKey, colorSpace, .shouldPropagate)
+        let destination = CIRenderDestination(pixelBuffer: buffer)
+        destination.colorSpace = colorSpace
+        // As a task, and not `render(_:to:)`: that one doesn't say whether it worked, and an empty page would be shown for the picture.
+        guard let task = try? ciContext.startTask(toRender: image, from: region, to: destination, at: .zero),
+              (try? task.waitUntilCompleted()) != nil else { return nil }
+        var result: CGImage?
+        VTCreateCGImageFromCVPixelBuffer(buffer, options: nil, imageOut: &result)
+        return result
     }
 
     // MARK: - Processed CGImage for Platform Views
 
-    /// Shared CIContext for image processing (thread-safe, reusable). `PictureWarp` renders with it too.
-    static let ciContext = CIContext()
-
-    /// Create a processed CGImage with rotation and optional adjustments baked in.
-    /// Unlike `from(data:userRotation:)` which returns a SwiftUI Image with orientation metadata,
-    /// this produces a correctly-oriented CGImage suitable for UIImageView / NSImageView.
+    /// A page's picture as it is displayed — upright, cut to the page's part of the scan, turned by the user's rotation, adjusted — ready for UIImageView / NSImageView, with nothing left to do when it is drawn. Off the main actor (`PageImageDecoder` for the viewer).
     /// - Parameters:
     ///   - data: Image data in any system-supported format
+    ///   - crop: The region of the EXIF-upright image to show (normalized 0…1, upper-left origin), applied *before* `userRotation` — a page Smart Separate split off a two-page scan shows only its half (`Page.imageCrop`). `nil` shows the whole image.
     ///   - userRotation: User-applied rotation in degrees (0, 90, 180, 270)
     ///   - increaseContrast: Whether to apply contrast boost (matches SwiftUI .contrast(1.3))
     ///   - increaseBlackPoint: Whether to apply brightness reduction (matches SwiftUI .brightness(-0.1))
-    /// - Returns: A correctly-oriented, optionally adjusted CGImage, or nil if decoding fails
-    ///   - crop: The region of the EXIF-upright image to show (normalized 0…1, upper-left origin), applied *before* `userRotation` — a page Smart Separate split off a two-page scan shows only its half (`Page.imageCrop`). `nil` shows the whole image.
+    /// - Returns: The picture, or nil if decoding fails. Whether HDR actually *displays* is controlled at the view layer via preferredImageDynamicRange (see ZoomableImageView).
     static func processedCGImage(
         from data: Data,
         crop: CGRect? = nil,
@@ -172,72 +220,51 @@ nonisolated enum PlatformImage {
         increaseContrast: Bool = false,
         increaseBlackPoint: Bool = false
     ) -> CGImage? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
-            return nil
-        }
+        // What the decoder and Core Image leave behind is as large as the picture: let go of it here, not when the thread's next event comes round.
+        autoreleasepool {
+            guard let picture = decoded(data, maximumPixels: displayPixels, decodingHDR: true, turnedUpright: false) else { return nil }
+            let rotation = orientation(rotation: userRotation)
 
-        // Decode HDR content when present. SDR sources decode normally under this request, and the nil-options decode is a fallback for any decoder that rejects it.
-        // Whether HDR actually *displays* is controlled at the view layer via preferredImageDynamicRange (see ZoomableImageView).
-        let hdrOptions = [kCGImageSourceDecodeRequest: kCGImageSourceDecodeToHDR] as CFDictionary
-        guard let rawCGImage = CGImageSourceCreateImageAtIndex(source, 0, hdrOptions)
-                ?? CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-            return nil
-        }
-
-        // Get combined orientation (EXIF + user rotation)
-        let exif = exifOrientation(from: source)
-        let finalOrientation = combinedOrientation(exif: exif, userRotation: userRotation)
-
-        // Fast path: no crop, no rotation needed, and no adjustments
-        if crop == nil && finalOrientation == .up && !increaseContrast && !increaseBlackPoint {
-            return rawCGImage
-        }
-
-        // Build CIImage pipeline: orientation (→ crop → user rotation) → optional adjustments → render
-        var ciImage = CIImage(cgImage: rawCGImage)
-
-        if let crop {
-            // The crop is defined on the EXIF-upright image, so the two rotations can't be merged here: upright first, cut, then the user's rotation.
-            ciImage = Self.normalizedToOrigin(ciImage.oriented(cgImagePropertyOrientation(from: exif)))
-            let extent = ciImage.extent
-            // Core Image's origin is lower-left; the stored crop's is upper-left.
-            let region = CGRect(
-                x: crop.minX * extent.width,
-                y: (1 - crop.maxY) * extent.height,
-                width: crop.width * extent.width,
-                height: crop.height * extent.height
-            ).integral.intersection(extent)
-            if region.width >= 1, region.height >= 1 {
-                ciImage = Self.normalizedToOrigin(ciImage.cropped(to: region))
+            // Shown as it is, and ready to be: rendering it again would only double the memory. This is a page of a PDF, and most photos.
+            if picture.isOnSurface, picture.orientation == .up, crop == nil, rotation == .up, !increaseContrast, !increaseBlackPoint {
+                return picture.image
             }
-            let rotation = combinedOrientation(exif: .up, userRotation: userRotation)
+
+            // Upright, then the crop, then the user's rotation, then the adjustments. In that order whatever is asked for: the crop is defined on the upright picture, and the user turns what they see — a picture stored mirrored turns the wrong way when the two rotations are added up first.
+            var ciImage = CIImage(cgImage: picture.image).oriented(picture.orientation)
+            if let crop {
+                let extent = ciImage.extent
+                // Core Image's origin is lower-left; the stored crop's is upper-left.
+                let region = CGRect(
+                    x: crop.minX * extent.width,
+                    y: (1 - crop.maxY) * extent.height,
+                    width: crop.width * extent.width,
+                    height: crop.height * extent.height
+                ).offsetBy(dx: extent.minX, dy: extent.minY).integral.intersection(extent)
+                if region.width >= 1, region.height >= 1 {
+                    ciImage = ciImage.cropped(to: region)
+                }
+            }
             if rotation != .up {
-                ciImage = Self.normalizedToOrigin(ciImage.oriented(cgImagePropertyOrientation(from: rotation)))
+                ciImage = ciImage.oriented(rotation)
             }
-        } else if finalOrientation != .up {
-            ciImage = ciImage.oriented(cgImagePropertyOrientation(from: finalOrientation))
-        }
 
-        if increaseContrast || increaseBlackPoint {
-            if let filter = CIFilter(name: "CIColorControls") {
-                filter.setValue(ciImage, forKey: kCIInputImageKey)
-                if increaseContrast {
-                    filter.setValue(1.3, forKey: kCIInputContrastKey)
-                }
-                if increaseBlackPoint {
-                    filter.setValue(-0.1, forKey: kCIInputBrightnessKey)
-                }
-                if let output = filter.outputImage {
-                    ciImage = output
+            if increaseContrast || increaseBlackPoint {
+                if let filter = CIFilter(name: "CIColorControls") {
+                    filter.setValue(ciImage, forKey: kCIInputImageKey)
+                    if increaseContrast {
+                        filter.setValue(1.3, forKey: kCIInputContrastKey)
+                    }
+                    if increaseBlackPoint {
+                        filter.setValue(-0.1, forKey: kCIInputBrightnessKey)
+                    }
+                    if let output = filter.outputImage {
+                        ciImage = output
+                    }
                 }
             }
+            return rendered(ciImage, from: ciImage.extent, like: picture.image)
         }
-
-        // More than 8 bits per component means the source decoded to HDR — render half-float into the source color space so the headroom survives the filter chain.
-        if rawCGImage.bitsPerComponent > 8, let colorSpace = rawCGImage.colorSpace {
-            return ciContext.createCGImage(ciImage, from: ciImage.extent, format: .RGBAh, colorSpace: colorSpace)
-        }
-        return ciContext.createCGImage(ciImage, from: ciImage.extent)
     }
 
     /// Convenience for a page's image source (bytes + crop).
@@ -254,13 +281,6 @@ nonisolated enum PlatformImage {
             increaseContrast: increaseContrast,
             increaseBlackPoint: increaseBlackPoint
         )
-    }
-
-    /// Moves a CIImage's extent to the origin, so a following crop/orientation works in plain 0…width coordinates.
-    private static func normalizedToOrigin(_ image: CIImage) -> CIImage {
-        let origin = image.extent.origin
-        guard origin != .zero else { return image }
-        return image.transformed(by: CGAffineTransform(translationX: -origin.x, y: -origin.y))
     }
 
     // MARK: - Geometry on decoded images
@@ -280,8 +300,7 @@ nonisolated enum PlatformImage {
 
     /// `image` turned clockwise by a page's user rotation (0, 90, 180, 270).
     static func rotated(_ image: CGImage, clockwise degrees: Int) -> CGImage? {
-        let orientation = combinedOrientation(exif: .up, userRotation: degrees)
-        return oriented(image, cgImagePropertyOrientation(from: orientation))
+        oriented(image, orientation(rotation: degrees))
     }
 
     /// A copy of `image` with page regions marked on it, for showing where a scan was separated: everything outside `highlighted` is dimmed, and every region is outlined (the highlighted one in `accent`, the rest in white). Regions are normalized (0…1, upper-left origin) on `image` as given. An 8-bit sRGB rendering — a reference picture, not the viewer's image pipeline.
@@ -330,31 +349,14 @@ nonisolated enum PlatformImage {
         return context.makeImage()
     }
 
-    /// The decoded bitmap and its EXIF orientation, as the recognizers want them (they apply the orientation themselves).
-    static func decodedImage(from data: Data) -> (image: CGImage, orientation: CGImagePropertyOrientation)? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
-        return (image, cgImagePropertyOrientation(from: exifOrientation(from: source)))
-    }
-
-    /// The bitmap the recognizers read for a page: standard dynamic range, EXIF-upright, cut to the page's region of the scan, and turned by the user's rotation — i.e. the page as displayed, minus the display adjustments.
-    static func recognitionImage(from source: PageImageSource, userRotation: Int) -> CGImage? {
-        guard let decoded = decodedImage(from: source.data),
-              var image = oriented(decoded.image, decoded.orientation) else { return nil }
-        if let crop = source.crop, let region = cropped(image, to: crop) {
-            image = region
-        }
-        return rotated(image, clockwise: userRotation) ?? image
-    }
-
     // MARK: - Orientation baking
 
     /// Returns `image` with `orientation` applied to its pixels (so the result is `.up`). Returns the input unchanged for `.up`.
-    /// Used by Smart Separate (crops must be taken in upright space) and when handing pages to transformer OCR engines.
+    /// Used by Smart Separate (crops must be taken in upright space).
     static func oriented(_ image: CGImage, _ orientation: CGImagePropertyOrientation) -> CGImage? {
         guard orientation != .up else { return image }
         let ciImage = CIImage(cgImage: image).oriented(orientation)
-        return ciContext.createCGImage(ciImage, from: ciImage.extent)
+        return rendered(ciImage, from: ciImage.extent, like: image)
     }
 
     // MARK: - Encoding
@@ -372,24 +374,23 @@ nonisolated enum PlatformImage {
 
     /// Re-encodes image data as HEIC ("Optimize images on import" / "Optimize Images…"). Returns nil if the data can't be decoded or encoded.
     ///
-    /// Re-encodes **from the image source**, not from a decoded bitmap, so the image's metadata comes along — above all its EXIF orientation. Encoding the bare `CGImage` drops the tag while leaving the pixels as stored, which turned every optimized phone photo sideways (and would misplace the crops of separated pages, which are defined on the upright image).
+    /// Re-encodes **from the image source**, not from a decoded bitmap, so the image's metadata comes along — above all its EXIF orientation. Encoding the bare `CGImage` drops the tag while leaving the pixels as stored, which turned every optimized phone photo sideways (and would misplace the crops of separated pages, which are defined on the upright image). The HDR gain map of an iPhone photo comes along only when asked for (`kCGImageDestinationPreserveGainMap`, off by default).
     static func heicReencoding(_ data: Data, quality: CGFloat = 0.8) -> Data? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil), CGImageSourceGetCount(source) > 0 else {
+        // A TIFF with several pages stays as it is: only its first page would be in the result.
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil), CGImageSourceGetCount(source) > 0,
+              !MultiPageTIFF.hasSeveralPages(source) else {
             return nil
         }
         let output = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(output, UTType.heic.identifier as CFString, 1, nil) else {
             return nil
         }
-        CGImageDestinationAddImageFromSource(destination, source, 0, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+        CGImageDestinationAddImageFromSource(destination, source, 0, [
+            kCGImageDestinationLossyCompressionQuality: quality,
+            kCGImageDestinationPreserveGainMap: true
+        ] as CFDictionary)
         guard CGImageDestinationFinalize(destination) else { return nil }
         return output as Data
-    }
-
-    /// `heicReencoding(_:quality:)` on the cooperative pool, for main-actor callers.
-    @concurrent
-    static func heicReencodingInBackground(_ data: Data, quality: CGFloat = 0.8) async -> Data? {
-        heicReencoding(data, quality: quality)
     }
 
     // MARK: - Thumbnails

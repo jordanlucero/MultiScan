@@ -37,7 +37,7 @@ struct DeleteProjectIntent: DeleteIntent {
         let names = entities.map(\.displayTitle).joined(separator: ", ")
         try await requestConfirmation(
             actionName: .do,
-            dialog: IntentDialog("Delete \(entities.count) projects (\(names))? This cannot be undone.")
+            dialog: IntentDialog("Delete \(entities.count) projects (\(names))? This can’t be undone.")
         )
         let deleted = try await ProjectMaintenance.deleteProjects(
             uuids: entities.map(\.id),

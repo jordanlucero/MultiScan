@@ -83,7 +83,7 @@ struct PageSeparationTests {
         let image = Fixtures.scanImage(width: 800, height: 400, columns: [(0.1, 0.8, "PHOTO")])
         let data = Fixtures.jpegData(image, exifOrientation: 6)
         let optimized = try #require(PlatformImage.heicReencoding(data))
-        let decoded = try #require(PlatformImage.decodedImage(from: optimized))
+        let decoded = try #require(PlatformImage.decoded(optimized, maximumPixels: 1_000_000, turnedUpright: false))
         // The pixels are stored as before and the tag still says how to turn them; dropping it showed optimized phone photos sideways.
         #expect(decoded.orientation == .right)
         #expect(decoded.image.width == 800 && decoded.image.height == 400)
@@ -139,9 +139,16 @@ struct PageSeparationTests {
         page.imageCrop = nil
         #expect(page.cropWidth == 1 && page.cropX == 0)
 
-        // Stored once, counted once.
+        // Stored once, counted once, however many pages show it.
+        let facing = Page(pageNumber: 2, text: "", imageData: nil)
+        facing.document = document
+        document.pages?.append(facing)
+        facing.sharedScan = scan
         document.recalculateStorageSize()
-        #expect(document.cachedStorageBytes >= Int64(bytes.count))
+        let withScan = document.cachedStorageBytes
+        scan.imageData = nil
+        document.recalculateStorageSize()
+        #expect(withScan - document.cachedStorageBytes == Int64(bytes.count))
     }
 
     // MARK: Separate → rejoin (real pipeline)
@@ -161,7 +168,7 @@ struct PageSeparationTests {
         context.insert(capture)
         page.captures?.append(capture)
 
-        let candidate = try #require(await PageSeparationService.candidate(for: page))
+        let candidate = try #require(try await PageSeparationService.candidate(for: page))
         #expect(candidate.first.maxX <= candidate.second.minX + 0.0001)
 
         document.recalculateStorageSize()
@@ -208,10 +215,10 @@ struct PageSeparationTests {
         #expect(cache.pages[0].fileName == "scan.jpg (1 of 2)")
 
         // A separated page can't be separated again.
-        #expect(await PageSeparationService.candidate(for: page) == nil)
+        #expect(try await PageSeparationService.candidate(for: page) == nil)
 
         // — Rejoin —
-        let state = NavigationState(settings: NavigationSettings(defaults: Fixtures.defaults("separation-\(UUID().uuidString)")))
+        let state = NavigationState(settings: NavigationSettings(defaults: Fixtures.defaults("separation")))
         state.setupNavigation(for: document)
         state.goToPage(pageNumber: 2)
         // An edit by hand, as the editor makes it: added to the text, whose reference to the illustration stays.
@@ -302,7 +309,7 @@ struct PageSeparationTests {
         let document = Fixtures.makeScannedProject(imageData: Fixtures.jpegData(image), text: "stale", in: context)
         let page = Fixtures.sortedPages(of: document)[0]
 
-        #expect(await PageSeparationService.candidate(for: page) == nil)
+        #expect(try await PageSeparationService.candidate(for: page) == nil)
         let manual = try #require(PageSeparationService.middleSplit(for: page))
         #expect(manual.first.maxX == 0.5 && manual.second.minX == 0.5)
 
@@ -323,6 +330,204 @@ struct PageSeparationTests {
         #expect(page.plainText.contains("ONLYPAGE") && page.ocrEngine == "vision")
     }
 
+    /// The stored text can't be read, and the plain copy beside it is all that is left of what was typed.
+    @Test func undoingAReadingBringsBackTextOfWhichOnlyThePlainCopyIsLeft() async throws {
+        let context = container.mainContext
+        let page = try #require(Fixtures.makeProject(texts: ["placeholder"], in: context).unwrappedPages.first)
+        page.richTextData = Data([1, 2, 3])
+        page.plainText = "corrected by hand"
+        page.visionTranscript = "as read"
+        let capture = PageCapture(page: page, imageData: Data([1]), thumbnailData: nil, normalizedRect: .zero, pixelSize: .zero)
+        context.insert(capture)
+        page.captures?.append(capture)
+        try context.save()
+
+        let replaced = try await PageRecognitionService.restoreVisionText(page)
+        try #require(page.plainText.contains("as read"))
+        PageRecognitionService.restore(replaced, to: page)
+        #expect(page.plainText.trimmingCharacters(in: .whitespacesAndNewlines) == "corrected by hand")
+        #expect(InlineAttachments.captureIDs(in: page.attributedText) == [try #require(capture.uuid)])
+    }
+
+    /// Cancels the task it is asked from, once Vision has read the page: the reading itself still finishes.
+    private struct CancellingTranscriber: PageTranscribing {
+        var modelName: String { "cancelling" }
+        var skipsPagesWithoutVisionText: Bool {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return true
+        }
+        func transcribe(_ image: CGImage, prompt: String, layout: VisionDocumentLayout?) async throws -> String { "" }
+    }
+
+    @Test(.timeLimit(.minutes(10)))
+    func aReadingThatWasStoppedDoesNotReplaceTheText() async throws {
+        let context = container.mainContext
+        let blank = Fixtures.scanImage(width: 600, height: 800, columns: [])
+        let document = Fixtures.makeScannedProject(imageData: Fixtures.jpegData(blank), text: "corrected by hand", in: context)
+        let page = Fixtures.sortedPages(of: document)[0]
+        var configuration = OCREngineConfiguration.default
+        configuration.kind = .appleIntelligence
+
+        var saved = false
+        let task = Task {
+            _ = try await PageRecognitionService.recognizeAgain(page, configuration: configuration, transcriber: CancellingTranscriber()) { saved = true }
+        }
+        await #expect(throws: CancellationError.self) { try await task.value }
+        #expect(!saved)
+        #expect(page.plainText == "corrected by hand")
+    }
+
+    // MARK: What can go wrong while a page is read
+
+    /// A model that does `whileReading` on the main actor and then answers, or fails with `error`.
+    private struct ScriptedTranscriber: PageTranscribing {
+        var modelName: String { "scripted" }
+        var whileReading: @MainActor @Sendable () -> Void = {}
+        var error: ModelTranscriptionError?
+        func transcribe(_ image: CGImage, prompt: String, layout: VisionDocumentLayout?) async throws -> String {
+            await whileReading()
+            if let error { throw error }
+            return "what the model read"
+        }
+    }
+
+    private static var modelConfiguration: OCREngineConfiguration {
+        var configuration = OCREngineConfiguration.default
+        configuration.kind = .appleIntelligence
+        return configuration
+    }
+
+    private static let blankScan = Fixtures.jpegData(Fixtures.scanImage(width: 600, height: 800, columns: []))
+
+    @Test(.timeLimit(.minutes(10)))
+    func aPageSeparatedWhileItWasReadKeepsItsText() async throws {
+        let document = Fixtures.makeScannedProject(imageData: Self.blankScan, text: "the left half", in: container.mainContext)
+        let page = Fixtures.sortedPages(of: document)[0]
+        let transcriber = ScriptedTranscriber(whileReading: {
+            page.splitPosition = 1
+            page.imageCrop = CGRect(x: 0, y: 0, width: 0.5, height: 1)
+        })
+        await #expect(throws: PageSeparationError.pageChanged) {
+            try await PageRecognitionService.recognizeAgain(page, configuration: Self.modelConfiguration, transcriber: transcriber)
+        }
+        #expect(page.plainText == "the left half")
+
+        // Turned meanwhile, it is still the same page.
+        let turning = ScriptedTranscriber(whileReading: { page.rotateDisplay(by: 90) })
+        try await PageRecognitionService.recognizeAgain(page, configuration: Self.modelConfiguration, transcriber: turning)
+        #expect(page.plainText == "what the model read")
+    }
+
+    @Test(.timeLimit(.minutes(10)))
+    func aModelThatFailsDoesNotReplaceTheText() async throws {
+        let document = Fixtures.makeScannedProject(imageData: Self.blankScan, text: "corrected by hand", in: container.mainContext)
+        let page = Fixtures.sortedPages(of: document)[0]
+        page.isDone = true
+        page.ocrEngine = "server:some-model"
+        let failing = ScriptedTranscriber(error: .declined)
+
+        await #expect(throws: TextKeptError(problem: .declined)) {
+            try await PageRecognitionService.recognizeAgain(page, configuration: Self.modelConfiguration, transcriber: failing)
+        }
+        #expect(page.plainText == "corrected by hand" && page.isDone)
+        #expect(page.ocrEngine == "server:some-model")
+
+        // A page without text gets what there is, and says why.
+        page.attributedText = NSAttributedString(string: "")
+        try await PageRecognitionService.recognizeAgain(page, configuration: Self.modelConfiguration, transcriber: failing)
+        #expect(page.ocrEngine == RecognitionProblem.declined.fallbackProvenance)
+    }
+
+    @Test func aFallbackIsReadBackFromItsCode() {
+        for problem in RecognitionProblem.allCases {
+            #expect(RecognitionProblem(fallbackProvenance: problem.fallbackProvenance) == problem)
+            #expect(RecognitionProblem(fallbackProvenance: problem.failureProvenance) == nil)
+        }
+        #expect(RecognitionProblem(fallbackProvenance: "vision") == nil)
+    }
+
+    // MARK: Looking for two-page scans
+
+    private func searchToEnd(_ model: SmartSeparateModel) async {
+        for _ in 0..<3000 {
+            guard case .scanning = model.phase else { return }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    @Test func aScanThatCannotBeLookedAtIsNotCalledASinglePage() async throws {
+        let context = container.mainContext
+        let document = Fixtures.makeProject(texts: ["still downloading", "damaged"], in: context)
+        let pages = Fixtures.sortedPages(of: document)
+        pages[1].imageData = Data([1, 2, 3])
+        try context.save()
+        for page in pages {
+            await #expect(throws: PageSeparationError.imageUnavailable) { try await PageSeparationService.candidate(for: page) }
+        }
+
+        let model = SmartSeparateModel()
+        model.begin(.project, in: document)
+        await searchToEnd(model)
+        #expect(model.phase == .nothingFound)
+        #expect(model.uncheckedCount == 2 && model.checkedCount == 0)
+    }
+
+    @Test func aSheetThatIsSwipedAwayEndsTheSearch() {
+        let document = Fixtures.makeProject(texts: ["one", "two"], in: container.mainContext)
+        let model = SmartSeparateModel()
+        model.begin(.project, in: document)
+        // Up again for another search: that one goes on.
+        model.sheetDidClose()
+        #expect(model.phase == .scanning(done: 0, total: 2))
+
+        model.isPresented = false
+        model.sheetDidClose()
+        #expect(model.phase == .idle)
+    }
+
+    @Test(.timeLimit(.minutes(10)))
+    func aSearchThatWasCalledOffLeavesTheNextOneAlone() async throws {
+        let context = container.mainContext
+        let document = Fixtures.makeScannedProject(imageData: Self.blankScan, extraPages: ["no image"], in: context)
+        let pages = Fixtures.sortedPages(of: document)
+        let model = SmartSeparateModel()
+        model.begin(.page(pages[0].persistentModelID), in: document)
+        // Until the first page is with Vision.
+        for _ in 0..<20 { await Task.yield() }
+        model.cancel()
+        model.begin(.page(pages[1].persistentModelID), in: document)
+        await searchToEnd(model)
+        #expect(model.phase == .nothingFound)
+        // Long enough for the one that was called off to end: the same page read twice more, one after the other.
+        for _ in 0..<2 { _ = try await PageSeparationService.candidate(for: pages[0]) }
+        #expect(model.phase == .nothingFound)
+    }
+
+    // MARK: Illustrations
+
+    @Test(.timeLimit(.minutes(10)))
+    func anIllustrationAboveTheTextKeepsItsPlaceThroughSeparatingAndRejoining() async throws {
+        let context = container.mainContext
+        let document = Fixtures.makeScannedProject(imageData: Fixtures.jpegData(Fixtures.spreadImage()), in: context)
+        let page = Fixtures.sortedPages(of: document)[0]
+        // Above the right-hand column, where neither page has any text.
+        let place = CGRect(x: 0.6, y: 0.005, width: 0.3, height: 0.05)
+        let capture = PageCapture(page: page, imageData: nil, thumbnailData: nil, normalizedRect: place, pixelSize: CGSize(width: 30, height: 5))
+        context.insert(capture)
+        page.captures?.append(capture)
+
+        let candidate = try #require(try await PageSeparationService.candidate(for: page))
+        let second = try await PageSeparationService.separate(candidate, in: document, context: context, configuration: .default)
+        #expect(capture.page === second)
+        #expect(capture.normalizedRect.height > 0.04)
+
+        let state = NavigationState(settings: NavigationSettings(defaults: Fixtures.defaults("illustration")))
+        state.setupNavigation(for: document)
+        try await PageSeparationService.rejoin(second, navigationState: state, context: context)
+        #expect(capture.page === page)
+        #expect(close(capture.normalizedRect, place))
+    }
+
     @Test func deletingTheLastReaderDeletesTheScan() throws {
         let context = container.mainContext
         let document = Fixtures.makeProject(texts: ["left", "right", "other"], in: context)
@@ -335,7 +540,7 @@ struct PageSeparationTests {
             page.splitPosition = index + 1
         }
         try context.save()
-        let state = NavigationState(settings: NavigationSettings(defaults: Fixtures.defaults("scan-delete-\(UUID().uuidString)")))
+        let state = NavigationState(settings: NavigationSettings(defaults: Fixtures.defaults("scan-delete")))
         state.setupNavigation(for: document)
 
         state.deletePage(pages[0], modelContext: context)

@@ -81,11 +81,6 @@ struct HomeSelectionContext {
         #endif
         selection.set(order)
     }
-
-    /// Ends the selection — and Select mode with it, on iOS — once a command has done what the projects were selected for.
-    func finish() {
-        selection.end()
-    }
 }
 
 // MARK: - The selection's menu
@@ -99,6 +94,7 @@ struct ProjectSelectionMenuItems: View {
     var showsCount = true
 
     private let pipeline = ProjectImportPipeline.shared
+    private let optimizer = ImageOptimizer.shared
 
     var body: some View {
         let count = documents.count
@@ -133,7 +129,7 @@ struct ProjectSelectionMenuItems: View {
             Button { actions.optimize(documents) } label: {
                 Label("Optimize Images…", systemImage: "arrow.down.circle")
             }
-            .disabled(isImporting)
+            .disabled(isImporting || documents.allSatisfy(optimizer.isOptimizing))
         }
 
         Section {
@@ -242,8 +238,11 @@ struct ProjectMarqueeCatcher: View {
                 DragGesture(minimumDistance: 2, coordinateSpace: .named(ProjectGridGeometry.space))
                     .onChanged { value in
                         if marquee.rect == nil {
+                            // From a search or name field: ⌘⌫ is about the projects now.
+                            TextEditingFocus.endEditing()
                             marquee.base = PageClickModifiers.current.isEmpty ? [] : context.selection.ids
                             context.geometry.prune(to: context.documents.map(\.persistentModelID))
+                            context.geometry.beginTracking()
                         }
                         let rect = selectionRectangle(from: value.startLocation, to: value.location)
                         marquee.rect = rect
@@ -252,6 +251,7 @@ struct ProjectMarqueeCatcher: View {
                     .onEnded { _ in
                         marquee.rect = nil
                         marquee.base = []
+                        context.geometry.endTracking()
                     }
             )
             .accessibilityHidden(true)
@@ -438,12 +438,14 @@ struct ProjectGridTouchInteractions: UIViewRepresentable {
                 let start = CGPoint(x: location.x - translation.x, y: location.y - translation.y)
                 guard let first = home.geometry.id(at: gridPoint(start)) ?? home.geometry.id(at: gridPoint(location)) else { return }
                 home.geometry.prune(to: order)
+                home.geometry.beginTracking()
                 drag = ProjectDragSelection(order: order, base: home.selection.ids, start: first)
                 reach(location)
             case .changed:
                 reach(location)
             default:
                 drag = nil
+                home.geometry.endTracking()
             }
         }
 
@@ -471,6 +473,7 @@ struct ProjectGridTouchInteractions: UIViewRepresentable {
                     let extends = !interaction.initialModifierFlags.intersection([.command, .shift]).isEmpty
                     bandBase = extends ? home.selection.ids : []
                     home.geometry.prune(to: order)
+                    home.geometry.beginTracking()
                     bandBeganSelectMode = !home.selection.isSelecting
                     if bandBeganSelectMode {
                         withAnimation { home.selection.begin() }
@@ -486,6 +489,7 @@ struct ProjectGridTouchInteractions: UIViewRepresentable {
                 }
                 bandBeganSelectMode = false
                 bandBase = []
+                home.geometry.endTracking()
             default:
                 break
             }

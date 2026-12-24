@@ -29,7 +29,10 @@ struct RulerSlider: View {
     /// Being dragged, or holding the keyboard: for an owner that is only there while it is needed.
     var onActivityChanged: (Bool) -> Void = { _ in }
 
+    /// The value when the drag that is under way began.
     @State private var dragStart: Double?
+    /// Whether one is. A drag the system takes away — the home gesture, an alert, the controls being disabled — never reaches `onEnded`; this goes back to `false` all the same, and `dragStart` with it. Left behind, that one would be where the next drag starts from.
+    @GestureState private var isDragging = false
     @FocusState private var isFocused: Bool
 
     /// How far the ruler is pulled for one degree.
@@ -60,6 +63,9 @@ struct RulerSlider: View {
         .frame(maxHeight: .infinity)
         .contentShape(Rectangle())
         .gesture(drag)
+        .onChange(of: isDragging) { _, isDragging in
+            if !isDragging { dragStart = nil }
+        }
         .onTapGesture(count: 2) { reset() }
         #if os(macOS)
         .pointerStyle(dragStart == nil ? .grabIdle : .grabActive)
@@ -121,6 +127,7 @@ struct RulerSlider: View {
     private var drag: some Gesture {
         // Measured on screen, so that a ruler turned on its side is dragged along its length.
         DragGesture(minimumDistance: 1, coordinateSpace: .global)
+            .updating($isDragging) { _, isDragging, _ in isDragging = true }
             .onChanged { gesture in
                 let start = dragStart ?? value
                 dragStart = start

@@ -11,9 +11,12 @@ import SwiftUI
 
 struct SchemaRecoveryView: View {
     let state: RecoveryState
-    let onReset: () -> Void
+    /// Deletes the store. Returns whether that worked.
+    let onReset: () -> Bool
 
     @State private var showResetConfirmation = false
+    /// The store, or part of it, couldn't be deleted. The screen says so and the button stays, to try again.
+    @State private var resetFailed = false
     /// The store was deleted. The container is created once per process, so nothing more can happen in this one: the screen says so, instead of staying exactly as it was — which read as "nothing happened".
     @State private var didReset = false
 
@@ -54,6 +57,12 @@ struct SchemaRecoveryView: View {
             RecoveryActions(state: state) {
                 showResetConfirmation = true
             }
+
+            if resetFailed {
+                Text("MultiScan couldn’t delete all of the data on this device. Try again, or close and reopen MultiScan first.")
+                    .foregroundStyle(.red)
+                    .multilineTextAlignment(.center)
+            }
         }
         .padding(24)
         .confirmationDialog(
@@ -62,15 +71,28 @@ struct SchemaRecoveryView: View {
             titleVisibility: .visible
         ) {
             Button("Delete All Data", role: .destructive) {
-                onReset()
-                didReset = true
+                didReset = onReset()
+                resetFailed = !didReset
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This will permanently delete all your projects and pages. This cannot be undone.")
+            Text(Self.resetMessage(syncEnabled: SchemaVersioning.isICloudSyncEnabled, hasBeenMirrored: SchemaVersioning.hasBeenMirrored()))
         }
     }
 
+    /// What a reset deletes and what it doesn't. Only this device's store goes: what is in iCloud and on other devices stays, and with sync on it comes back at the next launch.
+    /// - Parameters:
+    ///   - syncEnabled: the setting, because it is what the next launch goes by.
+    ///   - hasBeenMirrored: whether there can be anything in iCloud (`SchemaVersioning.hasBeenMirrored`).
+    static func resetMessage(syncEnabled: Bool, hasBeenMirrored: Bool) -> LocalizedStringResource {
+        if syncEnabled {
+            "This will delete all projects and pages on this device. Projects in iCloud and on your other devices are not deleted, and will download again when you reopen MultiScan. Anything that hasn’t been uploaded to iCloud can’t be recovered."
+        } else if hasBeenMirrored {
+            "This will delete all projects and pages on this device. Projects in iCloud and on your other devices are not deleted. Anything that hasn’t been uploaded to iCloud can’t be recovered."
+        } else {
+            "This will permanently delete all your projects and pages. This can’t be undone."
+        }
+    }
 }
 
 // MARK: - Header Section
@@ -222,9 +244,9 @@ enum RecoveryState {
 // MARK: - Previews
 
 #Preview("Incompatible Data") {
-    SchemaRecoveryView(state: .incompatible(version: 999), onReset: {})
+    SchemaRecoveryView(state: .incompatible(version: 999), onReset: { true })
 }
 
 #Preview("Load Failed") {
-    SchemaRecoveryView(state: .failed(error: "NSError Code=123456 \"Example error.\""), onReset: {})
+    SchemaRecoveryView(state: .failed(error: "NSError Code=123456 \"Example error.\""), onReset: { false })
 }

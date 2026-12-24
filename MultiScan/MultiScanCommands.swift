@@ -34,6 +34,14 @@ struct MultiScanCommands: Commands {
     /// Home's selection of projects, while Home is the window in front (`HomeSelectionCommands`).
     @FocusedValue(\.homeSelection) private var home
 
+    /// ⌘⌫ for Delete Page… and Delete Project…, except while a text is being edited (`TextEditingFocus`). The commands themselves stay available then.
+    private var deleteShortcut: KeyboardShortcut? {
+        #if os(macOS)
+        if TextEditingFocus.shared.isEditingText { return nil }
+        #endif
+        return KeyboardShortcut(.delete, modifiers: [.command])
+    }
+
     private var document: Document? { navigationState?.selectedDocument }
     private var currentPage: Page? { navigationState?.currentPage }
     /// What a page command acts on: the pages selected in the page list, or the page on screen (`NavigationState.actionPages`).
@@ -100,9 +108,9 @@ struct MultiScanCommands: Commands {
             // Only the pages selected in the page list. (The panel can be switched back to the whole project.)
             Button("Export Selected Pages…") {
                 textController?.saveNow()
-                pageActions?.exportPages?(navigationState?.selectedPages ?? [])
+                pageActions?.perform(.exportPages(navigationState?.selectedPages ?? []))
             }
-            .disabled(pageActions?.exportPages == nil || (navigationState?.selection.count ?? 0) < 2)
+            .disabled(pageActions == nil || (navigationState?.selection.count ?? 0) < 2)
 
             // Home: the selected projects become one (the sheet sets the order).
             Button("Combine Projects…", systemImage: "arrow.triangle.merge") {
@@ -115,14 +123,15 @@ struct MultiScanCommands: Commands {
             Button("Page Numbering…", systemImage: "number") {
                 showPageNumbering = true
             }
-            .disabled(showPageNumbering == nil)
+            // Nor while the project is importing, like Smart Separate below: the sheet works on the project's pages as they are.
+            .disabled(showPageNumbering == nil || navigationState?.isStructureLocked == true)
 
             // Looks through the whole project for scans that show two facing pages; nothing changes until the sheet is confirmed.
             Button("Smart Separate Pages…", systemImage: "rectangle.split.2x1") {
-                pageActions?.separateProject?()
+                pageActions?.perform(.separateProject)
             }
             // Not while the project is importing: the import owns the page structure until it finishes.
-            .disabled(pageActions?.separateProject == nil || navigationState?.isStructureLocked == true)
+            .disabled(pageActions == nil || navigationState?.isStructureLocked == true)
         }
     }
 
@@ -165,7 +174,7 @@ struct MultiScanCommands: Commands {
             // Smart Separate for the page — or, with several pages selected, rejoining the separated ones among them — as its own submenu: separate / rejoin, and look at the original scan. (The project-wide command is File ▸ Smart Separate Pages….)
             // With no project in front, the items stay in the menus, disabled (placeholder actions, no page).
             let scanPages = pageActions == nil ? [] : pages
-            let scanActions = pageActions ?? PageActions(separate: { _ in }, viewOriginalScan: { _ in }, recognizeAgain: { _ in })
+            let scanActions = pageActions ?? PageActions()
             Menu("Smart Separate", systemImage: "rectangle.split.2x1") {
                 SmartSeparateMenuItems(pages: scanPages, actions: scanActions)
             }
@@ -192,6 +201,7 @@ struct MultiScanCommands: Commands {
             // On Home the same two commands are about its projects.
             if let home, document == nil {
                 Button("Select All Projects") {
+                    endTextEditing()
                     home.selectAll()
                 }
                 .keyboardShortcut("A", modifiers: [.command, .option])
@@ -208,7 +218,7 @@ struct MultiScanCommands: Commands {
                 Button(home.selectedCount > 1 ? "Delete Projects…" : "Delete Project…", systemImage: "trash", role: .destructive) {
                     home.delete()
                 }
-                .keyboardShortcut(.delete, modifiers: [.command])
+                .keyboardShortcut(deleteShortcut)
                 .disabled(home.selectedCount == 0)
             } else {
                 Button("Select All Pages") {
@@ -228,7 +238,7 @@ struct MultiScanCommands: Commands {
                 Button(isSeveral ? "Delete Pages…" : "Delete Page…", systemImage: "trash", role: .destructive) {
                     showDeletePageConfirmation = true
                 }
-                .keyboardShortcut(.delete, modifiers: [.command])
+                .keyboardShortcut(deleteShortcut)
                 .disabled(pages.isEmpty || pages.count >= (document?.unwrappedPages.count ?? 0) || showDeletePageConfirmation == nil || navigationState?.isStructureLocked == true)
             }
         }
@@ -246,11 +256,19 @@ struct MultiScanCommands: Commands {
     /// Selects every page the page list shows. On iOS a selection lives in Select mode, so that is turned on first; the list has to be showing either way.
     private func selectAllPages() {
         guard let navigationState else { return }
+        endTextEditing()
         showThumbnails = true
         #if os(iOS)
         navigationState.selection.begin()
         #endif
         navigationState.selectAllPages()
+    }
+
+    /// What was just selected is what ⌘⌫ is about, not the text that had the keyboard until now.
+    private func endTextEditing() {
+        #if os(macOS)
+        TextEditingFocus.endEditing()
+        #endif
     }
 
     // MARK: - Format
@@ -359,6 +377,12 @@ struct MultiScanCommands: Commands {
                 Toggle("Not Reviewed Only", isOn: filterBinding(for: .notDone))
             }
             .disabled(navigationState == nil)
+
+            // Also ends the search and the chapter filter, which can be in force with the page list out of sight.
+            Button("Clear Filters") {
+                navigationState?.clearFilters()
+            }
+            .disabled(navigationState?.isFilterActive != true)
 
             Divider()
 

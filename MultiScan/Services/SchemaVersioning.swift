@@ -15,7 +15,7 @@
 //
 //  Version is stored in two places:
 //  - **UserDefaults**: Checked BEFORE container loads. Survives database corruption.
-//  - **SchemaMetadata model**: Checked AFTER load. Detects CloudKit sync from newer app.
+//  - **SchemaMetadata model**: Checked AFTER load, and again whenever iCloud has brought something down (`LibraryStatus`). Detects CloudKit sync from newer app, and other devices that still run an older one.
 //
 //  ## Version Bump Rules
 //
@@ -119,6 +119,27 @@ nonisolated enum SchemaVersioning {
     static var isICloudSyncEnabled: Bool {
         UserDefaults.standard.bool(forKey: iCloudSyncEnabledKey)
     }
+
+    /// UserDefaults key for whether the store on this device has ever been open with iCloud sync on. Noted every time the store is opened (`noteOpening`), set to `false` when it is deleted.
+    static let storeHasBeenMirroredKey = "multiScanStoreHasBeenMirrored"
+
+    /// Whether this store has ever been a copy of what is in iCloud, whatever the setting says now.
+    ///
+    /// Turning sync off doesn't make the store this device's own. A download may have been cut off halfway, and what is changed or deleted meanwhile is uploaded when sync is turned on again (Core Data goes by the store's history). So the launch repair leaves such a store alone while sync is off: see `SchemaValidationService.mayHeal`.
+    ///
+    /// Where nothing was noted (the store was last opened by 1.6), a sync setting that was ever changed counts, and so does a finished download. Only the switch in Settings writes the setting, so a library that never synced has no value there at all. That is a guess, made once: the first opening writes it down.
+    static func hasBeenMirrored(defaults: UserDefaults = .standard) -> Bool {
+        if let noted = defaults.object(forKey: storeHasBeenMirroredKey) as? Bool { return noted }
+        return defaults.object(forKey: iCloudSyncEnabledKey) != nil
+            || defaults.object(forKey: CloudSyncMonitor.lastSuccessfulImportKey) != nil
+    }
+
+    /// Notes that the store was opened, with sync on or off. Once it has been in iCloud, that stays noted.
+    ///
+    /// An opening with sync off is noted too, and before anyone can get at the setting: on iPhone and iPad the app stays open when sync is switched on, and it can be switched off again before the next launch. That leaves a setting that was changed and a store that never synced.
+    static func noteOpening(syncEnabled: Bool, defaults: UserDefaults = .standard) {
+        defaults.set(syncEnabled || hasBeenMirrored(defaults: defaults), forKey: storeHasBeenMirroredKey)
+    }
 }
 
 // MARK: - Schema Metadata Model
@@ -130,17 +151,17 @@ nonisolated enum SchemaVersioning {
 ///
 /// ## Usage
 ///
-/// On app launch, after successfully loading the container:
-/// 1. Query for existing SchemaMetadata (should be 0 or 1 records)
-/// 2. If none exists, create one (fresh install or pre-versioning data)
-/// 3. If exists, check if `schemaVersion` > app's `currentVersion`
-/// 4. Update `lastSuccessfulLoad` timestamp
+/// On app launch, after successfully loading the container (`AppModelContainer.performPostLoadMaintenance`):
+/// 1. Check whether any device's record has a `schemaVersion` > the app's `currentVersion`
+/// 2. If not, update this device's own record, or create it (`SchemaValidationService.recordThisDevice`). Before anything else is written: it is what keeps 1.6 on another device away from what this version writes
 ///
 /// ## CloudKit Sync Scenario
 ///
-/// Device A (v2.0) creates data with schemaVersion = 2
-/// Device B (v1.6) syncs and sees schemaVersion = 2 > currentVersion = 1
+/// Device A (v2.0) creates data with schemaVersion = 3
+/// Device B (v1.6) syncs and sees schemaVersion = 3 > currentVersion = 1
 /// Device B shows "Please update the app" warning instead of corrupting data
+///
+/// ⚠️ 1.6 looks only when it starts. A copy that was already running when the record came down goes on, shows pages edited here as blank, and saves whatever is typed into them over the text. That can't be changed in 1.6 any more, so 2.0 warns the user when a record says another device was still on an older version not long ago (`LibraryStatus.devicesToUpdate`). 2.0 itself looks again after every download.
 ///
 @Model
 nonisolated final class SchemaMetadata {

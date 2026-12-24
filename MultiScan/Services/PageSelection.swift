@@ -12,7 +12,7 @@
 //  - **Mac**: the way the Finder does it. A click shows a page and ends any selection; ⌘-click adds a page or takes it out; ⇧-click selects from the last page clicked through the one clicked now. There is no mode. A selection made this way is always two or more pages and includes the page on screen — one page selected *is* the page on screen (`NavigationState.settleSelection`).
 //  - **iPhone and iPad**: a Select mode (`isSelecting`), as in Photos and Files. While it is on, a tap selects or deselects instead of showing the page, any number of pages can be selected (none, too), and the list shows a bar with what can be done with them. SwiftUI has no way to read ⌘ or ⇧ with a tap on iOS (`Gesture.modifiers` and `onModifierKeysChanged` are unavailable there), so there is no modifier-click on iPad.
 //
-//  Session state: it belongs to the review view's `NavigationState`, is never stored, and never outlives the list that shows it (a list that goes away ends it — a selection nobody can see must not be what Delete acts on).
+//  Session state: it belongs to the review view's `NavigationState`, is never stored, and never outlives what shows it: a list that goes away ends it, and a page the list stops showing, because of a filter or because its chapter was folded, is no longer selected. A selection nobody can see must not be what Delete acts on.
 //
 //  The rules themselves (`toggle`, `selectRange`, `prune`) are plain set operations on identifiers, tested in `PageSelectionTests`.
 //
@@ -128,7 +128,7 @@ final class PageSelection {
         anchor = start
     }
 
-    /// Forgets selected pages that are not among `existing` — deleted, or no longer in the list (a filter, a search).
+    /// Forgets selected pages that are not among `existing` — deleted, or no longer in the list (a filter, a search, a folded chapter).
     func prune(to existing: Set<PersistentIdentifier>) {
         guard !ids.isSubset(of: existing) else { return }
         ids = ids.intersection(existing)

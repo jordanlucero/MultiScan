@@ -50,7 +50,7 @@ nonisolated struct RichText: Sendable {
 
     /// Wraps an attributed string, encoding RTF (and RTFD when it carries attachments) eagerly.
     init(_ attributedString: NSAttributedString, suggestedName: String = String(localized: "Exported Text", comment: "Default export file name")) {
-        self.plainText = attributedString.string.strippingAttachmentCharacters()
+        self.plainText = Self.plainText(of: attributedString)
         self.rtfData = RichTextArchiver.rtfData(from: attributedString)
         self.rtfdData = RichTextArchiver.containsAttachments(attributedString) ? RichTextArchiver.rtfdData(from: attributedString) : nil
         self.suggestedName = suggestedName
@@ -62,6 +62,17 @@ nonisolated struct RichText: Sendable {
         self.rtfdData = rtfdData
         self.plainText = plainText
         self.suggestedName = suggestedName
+    }
+
+    /// The plain-text form of a text that is ready to leave the app: tables tab-separated, pictures left out.
+    ///
+    /// On the Mac the tables are native ones by then, which are one paragraph for each cell. Taken as it is, that puts every cell on a line of its own, and nobody can tell where a row ends.
+    static func plainText(of attributedString: NSAttributedString) -> String {
+        #if os(macOS)
+        InlineAttachments.searchablePlainText(of: TextTableRendering.collapsingTables(in: attributedString))
+        #else
+        InlineAttachments.searchablePlainText(of: attributedString)
+        #endif
     }
 
     /// Returns the RTF data with proper error handling.
@@ -79,9 +90,14 @@ nonisolated struct RichText: Sendable {
     var preferredFileType: UTType { rtfdData != nil ? .rtfd : .rtf }
 
     /// A sanitized filename (no path separators / colons), without extension.
-    var fileBaseName: String {
+    var fileBaseName: String { Self.fileBaseName(for: suggestedName) }
+
+    /// `name` made fit to be the name of a file. For every export: a title can be anything the user typed or pasted.
+    static func fileBaseName(for name: String) -> String {
         let forbidden = CharacterSet(charactersIn: "/:\\?%*|\"<>")
-        let cleaned = suggestedName.components(separatedBy: forbidden).joined(separator: "-").trimmingCharacters(in: .whitespacesAndNewlines)
+        var cleaned = name.components(separatedBy: forbidden).joined(separator: "-").trimmingCharacters(in: .whitespacesAndNewlines)
+        // A file whose name starts with a period is hidden: the export would be there, and nobody would see it.
+        cleaned = String(cleaned.drop { $0 == "." || $0.isWhitespace })
         guard !cleaned.isEmpty else { return String(localized: "Exported Text", comment: "Default export file name") }
         // By bytes, not characters: a file name may be 255 bytes long, and 120 characters of Chinese or emoji is more than that — the export file then couldn't be written and Share did nothing.
         var name = String(cleaned.prefix(120))
@@ -103,12 +119,19 @@ extension RichText {
         if let rtfData { pasteboard.setData(rtfData, forType: .rtf) }
         pasteboard.setString(plainText, forType: .string)
         #else
-        var items: [String: Any] = [UTType.plainText.identifier: plainText]
-        if let rtfData { items[UTType.rtf.identifier] = rtfData }
-        // The flattened form's own type. `UTType.rtfd` is the package on disk; under that name receivers don't recognize this data and fall back to RTF, so illustrations never pasted.
-        if let rtfdData { items[UTType.flatRTFD.identifier] = rtfdData }
-        UIPasteboard.general.items = [items]
+        UIPasteboard.general.items = [pasteboardItem]
         UINotificationFeedbackGenerator().notificationOccurred(.success)
         #endif
     }
+
+    #if os(iOS)
+    /// The text for `UIPasteboard`, in each form it has.
+    var pasteboardItem: [String: Any] {
+        var item: [String: Any] = [UTType.plainText.identifier: plainText]
+        if let rtfData { item[UTType.rtf.identifier] = rtfData }
+        // The flattened form's own type. `UTType.rtfd` is the package on disk; under that name receivers don't recognize this data and fall back to RTF, so illustrations never pasted.
+        if let rtfdData { item[UTType.flatRTFD.identifier] = rtfdData }
+        return item
+    }
+    #endif
 }

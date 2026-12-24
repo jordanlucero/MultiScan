@@ -2,7 +2,7 @@
 //  CloudSyncMonitor.swift
 //  MultiScan
 //
-//  Knows when iCloud is *downloading* into the store, so Home can say which projects are still arriving.
+//  Knows when iCloud is *downloading* into the store, so Home can say which projects are still arriving, and so that what a download brought is looked at when it has ended (`AppModelContainer.downloadDidEnd`).
 //
 //  SwiftData's CloudKit mirroring is `NSPersistentCloudKitContainer` underneath, and that posts `eventChangedNotification` for each setup / import / export it runs, with a start date and — once it is over — an end date. An import event that has started and not ended is a download in progress. That is all this tracks: exports (uploads) and setup say nothing about data on its way in, and are ignored.
 //
@@ -31,7 +31,7 @@ final class CloudSyncMonitor {
 
     private init() {}
 
-    /// Starts listening. Called once the store is in use; a no-op with iCloud sync off (nothing ever posts) and under tests.
+    /// Starts listening. Called at launch, before there is a window: the app can be started in the background by a shortcut, and a download can start before the first window is up. A no-op with iCloud sync off (nothing ever posts) and under tests.
     func start() {
         guard !isStarted, !AppModelContainer.isHostingTestsOrCanvas else { return }
         isStarted = true
@@ -59,11 +59,13 @@ final class CloudSyncMonitor {
         } else {
             activeImports.remove(identifier)
         }
-        if let finishedAt {
+        // Not once the store is off limits: the user may have deleted it by then, and this with it (`AppModelContainer.resetStore`).
+        if let finishedAt, AppModelContainer.isStoreUsable {
             UserDefaults.standard.set(finishedAt, forKey: Self.lastSuccessfulImportKey)
         }
         let downloading = !activeImports.isEmpty
         if downloading != isDownloading { isDownloading = downloading }
+        if !isRunning { AppModelContainer.downloadDidEnd() }
     }
 }
 

@@ -19,31 +19,24 @@ nonisolated enum TextStatistics {
 ///
 /// Edits compute ranges on plain text and delete them from `NSMutableAttributedString`, which preserves formatting attributes on the surrounding text automatically.
 ///
-/// What is on a project's pages besides their text — page numbers, running heads, footnotes — is found by `DocumentStructure`, which looks at all of them together. The functions here that look at one line by itself (`extractPageNumber`, `decomposeHeaderLine`) can only say what it looks like. They tidy lines that are about to be shown or handed to a model; nothing may be removed from a page on their word.
+/// What is on a project's pages besides their text — page numbers, running heads, footnotes — is found by `DocumentStructure`, which looks at all of them together. `extractPageNumber`, which looks at one line by itself, can only say what it looks like. It is for tidying lines that are about to be shown or handed to a model; nothing may be removed from a page on its word.
 ///
 /// `nonisolated`: pure functions, run on the cooperative pool and on the main actor by the editor.
 nonisolated enum TextManipulationService {
 
     // MARK: - Line Break Removal
 
-    /// Replaces all line break characters (\n, \r\n, \r) with single spaces, in place.
+    /// Replaces every line break with a single space, in place: the ordinary ones, and the soft ones that text pasted from a word processor or a web page brings (U+2028), which ⌃Return also types on the Mac.
     /// Editing through `mutableString` preserves attributes on the surrounding text.
     static func replaceLineBreaks(in text: NSMutableAttributedString) {
         let mutable = text.mutableString
-        for lineBreak in ["\r\n", "\n", "\r"] {
+        for lineBreak in ["\r\n", "\n", "\r", "\u{2028}", "\u{2029}", "\u{85}"] {
             mutable.replaceOccurrences(
                 of: lineBreak,
                 with: " ",
                 range: NSRange(location: 0, length: mutable.length)
             )
         }
-    }
-
-    /// Non-mutating variant of `replaceLineBreaks(in:)`.
-    static func removingLineBreaks(from text: NSAttributedString) -> NSAttributedString {
-        let mutable = NSMutableAttributedString(attributedString: text)
-        replaceLineBreaks(in: mutable)
-        return mutable
     }
 
     // MARK: - Removing Page Furniture
@@ -230,21 +223,20 @@ nonisolated enum TextManipulationService {
 
     /// Attempts to extract a page number from a single line of text.
     /// Matches standalone numbers, "Page X", "p. X", and "- X -" patterns.
-    /// Also returns the text of the matched number portion for token-level removal.
-    static func extractPageNumber(from line: String) -> (number: Int, numberText: String)? {
+    static func extractPageNumber(from line: String) -> Int? {
         let normalized = normalize(line)
         guard !normalized.isEmpty else { return nil }
 
         // Pattern 1: Standalone number (e.g., "42", "1,234")
         if let num = parseNumericToken(normalized) {
-            return (num, normalized)
+            return num
         }
 
         // Pattern 2: "page X" or "page X." (e.g., "page 42", "Page 42.")
         if let rest = dropPrefix("page ", from: normalized) {
             let cleaned = rest.trimmingCharacters(in: CharacterSet(charactersIn: "."))
             if let num = parseNumericToken(cleaned) {
-                return (num, cleaned)
+                return num
             }
         }
 
@@ -253,7 +245,7 @@ nonisolated enum TextManipulationService {
             let afterP = String(normalized.dropFirst())
                 .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
             if let num = parseNumericToken(afterP) {
-                return (num, afterP)
+                return num
             }
         }
 
@@ -262,7 +254,7 @@ nonisolated enum TextManipulationService {
             let inner = normalized.dropFirst().dropLast()
                 .trimmingCharacters(in: .whitespaces)
             if let num = parseNumericToken(inner) {
-                return (num, inner)
+                return num
             }
         }
 
@@ -294,49 +286,5 @@ nonisolated enum TextManipulationService {
     private static func dropPrefix(_ prefix: String, from string: String) -> String? {
         guard string.hasPrefix(prefix) else { return nil }
         return String(string.dropFirst(prefix.count))
-    }
-
-    /// Result of decomposing a header line into its text and number parts
-    struct LineComponents: Sendable {
-        let coreText: String    // normalized text without trailing/leading number
-        let pageNumber: Int?    // extracted trailing/leading number, if any
-        let fullNormalized: String // the original normalized line
-    }
-
-    /// Splits a normalized line into its header text and optional trailing/leading page number.
-    /// Only strips numbers at the edges, not embedded ones (e.g., "chapter 1 of 3 42" → core: "chapter 1 of 3", number: 42).
-    static func decomposeHeaderLine(_ normalizedLine: String) -> LineComponents {
-        let tokens = normalizedLine.split(separator: " ").map(String.init)
-        guard !tokens.isEmpty else {
-            return LineComponents(coreText: "", pageNumber: nil, fullNormalized: normalizedLine)
-        }
-
-        // Check if last token is a standalone number
-        if tokens.count > 1, let num = parseNumericToken(tokens.last!) {
-            let coreTokens = tokens.dropLast()
-            return LineComponents(
-                coreText: coreTokens.joined(separator: " "),
-                pageNumber: num,
-                fullNormalized: normalizedLine
-            )
-        }
-
-        // Check if first token is a standalone number
-        if tokens.count > 1, let num = parseNumericToken(tokens.first!) {
-            let coreTokens = tokens.dropFirst()
-            return LineComponents(
-                coreText: coreTokens.joined(separator: " "),
-                pageNumber: num,
-                fullNormalized: normalizedLine
-            )
-        }
-
-        // Single token that's a number
-        if tokens.count == 1, let num = parseNumericToken(tokens[0]) {
-            return LineComponents(coreText: "", pageNumber: num, fullNormalized: normalizedLine)
-        }
-
-        // No number found
-        return LineComponents(coreText: normalizedLine, pageNumber: nil, fullNormalized: normalizedLine)
     }
 }

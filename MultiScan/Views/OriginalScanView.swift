@@ -6,7 +6,7 @@
 //
 //  A separated page shows one region of a `SharedScan`; this shows all of it, turned the way the page is displayed, with the page's region marked — everything else dimmed, both pages' regions outlined — so it is clear where Smart Separate cut and what, if anything, fell outside either page. "Show Page Regions" turns the marking off to see the bare scan. Nothing here changes the project.
 //
-//  The picture is shown in the same zoomable viewer as the main image (pinch, scroll-zoom, double-click), with its own `ImageZoomController`; the marking is drawn into the bitmap (`PlatformImage.markingRegions`) rather than layered on top, so it zooms and pans with the image for free.
+//  The picture is shown in the same zoomable viewer as the main image (pinch, scroll-zoom, double-click), with an `ImageZoomController` of its own, which the View menu's zoom commands act on while the sheet is up (`ImageViewer.zoomCommandTarget`); the marking is drawn into the bitmap (`PlatformImage.markingRegions`) rather than layered on top, so it zooms and pans with the image for free.
 //
 
 import SwiftUI
@@ -14,12 +14,16 @@ import SwiftData
 
 struct OriginalScanView: View {
     let page: Page
+    /// The host's, so that it can point the menu bar's zoom commands at this picture.
+    var zoomController = ImageZoomController()
     @Environment(\.dismiss) private var dismiss
 
     @State private var image: ProcessedPageImage?
     @State private var didFail = false
     @State private var showsRegions = true
-    @State private var zoomController = ImageZoomController()
+    /// Counts the times a missing scan is looked for again, when a download has ended.
+    @State private var retryCount = 0
+    private let syncMonitor = CloudSyncMonitor.shared
     @AppStorage(DefaultsKey.viewerShowsHDR) private var viewerShowsHDR = true
 
     /// What the picture depends on; reloading is keyed on it.
@@ -27,10 +31,11 @@ struct OriginalScanView: View {
         var pageID: PersistentIdentifier
         var rotation: Int
         var showsRegions: Bool
+        var retry: Int
     }
 
     private var request: Request {
-        Request(pageID: page.persistentModelID, rotation: page.rotation, showsRegions: showsRegions)
+        Request(pageID: page.persistentModelID, rotation: page.rotation, showsRegions: showsRegions, retry: retryCount)
     }
 
     /// The pages cut from this scan, first page first.
@@ -41,11 +46,13 @@ struct OriginalScanView: View {
     }
 
     private var caption: String {
+        let labels = page.document?.pageLabels()
+        let name = (labels?[page.pageNumber] ?? page.displayLabel).short
         let numbers = pagesOfScan.map(\.pageNumber)
-        if numbers.count == 2 {
-            return String(localized: "Pages \(numbers[0]) and \(numbers[1]) share this scan. Page \(page.pageNumber) shows the highlighted region.")
+        if let labels, numbers.count == 2 {
+            return String(localized: "Pages \(labels.rangeDescription(ofPages: numbers)) share this scan. \(name) shows the highlighted region.", comment: "Under the original scan of a separated page. The placeholders are the numbers of its two pages, e.g. “11–12”, and what the page on screen is called, e.g. “Page 12”")
         }
-        return String(localized: "Page \(page.pageNumber) shows the highlighted region of this scan.")
+        return String(localized: "\(name) shows the highlighted region of this scan.", comment: "Under the original scan of a separated page; the placeholder is what the page is called, e.g. “Page 12”")
     }
 
     var body: some View {
@@ -63,11 +70,14 @@ struct OriginalScanView: View {
                     }
                     .accessibilityLabel("Original scan")
                     .accessibilityValue(caption)
+                    .zoomAccessibilityActions(zoomController)
                 } else if didFail {
                     ContentUnavailableView(
                         "Scan Unavailable",
                         systemImage: "photo",
-                        description: Text("The original scan yet finished downloading.")
+                        description: Text(syncMonitor.isDownloading
+                            ? "The original scan hasn’t finished downloading yet."
+                            : "The original scan isn’t available.")
                     )
                 } else {
                     ProgressView("Loading scan…")
@@ -102,13 +112,22 @@ struct OriginalScanView: View {
             }
         }
         .task(id: request) { await load() }
+        // The scan can arrive while this is open.
+        .onChange(of: syncMonitor.isDownloading) { _, downloading in
+            if !downloading, didFail { retryCount += 1 }
+        }
+        .focusedSceneValue(\.imageZoomController, zoomController)
         #if os(macOS)
         .frame(minWidth: 640, idealWidth: 960, minHeight: 480, idealHeight: 720)
         #endif
     }
 
     private func load() async {
-        guard let data = page.sourceImageData else {
+        let data = await page.loadImageSource()?.data
+        guard !Task.isCancelled else { return }
+        // Deleted while its image was read: the sheet is on its way out with it.
+        guard page.isLive else { return }
+        guard let data else {
             didFail = true
             return
         }
@@ -120,7 +139,9 @@ struct OriginalScanView: View {
         let highlighted = showsRegions ? page.imageCrop.map { NormalizedGeometry.rotated($0, clockwise: rotation) } : nil
         let accent = Self.accentColor
 
-        let rendered = await Self.render(data, rotation: rotation, regions: regions, highlighted: highlighted, accent: accent)
+        let rendered = await PageImageDecoder.shared.picture {
+            Self.render(data, rotation: rotation, regions: regions, highlighted: highlighted, accent: accent)
+        }
         guard !Task.isCancelled else { return }
         if let rendered {
             // The same content identity across the regions toggle: the picture swaps in place and keeps its zoom.
@@ -139,8 +160,7 @@ struct OriginalScanView: View {
         #endif
     }
 
-    @concurrent
-    private nonisolated static func render(_ data: Data, rotation: Int, regions: [CGRect], highlighted: CGRect?, accent: CGColor) async -> CGImage? {
+    private nonisolated static func render(_ data: Data, rotation: Int, regions: [CGRect], highlighted: CGRect?, accent: CGColor) -> CGImage? {
         guard let whole = PlatformImage.processedCGImage(from: data, userRotation: rotation) else { return nil }
         guard !regions.isEmpty else { return whole }
         return PlatformImage.markingRegions(regions, highlighted: highlighted, accent: accent, on: whole) ?? whole

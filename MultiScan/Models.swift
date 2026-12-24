@@ -23,7 +23,7 @@ nonisolated final class Page {
     var thumbnailData: Data?
 
     /// Legacy (1.x/2.0) encoded array of `CGRect` line boxes from `VNRecognizeTextRequest`.
-    /// Kept for existing rows; new imports write the richer `visionLayoutData` instead and leave this nil.
+    /// Nothing reads it any more, but a field that has shipped stays; new imports write the richer `visionLayoutData` instead and leave this nil.
     var boundingBoxesData: Data?
     var lastModified: Date = Date()
 
@@ -44,13 +44,15 @@ nonisolated final class Page {
     var imageData: Data?
 
     /// Rich text content stored as RTF (text only) or RTFD (text + inline attachments) data for CloudKit compatibility.
-    /// Pre-2.0 data is JSON-encoded AttributedString; `RichTextArchiver` sniffs the format on read and migrates lazily (every write produces RTF/RTFD).
+    /// Pre-2.0 data (1.6) is JSON-encoded AttributedString; `RichTextArchiver` sniffs the format on read and migrates lazily (every write produces RTF/RTFD).
     /// Use the `attributedText` computed property for convenient access.
+    ///
+    /// Up to 1.5 the text was a property of another name, `richText`, which opening the library with any later version drops. `nil` on a page that isn't waiting to be read means just that; `TextExportCacheService.recoverText(of:)` gets the text back where a copy is left.
     @Attribute(.externalStorage)
     var richTextData: Data?
 
     /// Stable, device-independent identity used by App Intents, Spotlight, and `SyncableEntity`.
-    /// Optional on purpose: a non-optional `UUID()` default can stamp the *same* value onto every pre-existing row during lightweight migration. `ProjectMaintenance.backfill` assigns missing values.
+    /// Optional on purpose: a non-optional `UUID()` default can stamp the *same* value onto every pre-existing row during lightweight migration. `ProjectMaintenance.backfillIdentityAndPlainText` assigns missing values, the same ones on every device.
     ///
     /// Its written form is a promise to things outside the app: saved shortcuts and the Spotlight manifest store it. So neither the type nor the value of an existing row may ever change.
     var uuid: UUID?
@@ -58,9 +60,11 @@ nonisolated final class Page {
     /// Plain-text mirror of `richTextData`, kept in sync by the `attributedText` setter (and `init`).
     /// Stored as a real column so `#Predicate` full-text search runs in SQLite, Spotlight gets `textContent` without decoding RTF, and per-keystroke page filtering never touches external storage.
     ///
-    /// Inline attachments (artwork captures, tables) are *not* mirrored here: their U+FFFC placeholder characters are stripped (`String.strippingAttachmentCharacters()`), so search and statistics see only real text.
+    /// Tables are mirrored as text, so that their cells can be searched and counted. Illustrations are not: nothing is left of their U+FFFC placeholder characters. See `InlineAttachments.searchablePlainText(of:)`.
     ///
-    /// **Encrypted in CloudKit.** This is the only plaintext copy of a page's OCR output that mirrors as a readable CloudKit field — every other text/image blob is `.externalStorage`, which maps to a `CKAsset` and is encrypted by CloudKit automatically. Encryption is CloudKit-side only: locally it stays an ordinary SQLite column, so `#Predicate` search is unaffected. Do not add `#Index` here — CloudKit rejects indexes on encrypted fields.
+    /// **Encrypted in CloudKit**, as is every field with a page's words in it that could still be. Encryption is CloudKit-side only: locally it stays an ordinary SQLite column, so `#Predicate` search is unaffected. Do not add `#Index` here — CloudKit rejects indexes on encrypted fields.
+    ///
+    /// `.externalStorage` does not make up for it. It is about the local file only: in iCloud a value becomes a `CKAsset`, which CloudKit encrypts by itself, only when it would make the record too large. Smaller ones, which is what most pages' text is, are ordinary, readable `Data` fields. So `Data` with a page's words in it is marked just like a `String`. `richTextData` and `Document.textExportCache` are such readable fields, and stay that way: they shipped with 1.6, and CloudKit can't encrypt a field afterwards.
     @Attribute(.allowsCloudEncryption)
     var plainText: String = ""
 
@@ -72,12 +76,14 @@ nonisolated final class Page {
     /// Structured Vision result for this page's image: paragraphs, lines, tables, and their normalized regions, encoded as a `VisionDocumentLayout` (binary plist).
     ///
     /// **Always written by Vision, whatever OCR engine produced the page text.** When the user picks a local transformer model (Core AI / LM Studio), Vision still runs so Smart Separate, future layout features, and the `visionTranscript` fallback have the geometry they need. External storage: a dense page can carry several hundred lines.
-    @Attribute(.externalStorage)
+    ///
+    /// **Encrypted in CloudKit**: it repeats the whole transcript, and is small enough to be an ordinary field (see `plainText`).
+    @Attribute(.externalStorage, .allowsCloudEncryption)
     var visionLayoutData: Data?
 
     /// Vision's plain transcript of this page's image (`DocumentObservation.Container.Text.transcript`), stored even when another engine wrote `richTextData`, so both results survive side by side. `nil` for legacy rows and for pages created before 2.0.
     ///
-    /// **Encrypted in CloudKit**, like `plainText` and for the same reason: it is a complete, readable copy of the page's text in an ordinary record field. CloudKit accepts encryption only on a field that is new to the schema — this one is, as long as schema 3 has not been promoted (a development environment that already has a plain `CD_visionTranscript` must be reset before `-initializeCloudKitSchema` runs again). No `#Index` on it, ever. Fields that shipped with 1.x (`Document.name`, `originalFileName`, `thumbnailData`, `boundingBoxesData`) can never be converted.
+    /// **Encrypted in CloudKit**, like `plainText` and for the same reason: it is a complete, readable copy of the page's text in an ordinary record field. CloudKit accepts encryption only on a field that is new to the schema — this one is, as long as schema 3 has not been promoted (a development environment that already has this or another of the encrypted fields as a plain one must be reset before `-initializeCloudKitSchema` runs again). No `#Index` on it, ever. Fields that shipped with 1.x (`Document.name`, `originalFileName`, `thumbnailData`, `boundingBoxesData`) can never be converted.
     @Attribute(.allowsCloudEncryption)
     var visionTranscript: String?
 
@@ -86,6 +92,9 @@ nonisolated final class Page {
 
     /// Non-nil when this page begins a chapter / section / part. The value is the heading shown in the thumbnail sidebar, the page grid, the Digest, and exports.
     /// Set by hand (page context menu ▸ Mark Chapter Start). Reordering treats chapters as containers, so the mark can move to another page — see `ChapterSections`.
+    ///
+    /// **Encrypted in CloudKit**: a heading is words from the page (see `plainText`).
+    @Attribute(.allowsCloudEncryption)
     var sectionTitle: String?
 
     /// `true` when `sectionTitle` was assigned by automatic chapter detection rather than by the user. Detection is on hold (see `ChapterDetector.swift`), so nothing sets or reads this today; it stays in the schema for marks earlier builds made and for the feature's return.
@@ -117,7 +126,8 @@ nonisolated final class Page {
     /// Encoding picks the format: RTF when the text has no attachments, RTFD (flattened package) when it does — see `RichTextArchiver.richTextData(from:)`.
     var attributedText: NSAttributedString {
         get {
-            RichTextArchiver.attributedString(from: richTextData)
+            // No data, or data this build can't read: the plain-text mirror is the copy that is left. Whoever adds something to the page's text and stores it again (an illustration, a cleanup) then adds it to that, and not to nothing.
+            RichTextArchiver.text(from: richTextData, orPlainText: plainText)
         }
         set {
             // Text that can't be encoded with its attachments is stored without them; text that can't be encoded at all leaves the blob as it was. Writing `nil` here replaced a page's formatted text with nothing.
@@ -138,13 +148,11 @@ nonisolated final class Page {
     /// - Parameters:
     ///   - text: plain transcript, used for `plainText` and — when `richTextData` is nil — encoded as the page's rich text on the storage font.
     ///   - richTextData: pre-encoded RTF/RTFD when the engine produced formatting (markdown-based transcribers). `nil` encodes `text`.
-    ///   - boundingBoxesData: legacy line boxes (new imports pass `nil` and supply `visionLayoutData`).
     init(
         pageNumber: Int,
         text: String,
         imageData: Data?,
         originalFileName: String? = nil,
-        boundingBoxesData: Data? = nil,
         richTextData: Data? = nil,
         visionLayoutData: Data? = nil,
         visionTranscript: String? = nil,
@@ -156,7 +164,6 @@ nonisolated final class Page {
         self.createdAt = Date()
         self.isDone = false
         self.thumbnailData = nil
-        self.boundingBoxesData = boundingBoxesData
         let now = Date()
         self.lastModified = now
         self.uuid = UUID()
@@ -195,15 +202,6 @@ nonisolated final class Page {
         set { recognitionStateRaw = newValue.rawValue }
     }
 
-    /// Decode stored legacy bounding boxes (1.x/2.0 imports). New imports use `visionLayout`.
-    var boundingBoxes: [CGRect] {
-        guard let data = boundingBoxesData,
-              let boxes = try? JSONDecoder().decode([CGRect].self, from: data) else {
-            return []
-        }
-        return boxes
-    }
-
     /// Decodes the structured Vision layout, if this page has one (2.0+ imports).
     var visionLayout: VisionDocumentLayout? {
         VisionDocumentLayout.decode(visionLayoutData)
@@ -237,6 +235,8 @@ nonisolated final class Page {
     }
 
     /// The image bytes this page draws from — its own, or the scan it shares with its facing page. **Every reader of a page's image goes through this (or `imageSource`), never `imageData` directly**, or separated pages show nothing.
+    ///
+    /// What is read here stays in memory for as long as the page object does. Code that shows or reads one page after another uses `loadImageSource()` (PageImageLoading.swift), which leaves nothing behind.
     var sourceImageData: Data? {
         imageData ?? sharedScan?.imageData
     }
@@ -267,9 +267,9 @@ nonisolated final class Page {
         createdAt = lastModified
     }
 
-    /// The localized "Page N" label used by thumbnails, the page grid, rotors, and accessibility labels.
+    /// "Page N" by the page's place in the project, whatever is printed on it: for file names. On screen a page goes by its `displayLabel`.
     var title: String {
-        String(localized: "Page \(pageNumber)", comment: "Thumbnail label with page number")
+        PageDisplayLabel.plain(number: pageNumber, total: pageNumber).short
     }
 
     /// The number printed on the physical page, per the project's numbering settings (`PageNumbering`), e.g. "iv" for front matter or "17" once counting starts. `nil` when the project hasn't configured printed numbering.
@@ -295,7 +295,7 @@ nonisolated enum PageRecognitionState: Int, Sendable {
     case recognized = 0
     /// The page is waiting to be read: it shows its image, and the text panel shows progress instead of an editor.
     case pending = 1
-    /// The page was read and no text was found. The text panel offers to add some instead of showing an empty editor.
+    /// The page has no text: none was found, it was imported without, or it couldn't be read (`Page.ocrEngine` says which). The text panel offers to add some instead of showing an empty editor.
     case empty = 2
 }
 
@@ -316,7 +316,7 @@ nonisolated final class Document {
     var cachedStorageBytes: Int64 = 0
 
     /// Pre-computed cache of all page text data for efficient export.
-    /// Stored as JSON-encoded `TextExportCache` to avoid loading individual page external storage files.
+    /// Stored as an encoded `TextExportCache` (JSON up to 1.6, a property list since) to avoid loading individual page external storage files.
     /// See `TextExportCacheService` for cache management.
     @Attribute(.externalStorage)
     var textExportCache: Data?
@@ -334,9 +334,6 @@ nonisolated final class Document {
     ///
     /// Earlier schema-3 development builds wrote position-based ranges into this same field (plan version 1); `printedNumbering` converts those on read and `ProjectMaintenance` rewrites them at launch. See `PageNumbering.swift`.
     var printedNumberingData: Data?
-
-    /// `true` when `name` was proposed by the on-device model (`ProjectTitleSuggester`) and the user hasn't renamed it since. Renaming by hand clears it, so an automatic pass never overwrites a user's title.
-    var isAutoTitled: Bool = false
 
     /// Original scans shared by pages that Smart Separate split apart (`SharedScan.swift`). Cascade: deleting the project deletes them.
     @Relationship(deleteRule: .cascade, inverse: \SharedScan.document)
@@ -367,18 +364,35 @@ nonisolated final class Document {
     /// ⚠️ **Walking `pages` loads every page's whole row**, and a row holds the page's thumbnail and both plain transcripts inline (only the scan and the rich text are external files). Measured on a 3,000-page library: about 150 MB to read one integer per page. Home's cards, the launch-time integrity pass, the uuid backfill, and the Spotlight fingerprints all did exactly that, for every project.
     ///
     /// So the pages are fetched first with only those columns (`propertiesToFetch`), and the relationship is read while they are held: SwiftData hands back the page objects it already has instead of loading them again (the same walk then costs about 6 MB). The result is the relationship's own array — same pages, same observation, same pending changes as `unwrappedPages`. Reading any other property of one of these pages loads that page's row, which is the point: the card that shows one thumbnail loads one. If the fetch can't run (no context yet, a store that refuses it) this is simply `unwrappedPages`.
+    ///
+    /// Without the pages another device has deleted. They stay in the relationship until the project is fetched again, and a card on Home that was drawn in the meantime ended the app (ModelLiveness.swift). A page the fetch didn't return isn't necessarily gone, since it can have changes that aren't saved yet, so the store is asked about each of those. There normally are none.
     func lightweightPages() -> [Page] {
         guard let modelContext else { return unwrappedPages }
         let id = persistentModelID
         var descriptor = FetchDescriptor<Page>(predicate: #Predicate { $0.document?.persistentModelID == id })
         descriptor.propertiesToFetch = [\.pageNumber, \.isDone, \.lastModified, \.uuid, \.plainTextUpdatedAt, \.originalFileName, \.splitPosition, \.sectionTitle, \.recognitionStateRaw]
-        let loaded = try? modelContext.fetch(descriptor)
-        return withExtendedLifetime(loaded) { unwrappedPages }
+        guard let loaded = try? modelContext.fetch(descriptor) else { return unwrappedPages }
+        return withExtendedLifetime(loaded) {
+            let pages = unwrappedPages
+            let loadedIDs = Set(loaded.map(\.persistentModelID))
+            guard !pages.allSatisfy({ loadedIDs.contains($0.persistentModelID) }) else { return pages }
+            // One question instead of one for every page.
+            guard existsInStore else { return [] }
+            return pages.filter { loadedIDs.contains($0.persistentModelID) || $0.existsInStore }
+        }
     }
 
-    /// Pages sorted by page number — the order every list, export, and the Digest show.
+    /// Has the context look up the project and all its pages again. **Call it before changing anything about pages that have been held for a while, and before comparing what they say with what they said earlier in order to write to them** (for a single page, `refetch()` on it does). A change from another device is in the store, while an object someone is holding goes on saying what it said until its row is fetched. The comparison finds nothing new, and the save writes the whole row, whichever property was changed: marking a page as reviewed puts its old text over the correction.
+    ///
+    /// Two queries, however many pages there are. The project's own row says which pages it has: those deleted elsewhere are out of the list afterwards, and can't be read by mistake (ModelLiveness.swift). Fetching only the pages' small columns is enough: the rest of a row that has changed is read again when it is asked for (tried on macOS 27.4, the external files too). An object with unsaved changes stays as it is, so a project that has some goes on listing the pages deleted elsewhere. Where whole pages are read or changed, go over `pagesInStore()`, which leaves them out either way.
+    func refetchWithPages() {
+        refetch()
+        _ = lightweightPages()
+    }
+
+    /// The project's pages in page order (`inPageOrder()`) — the order every list, export, and the Digest show.
     var sortedPages: [Page] {
-        unwrappedPages.sorted { $0.pageNumber < $1.pageNumber }
+        unwrappedPages.inPageOrder()
     }
 
     /// Typed view of `printedNumberingData`. Setting `nil` turns printed numbering off.
@@ -386,11 +400,6 @@ nonisolated final class Document {
     var printedNumbering: PrintedNumberingPlan? {
         get { PrintedNumberingPlan.decode(printedNumberingData, pages: sortedPages) }
         set { printedNumberingData = newValue?.encoded() }
-    }
-
-    /// Printed label for every numbered page, keyed by project page number — one resolution of the plan for callers that draw many pages. Empty when printed numbering is off.
-    func printedPageLabels() -> [Int: String] {
-        pageLabels().printed
     }
 
     /// Every page's on-screen name, resolved once: what the sidebar, the page grid, the text panel header, the page menus, and export all show. See `PageDisplayLabel`.
@@ -401,7 +410,8 @@ nonisolated final class Document {
         guard let plan = PrintedNumberingPlan.decode(printedNumberingData, pages: pages) else {
             return PageLabels(total: total, isNumbered: false, printed: [:])
         }
-        return PageLabels(total: total, isNumbered: true, printed: plan.resolved(against: pages).labels(pageCount: pages.count))
+        // Up to the highest number there is, not the number of pages: the two differ while pages are arriving, and while an insertion has moved the later pages up but not put its own in yet.
+        return PageLabels(total: total, isNumbered: true, printed: plan.resolved(against: pages).labels(pageCount: pages.last?.pageNumber ?? 0))
     }
 
     /// Pages that are still waiting to be read.
@@ -412,18 +422,6 @@ nonisolated final class Document {
     /// Non-optional shared scans for convenient read access.
     var unwrappedSharedScans: [SharedScan] {
         sharedScans ?? []
-    }
-
-    /// Every artwork capture in the project that is still flagged as a draft, in page order — the export panel lists these as "revisit this page" reminders.
-    var draftCaptures: [PageCapture] {
-        sortedPages.flatMap { page in
-            page.unwrappedCaptures.filter(\.isDraft).sorted { $0.createdAt < $1.createdAt }
-        }
-    }
-
-    /// Pages that begin a chapter/section, in page order.
-    var chapterStartPages: [Page] {
-        sortedPages.filter { $0.sectionTitle != nil }
     }
 
     // MARK: - Computed Properties
@@ -438,10 +436,9 @@ nonisolated final class Document {
         [lastModifiedPage?.lastModified, lastModified, createdAt].compactMap { $0 }.max() ?? createdAt
     }
 
-    /// Completion percentage as integer (0-100)
-    var completionPercentage: Int {
-        guard totalPages > 0 else { return 0 }
-        return Int(Double(lightweightPages().count(where: \.isDone)) / Double(totalPages) * 100)
+    /// How much of a project has been reviewed, in percent. Rounded down, so that 100 % means every page. In whole numbers: `Int(29.0 / 100 * 100)` is 28.
+    static func percentReviewed(_ reviewed: Int, of total: Int) -> Int {
+        total > 0 ? reviewed * 100 / total : 0
     }
 
     /// Formatted storage size string (e.g., "45.2 MB")
@@ -451,7 +448,7 @@ nonisolated final class Document {
 
     /// Recounts the cached storage size from every page.
     ///
-    /// **Expensive: this reads every page's full-size image from external storage, on the calling actor.** It is for operations that have touched every image anyway (Optimize Images). A change to one page — deleting it, separating or rejoining it, adding or removing a capture — must use `adjustStorageSize(by:)` with `Page.storageBytes` instead: recounting after deleting one page of a 300-page project used to load 300 images on the main actor.
+    /// **Expensive: this reads every page's full-size image from external storage, on the calling actor.** Nothing in the app does that; the tests check the figure kept in small steps against it. A change to one page — deleting it, optimizing its image, separating or rejoining it, adding or removing a capture — must use `adjustStorageSize(by:)` with `Page.storageBytes` instead: recounting after deleting one page of a 300-page project used to load 300 images on the main actor.
     func recalculateStorageSize() {
         var totalBytes: Int64 = 0
         for page in unwrappedPages {
@@ -470,6 +467,26 @@ nonisolated final class Document {
     /// Moves the cached storage size by what was just added (positive) or removed (negative).
     func adjustStorageSize(by delta: Int64) {
         cachedStorageBytes = max(0, cachedStorageBytes + delta)
+    }
+}
+
+// MARK: - Page order
+
+nonisolated extension Sequence<Page> {
+    /// The pages by page number. **The one place that says what page order is**: whatever lists, exports or renumbers pages sorts them with this, so that no two of them can disagree.
+    ///
+    /// Two pages can have the same number for a while: two devices that each added a page while offline both called it number 11. Those go by identity, and then by date, which come out the same on every device. When such pages are renumbered, each device gives them the same new numbers.
+    ///
+    /// Each number is read once and compared as a plain value. Reading a model's property is slow, and a sort's comparison would do it twice each time: 26 ms for a thousand pages against 1.5 ms, several times per page turn.
+    func inPageOrder() -> [Page] {
+        map { (number: $0.pageNumber, page: $0) }
+            .sorted { $0.number != $1.number ? $0.number < $1.number : Self.precedes($0.page, sameNumbered: $1.page) }
+            .map(\.page)
+    }
+
+    private static func precedes(_ page: Page, sameNumbered other: Page) -> Bool {
+        let (id, otherID) = (page.uuid?.uuidString ?? "", other.uuid?.uuidString ?? "")
+        return id != otherID ? id < otherID : page.createdAt < other.createdAt
     }
 }
 

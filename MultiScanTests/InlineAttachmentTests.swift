@@ -37,7 +37,8 @@ struct InlineAttachmentTests {
         #expect(table.columnCount == 2)
         #expect(table.rows[2] == ["Pears", ""])
         #expect(table.tabSeparatedText == "Name\tQty\nApples\t3\nPears\t")
-        #expect(table.markdown.hasPrefix("| Name | Qty |\n| --- | --- |"))
+        // A row is one line, whatever was typed into its cells.
+        #expect(TextTableModel(rows: [["Item", "Price"], ["Two\nlines", "5"], ["a\tb\r\nc", "\n"]]).tabSeparatedText == "Item\tPrice\nTwo lines\t5\na b c\t")
         let attachment = try #require(InlineAttachments.makeTableAttachment(table))
         #expect(InlineAttachments.kind(of: attachment) == .table(table))
     }
@@ -88,7 +89,7 @@ struct InlineAttachmentTests {
         let id = UUID()
         let snapshotText = RichTextArchiver.richTextData(from: textWithCapture(id))
         var snapshot = TextExporter.PageSnapshot(pageNumber: 1, fileName: nil, textData: snapshotText, wordCount: nil, charCount: nil)
-        snapshot.captures = [TextExporter.CaptureSnapshot(id: id, imageData: nil, isDraft: true, caption: nil, reminder: "Illustration on page 1")]
+        snapshot.captures = [TextExporter.CaptureSnapshot(id: id, imageData: nil, isDraft: true, reminder: "Illustration on page 1")]
         snapshot.sectionTitle = "Chapter One"
 
         var options = ExportOptions.simple(separatePages: false)
@@ -132,7 +133,8 @@ struct InlineAttachmentTests {
         pageText.append(NSAttributedString(string: "\nText after the picture.", attributes: [.font: font]))
 
         let snapshot = TextExporter.PageSnapshot(pageNumber: 1, fileName: "page.jpg", textData: RichTextArchiver.richTextData(from: pageText), wordCount: nil, charCount: nil)
-        let digest = await DigestComposer.compose(from: [snapshot], typography: .default).attributedText
+        let content = await DigestComposer.content(from: [snapshot], showsChapterHeadings: true, showsPageMarkers: false)
+        let digest = await DigestComposer.typeset(content, typography: .default).attributedText
 
         // Still the reference the attachment views draw from — not the words "[Illustration]".
         #expect(InlineAttachments.captureIDs(in: digest) == [captureID])

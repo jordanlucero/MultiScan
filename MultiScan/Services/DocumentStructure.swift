@@ -19,10 +19,10 @@
 //  All of them come as plain strings, and the same code reads them all.
 //
 //  ## Order
-//  Page numbers first: they need nothing. Then running heads, which are judged by their place beside the numbers. Then the numbers once more, where a header was found in the middle of a line. Footnotes last, in what is left. `PageTextScan` reads every page once for all of them.
+//  Page numbers first: they need nothing. Then running heads, which are judged by their place beside the numbers. Then the numbers once more, where a header was found in the middle of a line. Footnotes last, in what is left. `ScannedPage` (PageTextScan.swift) reads every page once for all of them.
 //
 //  ## Certain and likely
-//  `isCertain` divides what plainly is page furniture from what merely looks like it (a line two pages happen to begin with, "Amen." at the end of every hymn). Smart Cleanup offers both, since a person decides. What acts without asking takes only the certain: the Digest leaves nothing out on a guess.
+//  `isCertain` divides what plainly is page furniture from what merely looks like it (a line two pages happen to begin with, "Amen." at the end of every hymn, a chapter's "19" at the top of page 190, the name under every letter). Smart Cleanup offers both, since a person decides. What acts without asking takes only the certain: the Digest leaves nothing out on a guess.
 //
 //  ## Speed
 //  Every step is linear in the text: candidates are compared with those of the pages nearby, never with the whole document. That is why the analysis can simply run again after every edit, and there is no incremental version of it to keep right. (Optimized, on an M5 Pro: a 660-page book in 22 ms, 1,400 pages in 70. The analysis before this one compared all lines with each other and took 3.4 seconds for the first.) A Debug build takes many times as long.
@@ -48,8 +48,6 @@ nonisolated struct DocumentStructure: Sendable, Equatable {
     private(set) var pages: [PageStructure] = []
     /// The texts that run along the top or the bottom of several pages.
     private(set) var runningTexts: [RunningText] = []
-    /// The stretches of pages that are numbered in one go: front matter in Roman numerals, then the book.
-    private(set) var numberings: [FoundNumbering] = []
 
     subscript(page pageNumber: Int) -> PageStructure? {
         var low = 0, high = pages.count
@@ -99,6 +97,10 @@ nonisolated struct PageFurniture: Sendable, Equatable {
     var line: Int
     var isAtTop: Bool
     var isCertain: Bool
+    /// How much text there is behind it on its page. With where it begins, this tells it from another line with the same words when the page was edited in between (`SmartCleanupOption.asOffered(by:)`).
+    var lengthAfter = 0
+    /// How many other lines of its page begin or end with the same words. One fewer than there were, and it may be this one that is gone, and another that stands in its place (`SmartCleanupOption.asOffered(by:)`).
+    var copies = 0
 
     /// How much of `before` and `after` is kept.
     static let contextLength = 24
@@ -157,7 +159,6 @@ nonisolated extension DocumentStructure {
         PageNumberFinder.addNumbers(besides: heads.heads, on: scanned, to: &numbers)
 
         var structure = DocumentStructure()
-        structure.numberings = numbers.numberings
         structure.runningTexts = heads.texts.map { text in
             RunningText(
                 text: text.display, title: text.core, pages: text.pages.map { scanned[$0].pageNumber },
@@ -168,11 +169,18 @@ nonisolated extension DocumentStructure {
             let page = scanned[index]
             func piece(_ kind: PageFurniture.Kind, _ range: Range<Int>, line: Int, isCertain: Bool) -> PageFurniture {
                 let whole = page.lines[line].range
+                let units = page.units[range]
+                let copies = page.lines.indices.count { other in
+                    guard other != line else { return false }
+                    let text = page.units[page.lines[other].range]
+                    return text.starts(with: units) || text.suffix(units.count).elementsEqual(units)
+                }
                 return PageFurniture(
                     kind: kind, text: page.string(range), range: NSRange(range),
                     before: page.string(max(whole.lowerBound, range.lowerBound - PageFurniture.contextLength)..<range.lowerBound),
                     after: page.string(range.upperBound..<min(whole.upperBound, range.upperBound + PageFurniture.contextLength)),
-                    line: line, isAtTop: line * 2 < page.lines.count, isCertain: isCertain
+                    line: line, isAtTop: line * 2 < page.lines.count, isCertain: isCertain,
+                    lengthAfter: page.units.count - range.upperBound, copies: copies
                 )
             }
             let pieces = numbers.numbers[index].map { piece(.pageNumber($0.value), $0.range, line: $0.line, isCertain: $0.isCertain) }
@@ -182,7 +190,7 @@ nonisolated extension DocumentStructure {
         let notes = FootnoteFinder.find(
             in: scanned,
             furniture: furniture.map { $0.map { $0.range.lowerBound..<$0.range.upperBound } },
-            seams: scanned.indices.map { seam(of: scanned[$0], numbers: numbers.numbers[$0], heads: heads.heads[$0]) },
+            seams: scanned.indices.map { seam(numbers: numbers.numbers[$0], heads: heads.heads[$0]) },
             smallPrint: scanned.map { smallPrint[$0.pageNumber] }
         )
         structure.pages = scanned.indices.map { index in
@@ -207,7 +215,7 @@ nonisolated extension DocumentStructure {
     }
 
     /// On a scan that shows two pages, the line the second one begins with. Such a scan has two page numbers, one after the other.
-    private static func seam(of page: ScannedPage, numbers: [FoundPageNumber], heads: [FoundHead]) -> Int? {
+    private static func seam(numbers: [FoundPageNumber], heads: [FoundHead]) -> Int? {
         guard let first = numbers.first, let second = numbers.last, second.value == first.value + 1, second.line > first.line else { return nil }
         // Printed at the foot, the first number is the end of the first page; at the top, the second one is the beginning of the second, with whatever header stands over it.
         if first.line >= RunningHeadFinder.edgeDepth { return first.line + 1 }

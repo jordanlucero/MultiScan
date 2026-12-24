@@ -14,9 +14,12 @@ struct ShareView: View {
         VStack(spacing: 16) {
             switch model.phase {
             case .sending(let completed):
-                ProgressView(value: Double(completed), total: Double(max(model.itemCount, 1))) {
-                    Text("Sending to MultiScan…")
-                }
+                progress(completed: completed)
+                // A file that has to come from iCloud first can keep the sheet up for a long time.
+                Button("Cancel", role: .cancel) { model.cancel() }
+                    .keyboardShortcut(.cancelAction)
+            case .opening:
+                progress(completed: model.itemCount)
             case .finished:
                 Label("Sent to MultiScan", systemImage: "checkmark.circle.fill")
                     .font(.headline)
@@ -28,13 +31,17 @@ struct ShareView: View {
             }
                 .buttonStyle(.glassProminent)
                 .keyboardShortcut(.defaultAction)
-            case .failed:
+            case .failed(let reason):
                 Label(
                     model.itemCount == 0
                         ? "There are no images or PDFs to scan."
                         : "These items couldn’t be added to MultiScan.",
                     systemImage: "exclamationmark.triangle.fill"
                 )
+                if let reason {
+                    Text(reason)
+                        .foregroundStyle(.secondary)
+                }
                 Button { model.cancel() } label: {
                 Image(systemName: "xmark")
             }
@@ -50,5 +57,11 @@ struct ShareView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         #endif
         .task { await model.send() }
+    }
+
+    private func progress(completed: Int) -> some View {
+        ProgressView(value: Double(completed), total: Double(max(model.itemCount, 1))) {
+            Text("Sending to MultiScan…")
+        }
     }
 }

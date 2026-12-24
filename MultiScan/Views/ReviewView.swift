@@ -14,7 +14,7 @@
 //  - **What is drawn on top of the page** (`overlay`, a `ReviewOverlay` — see `ReviewOverlay.swift`): a mode of the viewer rather than a sheet over it. The view dims slightly, the overlay draws on the page and takes the pointer there, and the status bar at the top says what it expects. This view owns the one that is up, hands it to `ImageViewer`, and takes it down when another page comes on screen, on Cancel / Escape, or when the overlay says it is done. **Artwork capture** is the first (`ArtworkCaptureOverlay.swift`): started from the viewer's context menu (a rectangle around that spot), the Edit menu or the toolbar's Capture Artwork tool (which also end it), or an illustration's "Recapture…". On completion the reference attachment goes into the live editor (`PageTextController.insertCapture`) when the captured page is the one in it, or into the page's stored text otherwise. On iPhone the text sheet steps aside for an overlay, as it does for a sheet.
 //  - **The Line Guide** (`lineGuide`, `LineGuideOverlay.swift`) is an overlay too, but a way of looking at every page rather than something done to one, so it is kept beside `overlay`, not in it: it is on for as long as View ▸ Line Guide is (`showLineGuide`, a stored preference like the other View toggles), follows the page on screen and its editor (`followLineGuide`), is what the viewer shows whenever nothing else is up (`shownOverlay`), and leaves the iPhone's text sheet where it is — the sheet is what it follows. There the viewer is told where the sheet begins (`textSheet`), so that a line under it can be scrolled out.
 //  - **Digest** (`showDigest`) and **Page Numbering** (`showPageNumbering`) — reachable from the menu bar through `FocusedValues`. **A chapter's title is typed in the page list**, not in a dialog here: Mark Chapter Start / Edit Chapter Title (toolbar, Edit menu, page menus) call `NavigationState.beginTitlingChapter`, and this view only makes sure the list is on screen — it shows the thumbnail sidebar if it was hidden, and on iPhone opens the page grid. Digest's entry points are View ▸ Read in Digest in the menu bar (macOS and iPadOS) and the toolbar's Digest tool: a button in the iPad's bar with low visibility priority (the first thing to fold into the overflow menu when space runs out), an item of the iPhone's overflow menu, and on the Mac an optional button that starts out in the customization palette.
-//  - **A project that is still being imported** can be open here. `activity` is the import's live state (`ProjectImportPipeline.activity(for:)`); a new project opens on the **Import Status** view (`NavigationState.showsImportStatus`), which takes the viewer's place until a page is chosen. The import inserts pages and may separate scans while the project is on screen, so this view never assumes the page list is settled: it re-reads the page order whenever the activity's `structureVersion` moves (`NavigationState.pagesDidChange()`, which stays on the page that was showing), and a page that is waiting to be read has **no** text controller — one is made the moment the page has text.
+//  - **A project that is still being imported** can be open here. `activity` is the import's live state (`ProjectImportPipeline.activity(for:)`); a new project opens on the **Import Status** view (`NavigationState.showsImportStatus`), which takes the viewer's place until a page is chosen. The import inserts pages and may separate scans while the project is on screen, so this view never assumes the page list is settled: it re-reads the page order whenever the activity's `structureVersion` moves, or the pages change for any other reason (`PageOrderFollower`; `NavigationState.pagesDidChange()` stays on the page that was showing), and a page that is waiting to be read has **no** text controller — one is made the moment the page has text.
 //  - **Smart Separate after import** (`smartSeparate`) and the page operations that rewrite text behind the editor — rejoining separated pages, reading a page again, restoring Apple Vision's text (`perform`; rejoining and restoring go through `pendingOperation` and a confirmation first). All of them are offered through one `PageActions` value (`pageActions`) handed to the sidebar, the page grid, the iOS overflow menu, and — via `FocusedValues.pageActions` — the menu bar.
 //  - **Several pages at once.** The page lists can select several pages (`NavigationState.selection`, `PageSelection.swift`), and everything here that acts on "the page" acts on `NavigationState.actionPages` — the selection when there is one, else the page on screen. The operations that rewrite text take a list of pages (`PageOperation`), run through it one page after another while the spinner at the top says which pages and how far along (`OperationProgress`, with Stop), and register **one** undo action for the lot. Deleting pages and rejoining separated pages can be undone too (`NavigationState.deletePages`, `registerStructureChanges`). The export panel opens on the selected pages when asked to (`exportPages`) and can always be switched back to the whole project.
 //  - **Recognize Text Again asks nothing about the text it replaces — it can be undone** (so can Restore Apple Vision Text): `perform` registers the replacement with the window's undo manager (`NavigationState.registerTextReplacement`) and gives the editor it rebuilds the same action as the start of its history (`PageTextController.historyOrigin`), so ⌘Z finds it wherever the focus is. What it *does* ask, with Settings ▸ OCR Engine ▸ Always ask which model to use on (or Option held), is which model (`ProjectImportPipeline.chooseEngine`) — and closing that sheet calls it off.
@@ -22,6 +22,8 @@
 
 import SwiftUI
 import SwiftData
+import Combine
+import CoreData
 import PhotosUI
 import UniformTypeIdentifiers
 import AppIntents
@@ -34,6 +36,7 @@ struct ReviewView: View {
     @Environment(\.undoManager) private var undoManager
     @Environment(\.scenePhase) private var scenePhase
     @Environment(AppRouter.self) private var router
+    @Environment(\.routerWindow) private var window
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #else
@@ -49,6 +52,8 @@ struct ReviewView: View {
 
     /// Smart Cleanup analysis + edits for this project.
     @State private var cleanup: SmartCleanupModel
+    /// A suggestion being applied (`applyCleanupOption`).
+    @State private var cleanupTask: Task<Void, Never>?
 
     /// Shared import → OCR pipeline (also used by Home and the "Start New Project" intent).
     private let pipeline = ProjectImportPipeline.shared
@@ -70,11 +75,10 @@ struct ReviewView: View {
     @State private var selectedPhotos: [PhotosPickerItem] = []
     /// Whether Option was held as pages were added: the user is then asked which model reads them, whatever is remembered or set.
     @State private var modelQuestionKey = ModelQuestionKey()
-    /// Where the photos being picked go (nil = append), taken from `insertAfterPageNumber` when the picker opens.
-    @State private var photosInsertAfter: Int?
-    /// Additions of pages that have been asked for and aren't finished. They run one after another (`enqueueAddition`); while there are any, the page list shows its "Adding pages…" spinner.
+    /// Where the photos being picked go (nil = append), taken from `insertion` when the picker opens.
+    @State private var photosInsertion: PageInsertion?
+    /// Additions of pages that have been asked for and aren't finished. See `enqueueAddition`; while there are any, the page list shows its "Adding pages…" spinner.
     @State private var pendingAdditions = 0
-    @State private var additionsTail: Task<Void, Never>?
 
     // 2.0 sessions
     /// What is drawn on top of the page, if the viewer is in such a mode — capturing artwork, so far. See `ReviewOverlay.swift`.
@@ -95,11 +99,13 @@ struct ReviewView: View {
     /// The page on screen when a separation started; navigation is pinned to it while later pages are renumbered.
     @State private var pageBeforeSeparation: PersistentIdentifier?
     /// A page operation waiting for the user's confirmation (rejoining, restoring Apple Vision's text).
-    @State private var pendingOperation: PageOperation?
+    @State private var pendingOperation: PendingOperation?
     /// A page operation has been started and hasn't ended — from the moment it is chosen, which for Recognize Text Again can be a while before anything is read (the model question).
     @State private var isPerformingOperation = false
     /// The separated page whose original (whole) scan is being shown.
     @State private var originalScanPage: Page?
+    /// That sheet's zoom, which the menu bar's commands act on while it is up.
+    @State private var originalScanZoom = ImageZoomController()
     /// Shown while a page operation runs: what is being done, to which pages, and how far along.
     @State private var operationProgress: OperationProgress?
     /// The running page operation, so that Stop can end it after the page it is on.
@@ -110,14 +116,19 @@ struct ReviewView: View {
     @State private var exportSelection: [PersistentIdentifier] = []
     @State private var exportStartsWithSelection = false
 
-    /// Page number to insert new pages after (nil = append to end). Set by the iOS insert menus.
-    @State private var insertAfterPageNumber: Int?
+    /// Where the pages about to be picked go (nil = append to end). Set by the iOS insert menus.
+    @State private var insertion: PageInsertion?
+
+    /// Whether the project is still open here, for work that ends after it was closed.
+    @State private var session = ReviewSession()
 
     /// What the page menus declared here (the iOS overflow menu) have asked for: the printed-number alert and the share sheet.
     @State private var menuRequests = PageMenuRequests()
 
     // Compact layout: the text panel is a persistent sheet that steps aside while another sheet is up.
     @State private var showTextSheet = true
+    /// When it last came back up (`alertDelay`).
+    @State private var textSheetReturned: ContinuousClock.Instant?
     @State private var showPageGrid = false
 
     // AppStorage-backed so the View menu toggles and the toolbar share one source of truth.
@@ -132,10 +143,13 @@ struct ReviewView: View {
         _cleanup = State(initialValue: SmartCleanupModel(document: document))
     }
 
-    /// A confirmation dialog or alert declared on this view is up (or about to be).
+    /// A confirmation dialog or alert is up (or about to be): one of this view's, or one of the views around it (`RootView`, `ContentView`). Theirs take down whatever sheet is up here, and a text sheet raised over one takes that down in turn, unread (a small copy of these views in the simulator, iOS 27.3).
     private var isShowingDialog: Bool {
         pendingOperation != nil || operationError != nil || showDeletePageConfirmation
-            || menuRequests.printedNumberPage != nil || pipeline.engineRequest != nil
+            || menuRequests.printedNumberPage != nil || menuRequests.isPrintedNumberRefused
+            || navigationState.incompleteProjectQuestion != nil
+            // The app's own: "which model?" and the alerts in `ContentView`.
+            || (router.showsDialogs(in: window) && router.isDialogUp())
     }
 
     /// The import running in this project, if one is (a new project still being read, or pages being added).
@@ -198,24 +212,27 @@ struct ReviewView: View {
             .overlay(alignment: .top) { statusBar }
             #endif
             .animation(.default, value: operationProgress)
-            .sheet(isPresented: Bindable(smartSeparate).isPresented, onDismiss: restoreTextSheet) {
+            .sheet(isPresented: Bindable(smartSeparate).isPresented, onDismiss: {
+                smartSeparate.sheetDidClose()
+                restoreTextSheet()
+            }) {
                 SmartSeparateSheet(model: smartSeparate)
             }
             .sheet(item: $originalScanPage, onDismiss: restoreTextSheet) { page in
-                OriginalScanView(page: page)
+                OriginalScanView(page: page, zoomController: originalScanZoom)
             }
             .confirmationDialog(
-                pendingOperation?.confirmation?.title ?? "",
+                pendingOperation?.title ?? "",
                 isPresented: Binding(get: { pendingOperation != nil }, set: { if !$0 { pendingOperation = nil } }),
                 titleVisibility: .visible,
                 presenting: pendingOperation
-            ) { operation in
-                Button(operation.confirmation?.confirmLabel ?? "") { perform(operation) }
+            ) { pending in
+                Button(pending.confirmLabel) { perform(pending.operation) }
                 Button("Cancel", role: .cancel) {}
-            } message: { operation in
-                Text(operation.confirmation?.message ?? "")
+            } message: { pending in
+                Text(pending.message)
             }
-            .alert("Couldn't Finish", isPresented: Binding(get: { operationError != nil }, set: { if !$0 { operationError = nil } })) {
+            .alert("Couldn’t Finish", isPresented: Binding(get: { operationError != nil }, set: { if !$0 { operationError = nil } })) {
                 Button("OK") {}
             } message: {
                 Text(operationError ?? "")
@@ -230,21 +247,23 @@ struct ReviewView: View {
             // The system picker itself, straight from the command — no sheet of our own with a "Select Photos" button in front of it.
             .photoPagesPicker(isPresented: $showAddFromPhotos, selection: $selectedPhotos)
             .onChange(of: showAddFromPhotos) { _, showing in
+                guard pickerMayOpen(showing, closing: $showAddFromPhotos) else { return }
                 // Where these photos go is fixed when the picker opens, so a cancelled "Insert Pages Before/After" can't decide where the next addition goes (the picker reports no cancellation of its own).
                 if showing {
-                    photosInsertAfter = takeInsertPosition()
+                    photosInsertion = takeInsertion()
                     modelQuestionKey.commandChosen()
                 }
             }
             .onChange(of: showAddFromFiles) { _, showing in
+                guard pickerMayOpen(showing, closing: $showAddFromFiles) else { return }
                 if showing { modelQuestionKey.commandChosen() }
             }
             .onChange(of: selectedPhotos) { _, items in
                 // The picker has closed; the page list's spinner takes over from here.
                 guard !items.isEmpty else { return }
                 selectedPhotos = []
-                addPages(photos: items, insertAfter: photosInsertAfter)
-                photosInsertAfter = nil
+                addPages(photos: items, insertion: photosInsertion)
+                photosInsertion = nil
             }
             .sheet(isPresented: $showPageNumbering, onDismiss: restoreTextSheet) {
                 PageNumberingSettingsView(document: document)
@@ -265,7 +284,7 @@ struct ReviewView: View {
                 handleFileImport(result)
             } onCancellation: {
                 // An "Insert Pages Before/After" that was cancelled must not decide where the next addition goes.
-                insertAfterPageNumber = nil
+                insertion = nil
             }
     }
 
@@ -274,10 +293,12 @@ struct ReviewView: View {
         content
             // Edit ▸ Delete Page… and the toolbar's Delete tool: the page on screen, or the selected pages.
             .modifier(DeleteActionPagesDialog(isPresented: $showDeletePageConfirmation, navigationState: navigationState))
-            .printedPageNumberEditor(page: Bindable(menuRequests).printedNumberPage, draft: Bindable(menuRequests).printedNumberDraft)
+            .printedPageNumberEditor(menuRequests)
             .exportShareSheet(item: Bindable(menuRequests).shareItem)
-            // "Which model?" for pages added here. The page grid asks for itself while it is up.
-            .engineChoicePrompt(isActive: !showPageGrid)
+            // "Which model?" for pages added here. The page grid asks for itself while it is up, and so does the question after it. (The grid is only there in the compact layout.)
+            .engineChoicePrompt(isActive: !(isCompact && showPageGrid))
+            // Before the pages of a project that hasn't arrived completely are changed.
+            .incompleteProjectQuestion(for: navigationState, isActive: !(isCompact && showPageGrid))
     }
 
     /// Session start/stop, the compact text sheet's choreography, and save protection.
@@ -304,6 +325,7 @@ struct ReviewView: View {
             }
             .onAppear(perform: start)
             .onDisappear {
+                session.isClosed = true
                 overlay = nil
                 lineGuide?.end()
                 lineGuide = nil
@@ -313,6 +335,9 @@ struct ReviewView: View {
                 navigationState.forgetUndo()
                 stopFollowingTextReplacements()
                 operationTask?.cancel()
+                cleanupTask?.cancel()
+                // Pages being separated are otherwise finished without this view. Not when "Update Required" has taken its place: there is nothing to finish then, only pages to read for nothing.
+                if !AppModelContainer.isStoreUsable { smartSeparate.cancel() }
             }
             .onChange(of: navigationState.currentPage) { _, page in
                 // An overlay is about one page: it goes when another comes on screen.
@@ -333,12 +358,9 @@ struct ReviewView: View {
                 navigationState.undoManager = newValue
             }
             .onChange(of: showExportPanel) { _, showing in
-                if showing {
-                    showTextSheet = false
-                    // Opened from the menu bar, which only flips the flag: with pages selected, the panel offers them too.
-                    if !exportStartsWithSelection, exportSelection.isEmpty {
-                        exportSelection = navigationState.selectedPages.map(\.persistentModelID)
-                    }
+                // Opened from the menu bar, which only flips the flag: with pages selected, the panel offers them too.
+                if showing, !exportStartsWithSelection, exportSelection.isEmpty {
+                    exportSelection = navigationState.selectedPages.map(\.persistentModelID)
                 }
             }
             .onChange(of: showThumbnails) { _, showing in
@@ -346,46 +368,54 @@ struct ReviewView: View {
                 if !showing { navigationState.selection.end() }
             }
             .onChange(of: showDigest) { _, showing in
-                if showing { textController?.saveNow(); showTextSheet = false }
+                if showing { textController?.saveNow() }
             }
             #if DEBUG
             .onChange(of: showFootnotes) { _, showing in
-                if showing { textController?.saveNow(); showTextSheet = false }
+                if showing { textController?.saveNow() }
             }
             #endif
-            .onChange(of: showPageNumbering) { _, showing in
-                if showing { showTextSheet = false }
-            }
-            .onChange(of: smartSeparate.isPresented) { _, showing in
-                if showing { showTextSheet = false }
-            }
-            .onChange(of: originalScanPage == nil) { _, isNil in
-                if !isNil { showTextSheet = false }
+            // iPhone: the persistent text sheet holds this view's one presentation slot, so another sheet, a dialog or an alert declared here cannot appear while it is up (verified in the simulator — the confirmation simply never showed). And it covers the lower part of the page, which an overlay is drawn on. It steps aside for all of them, here, and comes back when nothing is left that needs its place (`restoreTextSheet`): after a sheet that is once the sheet has gone, in its `onDismiss`; what has none follows.
+            .onChange(of: isTextSheetAway) { _, isAway in
+                if isAway { showTextSheet = false }
             }
             .onChange(of: isShowingDialog) { _, showing in
-                // iPhone: the persistent text sheet holds this view's one presentation slot, so a dialog or alert declared here cannot appear while it is up (verified in the simulator — the confirmation simply never showed). It steps aside and comes back, like it does for the progress popover.
-                // Not while the page grid is up, though: the grid asks "which model?" itself, and the text sheet coming back when that is answered took the grid's place — the grid closed after every addition's question. The grid's own dismissal brings the text sheet back.
-                if isCompact { showTextSheet = !showing && !showPageGrid && overlay == nil }
+                #if os(iOS)
+                // An alert takes a picker down like any sheet, but the file picker's flag stays set, and the text sheet would stay away for it (in the simulator, iOS 27.3).
+                if showing {
+                    showAddFromPhotos = false
+                    showAddFromFiles = false
+                    // Nor does it count as cancelled: the place the file picker was opened for would be where the next addition goes.
+                    insertion = nil
+                }
+                #endif
+                if !showing { restoreTextSheet() }
             }
             .onChange(of: overlay == nil) { _, isNil in
-                // iPhone: the text sheet covers the lower part of the page, and an overlay is drawn on the page. It steps aside as it does for a sheet, and comes back with the overlay's end — unless something else has taken its place meanwhile (that one's own dismissal brings it back).
-                guard isCompact else { return }
-                if !isNil {
-                    showTextSheet = false
-                } else if !isPresentingInPlaceOfTextSheet {
-                    showTextSheet = true
-                }
+                if isNil { restoreTextSheet() }
             }
             #if os(iOS)
             .onChange(of: showProgress) { _, showing in
-                // The popover presents as a sheet on iPhone, where the text sheet must step aside.
-                if isCompact { showTextSheet = !showing && overlay == nil }
+                if !showing { restoreTextSheet() }
             }
             #endif
+            .onChange(of: isCompact) { _, isCompact in
+                // The layout was swapped for the other size class. This view stays, and neither `onAppear` nor `onDisappear` runs. The page grid goes with the compact layout without being dismissed: its flag would bring it back later, and keep "which model?" away until then.
+                if !isCompact { showPageGrid = false }
+                restoreTextSheet()
+                // Only the compact layout always shows the suggestions.
+                scheduleCleanupAnalysis()
+            }
             // Save protection beyond the controller's debounce: backgrounding (iOS apps are rarely quit explicitly) and termination (catches a quit mid-debounce).
             .onChange(of: scenePhase) { _, phase in
                 if phase == .background { saveNow() }
             }
+            #if os(macOS)
+            // Before the app quits, while the user can still be told that it didn't work (`QuitGuard`).
+            .onReceive(NotificationCenter.default.publisher(for: QuitGuard.saveEverything)) { _ in
+                saveNow()
+            }
+            #endif
             .onReceive(NotificationCenter.default.publisher(for: Self.willTerminateNotification)) { _ in
                 saveNow()
             }
@@ -394,6 +424,7 @@ struct ReviewView: View {
     /// Keeping up with an import that is changing the project while it is on screen.
     private func importFollowing(_ content: some View) -> some View {
         content
+            .modifier(PageOrderFollower(document: document, navigationState: navigationState))
             .onChange(of: navigationState.currentPage?.recognitionState) { _, _ in
                 // The page on screen was just read: it gets its editor. (A waiting page has none — see `makeTextController`.)
                 if textController == nil { loadTextController(for: navigationState.currentPage) }
@@ -404,6 +435,7 @@ struct ReviewView: View {
             }
             .onChange(of: navigationState.pageOrderVersion) {
                 // Smart Cleanup's suggestions name pages by number ("remove from pages 10–25"). A reorder, a deletion, or an insertion that leaves the page on screen where it is doesn't come through `loadTextController`, and applying a suggestion made for the old numbering would edit whichever pages hold those numbers now. Dropped and worked out again.
+                cleanup.forgetAnalysis()
                 scheduleCleanupAnalysis()
             }
             .onChange(of: activity == nil) { _, isFinished in
@@ -423,7 +455,7 @@ struct ReviewView: View {
                 // `initial`: also what puts this view on the list when it comes on screen, in front or not.
                 FrontProject.shared.begin(navigationState, isActive: isActive)
             }
-            .onAppear {
+            .onAppear { [progressPopover] in
                 // `weak`: the popover holds this closure, and would hold itself through it.
                 progressPopover.onDetach = { [weak progressPopover, openWindow] contentFrame in
                     guard let progressPopover else { return }
@@ -495,12 +527,13 @@ struct ReviewView: View {
     /// The status bar: a page operation's progress, and under it what the overlay on the page expects next.
     private var statusBar: some View {
         VStack(spacing: 8) {
+            SaveFailureBar()
             if let operationProgress {
                 ReviewStatusBar(status: operationProgress.status) { operationTask?.cancel() }
                     .transition(.opacity)
             }
             if let shownOverlay {
-                OverlayStatusBar(overlay: shownOverlay) { endOverlay() }
+                OverlayStatusBar(overlay: shownOverlay) { cancelOverlay() }
                     .transition(.opacity)
             }
         }
@@ -532,18 +565,17 @@ struct ReviewView: View {
                         document: document,
                         navigationState: navigationState,
                         isAddingPages: isAddingPages,
-                        onAddPhotos: { insertAfter, items in
-                            addPages(photos: items, insertAfter: insertAfter)
+                        onAddPhotos: { insertion, items in
+                            addPages(photos: items, insertion: insertion)
                         },
-                        onAddFiles: { insertAfter, urls in
-                            addPages(fileURLs: urls, insertAfter: insertAfter)
+                        onAddFiles: { insertion, urls in
+                            addPages(fileURLs: urls, insertion: insertion)
                         },
-                        // The grid dismisses itself first; whatever these present waits until it is gone.
-                        actions: pageActions.deferred(by: .milliseconds(350))
+                        onAddFailed: { error in
+                            Task { await showAdditionError(error.localizedDescription, session: session, projectName: document.name) }
+                        },
+                        actions: pageActions
                     )
-                }
-                .onChange(of: showPageGrid) { _, showing in
-                    if showing { showTextSheet = false }
                 }
         }
     }
@@ -558,14 +590,18 @@ struct ReviewView: View {
             } else {
                 ImageViewer(navigationState: navigationState, overlay: shownOverlay, onCaptureArtwork: { point in
                     if let page = navigationState.currentPage { beginCapture(on: page, at: point) }
-                }, textSheet: isCompact && lineGuide != nil ? textSheet : nil)
+                }, textSheet: isCompact && lineGuide != nil ? textSheet : nil, zoomCommandTarget: originalScanPage == nil ? nil : originalScanZoom, onMissingPicture: {
+                    // There is nothing to draw on, and the overlay's status bar would say "Looking for artwork…" for good.
+                    cancelOverlay()
+                    operationError = PageSeparationError.imageUnavailable.localizedDescription
+                })
             }
         }
             // Onscreen awareness: lets Siri/Apple Intelligence refer to "this page".
             .appEntityIdentifier(currentPageEntityIdentifier)
             .toolbarRole(.editor)
             .toolbar(id: ReviewToolbarID.toolbar) { reviewToolbar }
-            .modifier(PageRotors(pages: sortedPages) { pageNumber in
+            .modifier(PageRotors(document: document) { pageNumber in
                 navigationState.goToPage(pageNumber: pageNumber)
             })
 
@@ -579,7 +615,7 @@ struct ReviewView: View {
         #else
         viewer
             .navigationTitle(navigationTitle)
-            .navigationSubtitle(Text(document.totalPages == 1 ? "1 page" : "\(document.totalPages) pages"))
+            .modifier(PageCountSubtitle(document: document, navigationState: navigationState))
         #endif
     }
 
@@ -624,11 +660,6 @@ struct ReviewView: View {
             return String(name.prefix(30)) + "…"
         }
         return name
-    }
-
-    /// Sorted pages for rotor navigation
-    private var sortedPages: [Page] {
-        document.unwrappedPages.sorted(by: { $0.pageNumber < $1.pageNumber })
     }
 
     // MARK: - Toolbar
@@ -812,9 +843,7 @@ struct ReviewView: View {
 
         // Compact width has no thumbnail sidebar; the page grid sheet stands in for it.
         ToolbarItem(id: ReviewToolbarID.pageGrid, placement: .primaryAction) {
-            Button { showPageGrid = true } label: {
-                Label("Pages", systemImage: "square.grid.3x3")
-            }
+            PageGridButton(navigationState: navigationState) { showPageGrid = true }
         }
         .hidden(!isCompact)
     }
@@ -1069,7 +1098,8 @@ struct ReviewView: View {
             Button { showPageNumbering = true } label: {
                 Label("Page Numbering…", systemImage: "number")
             }
-            Button { pageActions.separateProject?() } label: {
+            .disabled(navigationState.isStructureLocked)
+            Button { carryOut(.separateProject) } label: {
                 Label("Smart Separate Pages…", systemImage: "rectangle.split.2x1")
             }
             .disabled(navigationState.isStructureLocked)
@@ -1105,8 +1135,9 @@ struct ReviewView: View {
     // MARK: - Session
 
     private func start() {
-        // Appearing again with the session already set up (the layout was swapped for the other size class, which tears down one branch and shows the other): keep the page, the visit history and Import Status where they are, and only put back what `onDisappear` took away.
+        session.isClosed = false
         followTextReplacements()
+        // Once per project, that is: another project is another view, and a swap of the layout for the other size class doesn't come through here (what it needs is in `onChange(of: isCompact)`). Should this view ever appear a second time, the page, the visit history and Import Status stay where they are, and what `onDisappear` took away is put back.
         guard navigationState.selectedDocument !== document else {
             navigationState.undoManager = undoManager
             reloadTextController()
@@ -1131,7 +1162,7 @@ struct ReviewView: View {
 
     /// Saves the outgoing page and severs its view link (so a late debounce can never read another page's storage), then builds the controller for the new page.
     private func loadTextController(for page: Page?) {
-        guard textController?.page !== page || textController == nil else { return }
+        guard !session.isClosed, textController?.page !== page || textController == nil else { return }
         textController?.detach()
         textController = page.flatMap { makeTextController(for: $0) }
         scheduleCleanupAnalysis()
@@ -1142,19 +1173,25 @@ struct ReviewView: View {
     /// - Parameters:
     ///   - discardingEdits: `true` when the stored text was *replaced* (read again, separated, rejoined): whatever the editor still holds is the old text and must not be saved back over the new one.
     ///   - replacement: the undoable replacement that put the text there, when it was one (Recognize Text Again, Restore Apple Vision Text, or the redo of either). The new editor's history starts with it.
-    private func reloadTextController(discardingEdits: Bool = false, after replacement: PageTextReplacement? = nil) {
+    ///   - cleanup: the same for a cleanup of several pages, when the page is one of them.
+    private func reloadTextController(discardingEdits: Bool = false, after replacement: PageTextReplacement? = nil, orAfter cleanup: SmartCleanupChange? = nil) {
+        // An operation that ends after the project was closed: its editor would keep the project in memory.
+        guard !session.isClosed else { return }
         if discardingEdits {
             textController?.detachDiscardingEdits()
         } else {
             textController?.detach()
         }
-        textController = navigationState.currentPage.flatMap { makeTextController(for: $0, after: replacement) }
+        textController = navigationState.currentPage.flatMap { makeTextController(for: $0, after: replacement, orAfter: cleanup) }
         scheduleCleanupAnalysis()
         followLineGuide()
     }
 
     /// The editing controller for `page` — or none while the page is waiting to be read: its text is about to be written by the import, and a controller holding the old (empty) text could save it back over the new.
-    private func makeTextController(for page: Page, after replacement: PageTextReplacement? = nil) -> PageTextController? {
+    private func makeTextController(for page: Page, after replacement: PageTextReplacement? = nil, orAfter cleanup: SmartCleanupChange? = nil) -> PageTextController? {
+        // As it is in the store now: another device may have written to the page since the project was opened. What this object remembers would be shown, and reading it can crash (PageImageLoading.swift).
+        guard page.existsInStore else { return nil }
+        page.refetch()
         guard page.recognitionState != .pending else { return nil }
         let controller = PageTextController(page: page)
         controller.onRecaptureRequested = { capture in
@@ -1166,6 +1203,8 @@ struct ReviewView: View {
             controller.historyOrigin = PageTextController.HistoryOrigin(actionName: replacement.actionName) {
                 navigationState.toggleFromEditor(replacement)
             }
+        } else if let cleanup, cleanup.isInEffect, cleanup.covers(page) {
+            controller.historyOrigin = navigationState.historyOrigin(for: cleanup)
         }
         return controller
     }
@@ -1184,11 +1223,22 @@ struct ReviewView: View {
             guard let editing = textController?.page, pages.contains(where: { $0 === editing }) else { return }
             reloadTextController(discardingEdits: true)
         }
+        // A cleanup of several pages was undone, or done again: what is suggested now is another matter, too.
+        navigationState.cleanupWasToggled = { change, pages, fromEditor in
+            cleanup.forgetAnalysis()
+            if !fromEditor, let editing = textController?.page, pages.contains(where: { $0 === editing }) {
+                reloadTextController(discardingEdits: true, orAfter: change)
+            } else {
+                scheduleCleanupAnalysis()
+            }
+        }
+        navigationState.structureChangeFailed = { operationError = $0 }
         // Smart Separate split a page.
         smartSeparate.onPageSeparated = { separatedID in
             // A page was inserted: every later page has a new number. Stay on the page that was on screen.
             navigationState.refreshPageOrder()
             navigationState.reselectPage(withID: pageBeforeSeparation)
+            navigationState.forgetUndo(aboutSeparatedPage: separatedID)
             if separatedID == pageBeforeSeparation {
                 reloadTextController(discardingEdits: true)
             }
@@ -1202,6 +1252,8 @@ struct ReviewView: View {
         navigationState.pageTextWillBeSwapped = nil
         navigationState.pageTextWasSwapped = nil
         navigationState.pagesWereRewritten = nil
+        navigationState.structureChangeFailed = nil
+        navigationState.cleanupWasToggled = nil
         smartSeparate.onPageSeparated = nil
     }
 
@@ -1225,16 +1277,33 @@ struct ReviewView: View {
     private func saveNow() {
         textController?.saveNow()
         // Force the disk write now rather than at the next autosave
-        try? modelContext.save()
+        modelContext.saveOrReport()
     }
 
-    /// A sheet that took the text sheet's place has gone. An overlay on the page still keeps it away.
+    /// iPhone: what took the text sheet's place has gone. The sheet stays away while something else needs it: an overlay on the page, or an alert that was waiting for the sheet that has just closed.
     private func restoreTextSheet() {
-        showTextSheet = overlay == nil
+        if isCompact, !showTextSheet, !isTextSheetAway { textSheetReturned = .now }
+        showTextSheet = !isTextSheetAway
     }
 
-    /// iPhone: something that takes the text sheet's place is up — another sheet, a dialog, the progress popover.
+    /// iPhone: how long an alert that can come at any moment has to wait, because the text sheet is on its way up. One asked for by then is never shown, and the text sheet stays away for it. The sheet was up 1.2 seconds after it was asked for at the latest, and quicker after the file picker than after the photo picker (a small copy of these views in the simulator, iOS 27.3).
+    private var alertDelay: Duration? {
+        guard let textSheetReturned else { return nil }
+        let remaining = .milliseconds(1500) - textSheetReturned.duration(to: .now)
+        return remaining > .zero ? remaining : nil
+    }
+
+    /// iPhone: whether something needs the text sheet out of the way. **The one rule for it.** A new sheet or dialog of this view, or an alert of a view around it, goes into `isPresentingInPlaceOfTextSheet`, and has to end in `restoreTextSheet`.
+    private var isTextSheetAway: Bool {
+        overlay != nil || isPresentingInPlaceOfTextSheet
+    }
+
+    /// iPhone: something that takes the text sheet's place is up — another sheet, a dialog, the progress popover, a picker.
     private var isPresentingInPlaceOfTextSheet: Bool {
+        isPresentingBesidesPickers || showAddFromPhotos || showAddFromFiles
+    }
+
+    private var isPresentingBesidesPickers: Bool {
         #if os(iOS)
         let isShowingProgress = showProgress
         #else
@@ -1247,29 +1316,61 @@ struct ReviewView: View {
             || originalScanPage != nil || isShowingDialog || isShowingProgress
     }
 
+    /// Compact layout: what goes with a picker for adding pages (File ▸ Add Pages from…, in a narrow iPad window) opening and closing. Over a sheet or the other picker it can't appear, and would come up unasked once that has closed, or never; its flag, still set, would keep the text sheet away. So the command does nothing then. (The page grid has pickers of its own.)
+    /// - Returns: `false` when it doesn't open.
+    private func pickerMayOpen(_ isOpening: Bool, closing isPresented: Binding<Bool>) -> Bool {
+        guard isCompact else { return true }
+        if isOpening {
+            guard isPresentingBesidesPickers || (showAddFromPhotos && showAddFromFiles) else { return true }
+            isPresented.wrappedValue = false
+            insertion = nil
+            return false
+        }
+        // A picker has no `onDismiss`. A question about the pages just picked can follow at once, and an alert asked for while the text sheet is on its way up is never shown (in the simulator, iOS 27.3). So that gets a moment to come first.
+        Task {
+            try? await Task.sleep(for: .milliseconds(350))
+            restoreTextSheet()
+        }
+        return true
+    }
+
     // MARK: - Page actions (menus, sidebar, grid, menu bar)
 
-    /// Everything the page menus can ask this view to do. Rejoining and restoring Apple Vision's text go through `pendingOperation` so the user confirms first; reading a page again starts at once — it can be undone.
     private var pageActions: PageActions {
-        PageActions(
-            insertFromPhotos: { insertAfter in
-                insertAfterPageNumber = insertAfter
-                showAddFromPhotos = true
-            },
-            insertFromFiles: { insertAfter in
-                insertAfterPageNumber = insertAfter
-                showAddFromFiles = true
-            },
-            captureArtwork: { page in beginCapture(on: page, at: nil) },
-            separate: { page in beginSeparation(.page(page.persistentModelID)) },
-            separateProject: { beginSeparation(.project) },
-            rejoin: { pages in pendingOperation = .rejoin(pages) },
-            viewOriginalScan: { page in originalScanPage = page },
-            recognizeAgain: { pages in perform(.recognizeAgain(pages)) },
-            restoreVisionText: { pages in pendingOperation = .restoreVisionText(pages) },
-            exportPages: { pages in exportPages(pages) },
-            openPageNumbering: { showPageNumbering = true }
-        )
+        PageActions(isPerformingOperation: isPerformingOperation, perform: carryOut)
+    }
+
+    /// Everything the page menus can ask this view to do. Rejoining and restoring Apple Vision's text go through `pendingOperation` so the user confirms first; reading a page again starts at once — it can be undone.
+    private func carryOut(_ action: PageAction) {
+        switch action {
+        case .insertFromPhotos(let place):
+            insertion = place
+            showAddFromPhotos = true
+        case .insertFromFiles(let place):
+            insertion = place
+            showAddFromFiles = true
+        case .separate(let page): beginSeparation(.page(page.persistentModelID))
+        case .separateProject: beginSeparation(.project)
+        case .rejoin(let pages): confirm(.rejoin(existing(pages).filter(\.isSeparated)))
+        case .viewOriginalScan(let page): originalScanPage = page
+        case .recognizeAgain(let pages): perform(.recognizeAgain(pages))
+        case .restoreVisionText(let pages): confirm(.restoreVisionText(existing(pages)))
+        case .exportPages(let pages): exportPages(pages)
+        case .openPageNumbering: showPageNumbering = true
+        }
+    }
+
+    /// Asks before `operation`, which is carried out when the user says so. Asks nothing about no pages.
+    private func confirm(_ operation: PageOperation) {
+        guard !operation.pages.isEmpty else { return }
+        pendingOperation = PendingOperation(operation)
+    }
+
+    /// Those of `pages` that are still in the project, as they are in the store now. A menu can have been open while another device deleted some, and what the question says is read from the pages (ModelLiveness.swift).
+    private func existing(_ pages: [Page]) -> [Page] {
+        guard document.existsInStore else { return [] }
+        let ids = Set(document.pagesInStore().map(\.persistentModelID))
+        return pages.filter { ids.contains($0.persistentModelID) }
     }
 
     /// Opens the Smart Separate sheet for one page or the whole project. Nothing changes until the user confirms there.
@@ -1279,16 +1380,29 @@ struct ReviewView: View {
             operationError = PageSeparationError.projectImporting.localizedDescription
             return
         }
+        // Nor while pages are being read again: the page to separate may be one of them.
+        guard !isPerformingOperation else { return sayOperationIsRunning() }
+        guard navigationState.mayChangePages(orElse: { _ in beginSeparation(scope) }) else { return }
         // The stored text is what gets replaced; make sure it is current first.
         textController?.saveNow()
         pageBeforeSeparation = navigationState.currentPage?.persistentModelID
         smartSeparate.begin(scope, in: document)
     }
 
+    private func sayOperationIsRunning() {
+        operationError = String(localized: "Pages are being read or rejoined right now. Try again when that has finished.", comment: "Why pages can't be separated, read again or rejoined at the moment")
+    }
+
     /// Runs a page operation on its pages, one after another, showing which pages and how far along, and keeping the editor in step with the rewritten text. Whatever it replaced can be undone as one action.
     private func perform(_ operation: PageOperation) {
-        // One at a time: a second reading of the same page started while the first is still out would write over it.
-        guard !isPerformingOperation, !operation.pages.isEmpty else { return }
+        // One at a time: a second reading of the same page started while the first is still out would write over it. (The menu bar can be used while the Smart Separate sheet is up.)
+        guard !smartSeparate.isPresented, !operation.pages.isEmpty else { return }
+        // The menu items wait for it, but this one can have been confirmed after the other began.
+        guard !isPerformingOperation else { return sayOperationIsRunning() }
+        // (While the project is importing, rejoining says so itself.)
+        if case .rejoin = operation, !navigationState.isStructureLocked {
+            guard navigationState.mayChangePages(orElse: { _ in perform(operation) }) else { return }
+        }
         isPerformingOperation = true
         // Option held as the command was chosen asks which model reads the pages, whatever is remembered or set.
         let asksForModel = ModelQuestionKey.isHeldNow
@@ -1307,42 +1421,62 @@ struct ReviewView: View {
                 guard let configuration = await pipeline.chooseEngine(asksForModel: asksForModel) else { return }
                 // One client for all the pages: its circuit breaker is what stops a model that has gone away from costing a timeout per page.
                 let transcriber = ModelTranscriber.make(for: configuration)
-                await replaceText(of: pages, operation: operation) { page in
-                    try await PageRecognitionService.recognizeAgain(page, configuration: configuration, transcriber: transcriber) {
+                await replaceText(of: pages, operation: operation) { page, isBatch in
+                    try await PageRecognitionService.recognizeAgain(page, configuration: configuration, transcriber: transcriber, isPartOfBatch: isBatch) {
                         // What was typed while the page was being read belongs to the text an undo brings back.
                         if textController?.page === page { textController?.saveNow() }
                     }
                 }
             case .restoreVisionText(let pages):
-                await replaceText(of: pages, operation: operation) { page in
-                    try await PageRecognitionService.restoreVisionText(page)
+                await replaceText(of: pages, operation: operation) { page, isBatch in
+                    try await PageRecognitionService.restoreVisionText(page, isPartOfBatch: isBatch) {
+                        if textController?.page === page { textController?.saveNow() }
+                    }
                 }
             }
         }
     }
 
-    /// Replaces the text of `pages` with a reading of each (`read` returns what the page held), page by page. Stopping — or a page that fails — leaves the pages already done as they are; all of them come back with one Undo.
-    private func replaceText(of pages: [Page], operation: PageOperation, read: (Page) async throws -> PageReading) async {
+    /// Replaces the text of `pages` with a reading of each (`read` returns what the page held, and is told whether the page is one of several), page by page. Stopping — or a page that fails — leaves the pages already done as they are; all of them come back with one Undo.
+    ///
+    /// The export cache is written once, after the last page, however it came to be the last (`NavigationState.finishBatch`). Until then it is out of date, which everyone who reads it notices.
+    private func replaceText(of pages: [Page], operation: PageOperation, read: (Page, Bool) async throws -> PageReading) async {
         // The pages may have been deleted while the model question was up.
-        let pages = pages.filter { $0.modelContext != nil && !$0.isDeleted }
+        let pages = pages.filter(\.isLive)
         guard !pages.isEmpty else { return }
-        let labels = document.pageLabels()
-        let title = operation.progressTitle(naming: labels.rangeDescription(ofPages: pages.map(\.pageNumber)), count: pages.count)
+        let title = operation.progressTitle(forPages: pages.map(\.pageNumber), labels: document.pageLabels())
         let isBatch = pages.count > 1
+        // Smart Cleanup would rebuild the cache after every page to have something to analyze.
+        cleanup.isCacheBehind = isBatch
 
         var replaced: [(page: Page, previous: PageReading)] = []
+        var cacheEntries: [PersistentIdentifier: PageCacheEntry] = [:]
         var failures: [String] = []
+        // Pages the model couldn't read: those that kept their text, and those without any, which have Apple Vision's now.
+        var kept: [RecognitionProblem] = []
+        var fallbacks: [RecognitionProblem] = []
         for (index, page) in pages.enumerated() {
             guard !Task.isCancelled else { break }
-            // Deleted while an earlier page was being read.
-            guard page.modelContext != nil, !page.isDeleted else { continue }
+            // Deleted while an earlier page was being read, on another device perhaps.
+            guard page.existsInStore else { continue }
             operationProgress = OperationProgress(
                 title: title,
-                detail: isBatch ? String(localized: "\(labels[page.pageNumber].short) — \(index + 1) of \(pages.count)", comment: "Progress under “Processing pages 3–7…”: the page being read now, and its place among the pages to read") : nil,
+                detail: isBatch ? String(localized: "\(page.displayLabel.short) — \(index + 1) of \(pages.count)", comment: "Progress under “Processing pages 3–7…”: the page being read now, and its place among the pages to read") : nil,
                 canStop: isBatch
             )
+            // Putting back a transcript waits for nothing: without this the whole run was one turn of the main actor, in which neither the progress was drawn nor Stop heard.
+            if isBatch {
+                await Task.yield()
+                guard !Task.isCancelled else { break }
+                guard page.isLive else { continue }
+            }
             do {
-                let previous = try await read(page)
+                let previous = try await read(page, isBatch)
+                if isBatch {
+                    cacheEntries[page.persistentModelID] = PageCacheEntry(from: page)
+                    modelContext.saveOrReport()
+                }
+                if let problem = page.ocrEngine.flatMap(RecognitionProblem.init(fallbackProvenance:)) { fallbacks.append(problem) }
                 // A page that had never been read had no text to bring back.
                 if previous.recognitionState != .pending { replaced.append((page, previous)) }
                 // The editor showing this page holds its old text. For one page it starts over below, with the undo entry in its history; among several it can't wait for the last page — a keystroke would save the old text over the new.
@@ -1352,14 +1486,22 @@ struct ReviewView: View {
             } catch {
                 // Stopped while this page was out.
                 if error is CancellationError || Task.isCancelled { break }
-                failures.append(error.localizedDescription)
+                if let error = error as? TextKeptError {
+                    kept.append(error.problem)
+                } else {
+                    failures.append(error.localizedDescription)
+                }
             }
         }
-
-        var replacements: [PageTextReplacement] = []
-        if let actionName = operation.undoActionName {
-            replacements = navigationState.registerTextReplacements(replaced, actionName: actionName)
+        navigationState.finishBatch(cacheEntries)
+        // The project was closed meanwhile: there is no editor and no undo any more, and nobody to tell.
+        guard !session.isClosed else { return }
+        if isBatch {
+            cleanup.isCacheBehind = false
+            scheduleCleanupAnalysis()
         }
+
+        let replacements = navigationState.registerTextReplacements(replaced, actionName: operation.undoActionName)
         // The editor's history starts with the replacement of its page, so that undo finds it there too.
         if let editing = textController?.page, replaced.contains(where: { $0.page === editing }) {
             let replacement = replacements.first { $0.pageID == editing.persistentModelID }
@@ -1369,31 +1511,44 @@ struct ReviewView: View {
             reloadTextController()
         }
 
-        if !replaced.isEmpty {
+        if !replaced.isEmpty, isBatch || fallbacks.isEmpty {
             AccessibilityNotification.Announcement(operation.completionAnnouncement(count: replaced.count)).post()
         }
+        var messages: [String] = []
         if let first = failures.first {
-            operationError = failures.count == 1 && !isBatch
-                ? first
-                : String(localized: "\(failures.count) of \(pages.count) pages couldn’t be read. \(first)", comment: "Alert after reading several pages again; the last placeholder is the first error's description")
+            messages.append(isBatch
+                ? String(localized: "\(failures.count) of \(pages.count) pages couldn’t be read. \(first)", comment: "Alert after reading several pages again; the last placeholder is the first error's description")
+                : first)
         }
+        if let first = kept.first {
+            messages.append(isBatch
+                ? String(localized: "\(kept.count) of \(pages.count) pages kept the text they had: \(first.text).", comment: "Alert after reading several pages again with a model that couldn't read some of them; the last placeholder is a reason such as “the model took too long”")
+                : TextKeptError(problem: first).localizedDescription)
+        }
+        if let first = fallbacks.first {
+            messages.append(isBatch
+                ? String(localized: "\(fallbacks.count) of \(pages.count) pages were read by Apple Vision instead: \(first.text).", comment: "Alert after reading several pages again with a model that couldn't read some of them, which had no text before; the last placeholder is a reason such as “the model took too long”")
+                : String(localized: "The page was read by Apple Vision instead: \(first.text).", comment: "Alert after reading a page that had no text with a model that couldn't read it; the placeholder is a reason such as “the model took too long”"))
+        }
+        if !messages.isEmpty { operationError = messages.joined(separator: "\n\n") }
     }
 
     /// Rejoins every separated scan one of `pages` shows part of. Undone as one action.
     private func rejoin(_ pages: [Page], operation: PageOperation) async {
         // One page per scan: rejoining takes the scan's other pages along.
         var seenScans = Set<PersistentIdentifier>()
-        let representatives = pages.filter { page in
-            guard page.modelContext != nil, !page.isDeleted, let scan = page.sharedScan else { return false }
+        let representatives = existing(pages).filter { page in
+            guard let scan = page.sharedScan else { return false }
             return seenScans.insert(scan.persistentModelID).inserted
         }
         guard !representatives.isEmpty else { return }
-        operationProgress = OperationProgress(title: operation.progressTitle(naming: "", count: representatives.count), detail: nil, canStop: false)
+        operationProgress = OperationProgress(title: operation.progressTitle(forPages: representatives.map(\.pageNumber), labels: document.pageLabels()), detail: nil, canStop: false)
 
         var changes: [PageStructureChange] = []
         var failure: String?
         for page in representatives {
-            guard page.modelContext != nil, !page.isDeleted, let scan = page.sharedScan else { continue }
+            guard !Task.isCancelled else { break }
+            guard page.existsInStore, let scan = page.sharedScan else { continue }
             // The pages whose stored text this replaces: every page of the scan.
             let rewritten = Set(scan.unwrappedPages.map(\.persistentModelID))
             do {
@@ -1406,15 +1561,19 @@ struct ReviewView: View {
                     reloadTextController()
                 }
             } catch {
-                failure = error.localizedDescription
+                if !(error is CancellationError) { failure = error.localizedDescription }
                 break
             }
         }
-        if let actionName = operation.undoActionName {
-            navigationState.registerStructureChanges(changes, actionName: actionName)
-        }
+        // Closed meanwhile, as in `replaceText`.
+        guard !session.isClosed else { return }
+        navigationState.registerStructureChanges(changes, actionName: operation.undoActionName)
         if !changes.isEmpty {
             AccessibilityNotification.Announcement(operation.completionAnnouncement(count: changes.count)).post()
+        }
+        // Done, but not on disk yet: the next save that works takes care of it.
+        if failure == nil, !changes.isEmpty, let reason = StoreSaveStatus.shared.failure {
+            failure = PageSeparationError.notSaved(reason).localizedDescription
         }
         if let failure { operationError = failure }
     }
@@ -1430,6 +1589,12 @@ struct ReviewView: View {
     private func endOverlay(_ ended: (any ReviewOverlay)? = nil) {
         guard let overlay, ended == nil || ended === overlay else { return }
         withAnimation(.smooth(duration: 0.3)) { self.overlay = nil }
+    }
+
+    /// Cancel, Escape, or the overlay's own tool again: takes it down, and stops what it has under way.
+    private func cancelOverlay() {
+        overlay?.cancel()
+        endOverlay()
     }
 
     // MARK: - Line Guide
@@ -1456,7 +1621,7 @@ struct ReviewView: View {
     /// Starts capturing artwork on `page`: the overlay on the page (`ArtworkCaptureOverlay.swift`), with nothing selected — or with a rectangle around `point` (normalized, upper-left), or on the illustration being recaptured.
     private func beginCapture(on page: Page, at point: CGPoint?, recapturing capture: PageCapture? = nil) {
         textController?.saveNow()
-        // The overlay is drawn on the page in the viewer, so that page has to be the one on screen (a page list's menu can ask for another).
+        // The overlay is drawn on the page in the viewer, so that page has to be the one on screen.
         if navigationState.currentPage !== page {
             navigationState.goToPage(pageNumber: page.pageNumber)
         }
@@ -1473,7 +1638,7 @@ struct ReviewView: View {
     /// Edit ▸ Capture Artwork…, ⌘⇧A and the toolbar's tool: starts capturing on the page on screen — or, when that is what the viewer is doing already, stops.
     private func toggleCapture() {
         if let session = overlay as? ArtworkCaptureSession, session.existingCapture == nil {
-            endOverlay()
+            cancelOverlay()
         } else if let page = navigationState.currentPage {
             beginCapture(on: page, at: nil)
         }
@@ -1491,7 +1656,7 @@ struct ReviewView: View {
             CaptureService.appendAttachmentToStoredText(for: capture, on: page)
             if navigationState.currentPage === page { reloadTextController() }
         } else {
-            CaptureImageStore.shared.register(capture)
+            CaptureImageStore.shared.refresh(capture)
         }
         AccessibilityNotification.Announcement(
             isNew
@@ -1510,15 +1675,20 @@ struct ReviewView: View {
         )
     }
 
-    /// Applies a cleanup option through the live editor where possible, so current-page edits land on its undo stack. Batch edits that rewrite the current page behind the editor's back report back, and the controller is rebuilt on the fresh text.
+    /// Applies a cleanup option through the live editor where possible, so current-page edits land on its undo stack. An edit of several pages asks nothing either, however many they are: it is one action of the window's undo manager, and the start of the history of the editor that is rebuilt on the fresh text.
+    ///
+    /// The option may have been worked out before the last edit. `structure()` makes a new analysis then, which `apply` needs, and otherwise returns at once.
     private func applyCleanupOption(_ option: SmartCleanupOption) {
-        let needsReload = cleanup.apply(
-            option,
-            currentPageNumber: navigationState.currentPageNumber,
-            liveController: textController
-        )
-        if needsReload {
-            reloadTextController()
+        guard cleanupTask == nil, let page = navigationState.currentPage else { return }
+        textController?.saveNow()
+        cleanupTask = Task {
+            defer { cleanupTask = nil }
+            _ = await cleanup.structure()
+            // The project was closed (nothing may be registered for undo any more), or another page is on screen: "this page" was the other one.
+            guard !Task.isCancelled, page.isLive, navigationState.currentPage === page else { return }
+            guard let change = cleanup.apply(option, currentPageNumber: page.pageNumber, liveController: textController) else { return }
+            navigationState.registerCleanup(change)
+            if change.covers(page) { reloadTextController(orAfter: change) }
         }
     }
 
@@ -1527,75 +1697,76 @@ struct ReviewView: View {
     // Pages are added in the background: the pickers close at once and the page list (sidebar or grid) shows a spinner until the new pages are in the project. From then on they are ordinary pages that haven't been read yet — each shows its image and a spinner beside its label, and the Import Status entry appears — and the view stays on the page it was on. New pages arrive in filename order — `ProjectImportPipeline.prepare` sorts images and PDFs as one list.
 
     private func handleFileImport(_ result: Result<[URL], Error>) {
-        let insertAfter = takeInsertPosition()
+        let insertion = takeInsertion()
         switch result {
         case .success(let urls):
-            addPages(fileURLs: urls, insertAfter: insertAfter)
+            addPages(fileURLs: urls, insertion: insertion)
         case .failure(let error):
-            print("File import error: \(error)")
+            operationError = error.localizedDescription
         }
     }
 
-    /// The position the iOS insert menus asked for (nil = append), cleared so it can't leak into a later, unrelated addition.
-    private func takeInsertPosition() -> Int? {
-        defer { insertAfterPageNumber = nil }
-        return insertAfterPageNumber
+    /// The place the iOS insert menus asked for (nil = append), cleared so it can't leak into a later, unrelated addition.
+    private func takeInsertion() -> PageInsertion? {
+        defer { insertion = nil }
+        return insertion
     }
 
-    /// Runs `work` after any addition already under way, so additions to this project go in the order they were asked for, and counts it for the "Adding pages…" indicator. (The files themselves are read inside the pipeline's queue — see `ProjectImportPipeline.addPages(to:…input:)`.)
+    /// Runs `work` and counts it for the "Adding pages…" indicator. It goes straight to its place in the pipeline's queue, which keeps additions in the order they were asked for, reads the files of each when its turn comes, and knows what is waiting (`ProjectImportPipeline.hasImportWork`). An addition held back here, until the one before it is done, would be one the pipeline doesn't know about.
     private func enqueueAddition(_ work: @escaping () async -> Void) {
         pendingAdditions += 1
-        let previous = additionsTail
-        additionsTail = Task {
-            await previous?.value
+        Task {
             await work()
             pendingAdditions -= 1
         }
     }
 
-    /// The page an insertion goes after, fixed the moment the files are chosen. The page *number* the menu handed over is only where that page was then: the addition waits for its files to be read (a long PDF takes a while to render) and for imports ahead of it, and pages can be deleted, moved or separated in that time — the new pages then landed after whatever page held the number by then.
-    private func insertionAnchor(forPageNumber number: Int?) -> PersistentIdentifier? {
-        guard let number, number > 0 else { return nil }
-        return document.unwrappedPages.first { $0.pageNumber == number }?.persistentModelID
+    /// Whether pages may be added now. (An import running in the project is no obstacle: the addition waits for it.)
+    private func mayAddPages(orElse again: @escaping () -> Void) -> Bool {
+        navigationState.isStructureLocked || navigationState.mayChangePages(orElse: { _ in again() })
     }
 
-    private func addPages(fileURLs urls: [URL], insertAfter: Int?) {
-        guard !urls.isEmpty else { return }
-        let anchor = insertionAnchor(forPageNumber: insertAfter)
+    private func addPages(fileURLs urls: [URL], insertion: PageInsertion?) {
+        guard !urls.isEmpty, mayAddPages(orElse: { addPages(fileURLs: urls, insertion: insertion) }) else { return }
+        let (session, projectName) = (session, document.name)
         // Claimed now, while the picker's grant is fresh — this addition may wait behind another.
         let accessed = urls.filter { $0.startAccessingSecurityScopedResource() }
         // "Which model?" is asked once per addition, and now — not when the addition's turn comes: several additions queued in a row each ask as they are queued.
         let engine = pipeline.makeEngineChoice(asksForModel: modelQuestionKey.take())
         enqueueAddition {
             defer { for url in accessed { url.stopAccessingSecurityScopedResource() } }
-            await addPages(insertAfter: insertAfter, anchor: anchor, engine: engine) {
+            await addPages(at: insertion, engine: engine, session: session, projectName: projectName) {
                 // A PDF that can't be opened is reported; the rest of the selection is still added.
                 let prepared = try await pipeline.prepare(urls: urls, toleratingFailures: true)
-                await reportImportFailures(prepared.failures)
+                await reportImportFailures(prepared.failures, session: session, projectName: projectName)
+                // A folder without a scan in it, say. Nothing would be added and nothing said.
+                if prepared.images.isEmpty, prepared.failures.isEmpty { throw ProjectImportPipeline.ImportError.noImages }
                 return prepared.images
             }
         }
     }
 
-    private func addPages(photos items: [PhotosPickerItem], insertAfter: Int?) {
-        guard !items.isEmpty else { return }
-        let anchor = insertionAnchor(forPageNumber: insertAfter)
+    private func addPages(photos items: [PhotosPickerItem], insertion: PageInsertion?) {
+        guard !items.isEmpty, mayAddPages(orElse: { addPages(photos: items, insertion: insertion) }) else { return }
+        let (session, projectName) = (session, document.name)
         let engine = pipeline.makeEngineChoice(asksForModel: modelQuestionKey.take())
         enqueueAddition {
-            await addPages(insertAfter: insertAfter, anchor: anchor, engine: engine) {
-                await pipeline.loadPhotos(items)
+            await addPages(at: insertion, engine: engine, session: session, projectName: projectName) {
+                let prepared = await pipeline.loadPhotos(items)
+                await reportImportFailures(prepared.failures, session: session, projectName: projectName)
+                if prepared.images.isEmpty, prepared.failures.isEmpty { throw ProjectImportPipeline.ImportError.noImages }
+                return prepared.images
             }
         }
     }
 
-    /// Reads the files when the addition's turn in the import queue comes (`input`), puts the pages into the project and has them read. `insertAfter` nil appends; 0 inserts at the beginning (iOS insert menus). Returns when the last page has been read; the view follows along through the import's activity in the meantime.
-    private func addPages(insertAfter: Int?, anchor: PersistentIdentifier?, engine: EngineChoice, input: @escaping @MainActor () async throws -> [(data: Data, fileName: String)]) async {
+    /// Reads the files when the addition's turn in the import queue comes (`input`), puts the pages into the project and has them read. No `insertion` appends. Returns when the last page has been read; the view follows along through the import's activity in the meantime.
+    private func addPages(at insertion: PageInsertion?, engine: EngineChoice, session: ReviewSession, projectName: String, input: @escaping @MainActor () async throws -> [(data: Data, fileName: String)]) async {
         do {
             try await pipeline.addPages(
                 to: document,
-                insertAfter: insertAfter,
-                insertAfterPage: anchor,
-                in: modelContext,
+                insertion: insertion,
+                evenIfIncomplete: navigationState.changesIncompleteProject,
                 engine: engine,
                 input: input
             )
@@ -1603,26 +1774,135 @@ struct ReviewView: View {
             // The project went away while the addition waited.
         } catch {
             print("Failed to add pages: \(error)")
-            operationError = error.localizedDescription
+            await showAdditionError(error.localizedDescription, session: session, projectName: projectName)
         }
     }
 
-    /// Tells the user which of the files they picked couldn't be added, through this view's error alert. Doesn't wait for the alert: the caller goes on to add the files that could be read.
-    private func reportImportFailures(_ failures: [ProjectImportPipeline.ImportFailure]) async {
+    /// Tells the user which of the files they picked couldn't be added. Doesn't wait for the alert: the caller goes on to add the files that could be read.
+    private func reportImportFailures(_ failures: [ProjectImportPipeline.ImportFailure], session: ReviewSession, projectName: String) async {
         guard !failures.isEmpty else { return }
-        if showPageGrid {
-            // iPhone: the alert can't appear over the page grid sheet, so the grid goes first — the same wait the grid's forwarded page actions use.
-            showPageGrid = false
-            try? await Task.sleep(for: .milliseconds(350))
-        }
-        operationError = failures
+        // Many files that couldn't be read are told about in one paragraph.
+        let unreadable = ProjectImportPipeline.unreadableFilesNotice(for: failures)
+        let messages = failures
+            .filter { unreadable == nil || !$0.isUnreadable }
             .map { failure in
                 // A PDF that was added without some of its pages says so itself; "couldn't be added" would be wrong for it.
                 failure.isPartial
                     ? "\(failure.fileName)\n\(failure.message)"
                     : String(localized: "“\(failure.fileName)” couldn’t be added. \(failure.message)", comment: "Alert message; placeholders are a filename and the reason it couldn't be read")
             }
-            .joined(separator: "\n\n")
+        await showAdditionError((messages + [unreadable?.message].compactMap { $0 }).joined(separator: "\n\n"), session: session, projectName: projectName)
+    }
+
+    /// Shows an error in this view's alert, or, once the project has been closed, among Home's notices. An addition goes on without this view, and its files can be read long after it was asked for.
+    /// - Parameters: `session` and `projectName` as they were when the addition was asked for: the project may be gone by now.
+    private func showAdditionError(_ message: String, session: ReviewSession, projectName: String) async {
+        while !session.isClosed, !Task.isCancelled {
+            if showPageGrid {
+                // iPhone: the alert can't appear over the page grid sheet, so the grid goes first — the same wait as before the page actions the grid hands over (`SlideGridView.cellActions`).
+                showPageGrid = false
+                try? await Task.sleep(for: .milliseconds(350))
+            } else if let alertDelay {
+                try? await Task.sleep(for: alertDelay)
+            } else {
+                break
+            }
+        }
+        guard !session.isClosed else {
+            pipeline.report(AdditionError(projectName: projectName, reason: message))
+            return
+        }
+        operationError = message
+    }
+}
+
+/// Whether the project a `ReviewView` was made for is still open in it. An object, so that work which outlives the view can ask.
+private final class ReviewSession {
+    var isClosed = false
+}
+
+/// Pages that couldn't be added to a project that has been closed since. Home doesn't know which project it is about.
+private struct AdditionError: LocalizedError {
+    let projectName: String
+    let reason: String
+
+    var errorDescription: String? {
+        String(localized: "Not everything could be added to “\(projectName)”.\n\n\(reason)", comment: "Alert message; placeholders are a project's name and what went wrong, in one or more sentences")
+    }
+}
+
+// MARK: - The project's pages change elsewhere
+
+/// Has navigation follow the project's pages when something else changes them: pages arriving from iCloud, pages moved or deleted on another device or in another window. The page lists show such pages by themselves, but Previous, Next and a click go by the order navigation has made.
+///
+/// A type of its own, so that it, and not the whole review view, is what every page's number is read for.
+private struct PageOrderFollower: ViewModifier {
+    let document: Document
+    let navigationState: NavigationState
+
+    private let syncMonitor = CloudSyncMonitor.shared
+
+    /// The project's pages when the store was last asked during a download, and the asking.
+    @State private var stored: Set<StoredPage>?
+    @State private var look: Task<Void, Never>?
+
+    /// Core Data's; SwiftData has none. A download posts many.
+    private static let storeChanges = NotificationCenter.default.publisher(for: .NSPersistentStoreRemoteChange)
+        .throttle(for: .seconds(1), scheduler: DispatchQueue.main, latest: true)
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: document.isLive ? NavigationState.order(of: document) : [:]) {
+                navigationState.pagesDidChange()
+            }
+            // Another window uses the same objects. What iCloud brings goes into the store only: the objects here have to be looked up again.
+            .onReceive(Self.storeChanges) { _ in
+                // This device's own saves post it as well.
+                if syncMonitor.isDownloading { lookForChanges() }
+            }
+            .onChange(of: syncMonitor.isDownloading) { _, isDownloading in
+                if !isDownloading { lookUpPages() }
+            }
+    }
+
+    /// Looks the pages up again if the download has brought something for this project. Most of what comes down belongs to others, and looking up the 3,000 pages of a large one takes 60 to 85 ms of the main actor (M5 Pro): once a second for as long as a first download runs, that is several dropped frames each time. What changes while it is asking is found the next time, or when the download has ended.
+    private func lookForChanges() {
+        guard look == nil, document.isLive, let container = document.modelContext?.container else { return }
+        let id = document.persistentModelID
+        look = Task {
+            defer { look = nil }
+            guard let now = await StoredPage.all(ofProject: id, in: container), now != stored else { return }
+            stored = now
+            lookUpPages()
+        }
+    }
+
+    private func lookUpPages() {
+        guard document.existsInStore else { return }
+        document.refetchWithPages()
+        navigationState.pagesDidChange()
+    }
+}
+
+/// A page as it is in the store, as far as the page lists show it. Tells whether a download has brought something for a project, without the pages on screen being looked up again (`PageOrderFollower`).
+nonisolated struct StoredPage: Hashable, Sendable {
+    let id: PersistentIdentifier
+    let pageNumber: Int
+    let isDone: Bool
+    let chapterTitle: String?
+    /// Moves with the page's text.
+    let lastModified: Date
+
+    /// - Returns: `nil` when the store can't be asked.
+    @concurrent
+    static func all(ofProject id: PersistentIdentifier, in container: ModelContainer) async -> Set<StoredPage>? {
+        let context = ModelContext(container)
+        var descriptor = FetchDescriptor<Page>(predicate: #Predicate { $0.document?.persistentModelID == id })
+        descriptor.propertiesToFetch = [\.pageNumber, \.isDone, \.sectionTitle, \.lastModified]
+        guard let pages = try? context.fetch(descriptor) else { return nil }
+        return Set(pages.map {
+            StoredPage(id: $0.persistentModelID, pageNumber: $0.pageNumber, isDone: $0.isDone, chapterTitle: $0.sectionTitle, lastModified: $0.lastModified)
+        })
     }
 }
 
@@ -1718,7 +1998,8 @@ private enum PageOperation {
         case .rejoin(let pages):
             let scans = Set(pages.compactMap { $0.sharedScan?.persistentModelID }).count
             if scans <= 1, let page = pages.first {
-                let numbers = ([page] + page.facingPages).map(\.pageNumber).sorted().map(String.init).joined(separator: String(localized: " and ", comment: "Joins two page numbers"))
+                let pageNumbers = ([page] + page.facingPages).map(\.pageNumber)
+                let numbers = page.document?.pageLabels().rangeDescription(ofPages: pageNumbers) ?? page.displayLabel.bare
                 return (
                     String(localized: "Rejoin Separated Pages?"),
                     String(localized: "Pages \(numbers) become one page again, showing the whole scan. Their text is kept and joined in order."),
@@ -1735,21 +2016,21 @@ private enum PageOperation {
         case .restoreVisionText(let pages):
             if pages.count == 1, let page = pages.first {
                 return (
-                    String(localized: "Restore Apple Vision Text on Page \(page.pageNumber)?"),
-                    String(localized: "The page's current text will be replaced with Apple Vision's reading of it. Illustrations stay on the page."),
+                    String(localized: "Restore Apple Vision Text on \(page.displayLabel.short)?", comment: "Confirmation title; the placeholder is what the page is called, e.g. “Page 12”"),
+                    String(localized: "The page’s current text will be replaced with Apple Vision’s reading of it. Illustrations stay on the page."),
                     String(localized: "Restore")
                 )
             }
             return (
                 String(localized: "Restore Apple Vision Text on \(pages.count) Pages?", comment: "Confirmation title; the count is two or more"),
-                String(localized: "The current text of these pages will be replaced with Apple Vision's reading of them. Illustrations stay on their pages."),
+                String(localized: "The current text of these pages will be replaced with Apple Vision’s reading of them. Illustrations stay on their pages."),
                 String(localized: "Restore")
             )
         }
     }
 
     /// The command's name for Undo and Redo (`NavigationState.registerTextReplacements`, `registerStructureChanges`).
-    var undoActionName: String? {
+    var undoActionName: String {
         switch self {
         case .rejoin: String(localized: "Rejoin Separated Pages", comment: "Undo action name, as in “Undo Rejoin Separated Pages”")
         case .recognizeAgain: String(localized: "Recognize Text Again", comment: "Undo action name, as in “Undo Recognize Text Again”")
@@ -1757,19 +2038,30 @@ private enum PageOperation {
         }
     }
 
-    /// What the spinner says while the operation runs. Reading says which pages — `pageNames` is their numbers as a list ("10", "3–7 and 12").
-    func progressTitle(naming pageNames: String, count: Int) -> String {
-        switch self {
+    /// What the spinner says while the operation runs. Reading says which pages, by their numbers ("10", "3–7 and 12").
+    func progressTitle(forPages pageNumbers: [Int], labels: PageLabels) -> String {
+        let isSeveral = pageNumbers.count > 1
+        let names = labels.rangeDescription(ofPages: pageNumbers)
+        // A page the numbering leaves out goes by its place in the import. In a list that is "import 9"; by itself it takes another sentence.
+        if !isSeveral, let number = pageNumbers.first, case .unnumbered = labels[number] {
+            let place = PageDisplayLabel.numeral(number)
+            switch self {
+            case .rejoin: break
+            case .recognizeAgain: return String(localized: "Processing page \(place) of the import…", comment: "Progress while the text of one page without a printed number is recognized again; the placeholder is the page's place in the import")
+            case .restoreVisionText: return String(localized: "Restoring text on page \(place) of the import…", comment: "Progress while the Apple Vision text of one page without a printed number is put back; the placeholder is the page's place in the import")
+            }
+        }
+        return switch self {
         case .rejoin:
             String(localized: "Rejoining pages…")
         case .recognizeAgain:
-            count == 1
-                ? String(localized: "Processing page \(pageNames)…", comment: "Progress while one page's text is recognized again; the placeholder is the page's number, e.g. “Processing page 10…”")
-                : String(localized: "Processing pages \(pageNames)…", comment: "Progress while several pages' text is recognized again; the placeholder lists their numbers, e.g. “Processing pages 3–7 and 12…”")
+            isSeveral
+                ? String(localized: "Processing pages \(names)…", comment: "Progress while several pages' text is recognized again; the placeholder lists their numbers, e.g. “Processing pages 3–7 and 12…”")
+                : String(localized: "Processing page \(names)…", comment: "Progress while one page's text is recognized again; the placeholder is the page's number, e.g. “Processing page 10…”")
         case .restoreVisionText:
-            count == 1
-                ? String(localized: "Restoring text on page \(pageNames)…", comment: "Progress while one page's Apple Vision text is put back; the placeholder is the page's number")
-                : String(localized: "Restoring text on pages \(pageNames)…", comment: "Progress while several pages' Apple Vision text is put back; the placeholder lists their numbers")
+            isSeveral
+                ? String(localized: "Restoring text on pages \(names)…", comment: "Progress while several pages' Apple Vision text is put back; the placeholder lists their numbers")
+                : String(localized: "Restoring text on page \(names)…", comment: "Progress while one page's Apple Vision text is put back; the placeholder is the page's number")
         }
     }
 
@@ -1779,6 +2071,21 @@ private enum PageOperation {
         case .recognizeAgain: count == 1 ? String(localized: "Page text recognized again.") : String(localized: "Text of \(count) pages recognized again.")
         case .restoreVisionText: count == 1 ? String(localized: "Apple Vision text restored.") : String(localized: "Apple Vision text restored on \(count) pages.")
         }
+    }
+}
+
+/// A page operation the user is being asked about. The wording is made once, as the question comes up: this view is drawn again while it is, and by then another device can have deleted the pages the wording was read from.
+private struct PendingOperation {
+    let operation: PageOperation
+    let title: String
+    let message: String
+    let confirmLabel: String
+
+    /// `nil` for an operation that asks nothing.
+    init?(_ operation: PageOperation) {
+        guard let confirmation = operation.confirmation else { return nil }
+        self.operation = operation
+        (title, message, confirmLabel) = confirmation
     }
 }
 
@@ -1861,52 +2168,72 @@ private struct ActionPagesDeleteButton: View {
     }
 }
 
-private struct DeleteActionPagesDialog: ViewModifier {
+struct DeleteActionPagesDialog: ViewModifier {
     @Binding var isPresented: Bool
     let navigationState: NavigationState
+
+    /// The pages the question is about: those the command was chosen for, however long it is up. Another device can delete the page on screen meanwhile, and `actionPages` is the next one then. On the Mac the alert went on naming the old one, and its button deleted the new.
+    ///
+    /// Not cleared when the dialog closes: that can come before the button's action.
+    @State private var pages: [Page] = []
+    /// The dialog is up. It follows `isPresented`, once `pages` is there: the Mac's alert keeps the first title it is given.
+    @State private var isAsking = false
 
     @Environment(\.modelContext) private var modelContext
 
     func body(content: Content) -> some View {
-        // Captured for the button's action — the pages asked about when the dialog was drawn.
-        let pages = navigationState.actionPages
-        content.deletePagesConfirmation(isPresented: $isPresented, pages: pages) {
-            navigationState.deletePages(pages, modelContext: modelContext)
-        }
+        content
+            .deletePagesConfirmation(
+                isPresented: Binding(get: { isAsking }, set: { isAsking = $0; isPresented = $0 }),
+                pages: pages
+            ) {
+                navigationState.deletePages(pages, modelContext: modelContext)
+            }
+            .onChange(of: isPresented) { _, isPresented in
+                if isPresented { pages = navigationState.actionPages }
+                isAsking = isPresented
+            }
     }
 }
 
-extension PageActions {
-    /// The same actions, each run after `delay` — for a sheet that has to dismiss itself before the review view can present what the action leads to. Insert actions are left out: the sheet presents its own pickers.
-    func deferred(by delay: Duration) -> PageActions {
-        func later<Subject>(_ action: ((Subject) -> Void)?) -> ((Subject) -> Void)? {
-            guard let action else { return nil }
-            return { subject in
-                Task { @MainActor in
-                    try? await Task.sleep(for: delay)
-                    action(subject)
-                }
-            }
+// MARK: - Filters while the page list is out of sight
+
+// A search or a filter goes on deciding where Previous and Next go when the list it was made in isn't on screen. Each of these says so in that case, and is a view of its own so that typing in the search field doesn't re-evaluate the whole review view.
+
+#if os(iOS)
+/// iPhone: opens the page grid. While the grid is filtered it looks like the filter control itself: filled, in the accent color.
+private struct PageGridButton: View {
+    let navigationState: NavigationState
+    let action: () -> Void
+
+    var body: some View {
+        let isFiltered = navigationState.isFilterActive
+        Button(action: action) {
+            Label("Pages", systemImage: isFiltered ? "square.grid.3x3.fill" : "square.grid.3x3")
         }
-        var result = PageActions()
-        result.captureArtwork = later(captureArtwork)
-        result.separate = later(separate)
-        result.rejoin = later(rejoin)
-        result.viewOriginalScan = later(viewOriginalScan)
-        result.recognizeAgain = later(recognizeAgain)
-        result.restoreVisionText = later(restoreVisionText)
-        result.exportPages = later(exportPages)
-        if let openPageNumbering {
-            result.openPageNumbering = {
-                Task { @MainActor in
-                    try? await Task.sleep(for: delay)
-                    openPageNumbering()
-                }
-            }
-        }
-        return result
+        .tint(isFiltered ? Color.accentColor : nil)
+        .accessibilityValue(isFiltered ? Text("Filtered", comment: "Accessibility value of the Pages button while a search or a filter hides some pages") : Text(verbatim: ""))
     }
 }
+#else
+/// The Mac: how many pages the project has, under its name in the title bar, and how many of them the page list shows.
+private struct PageCountSubtitle: ViewModifier {
+    let document: Document
+    let navigationState: NavigationState
+
+    func body(content: Content) -> some View {
+        content.navigationSubtitle(subtitle)
+    }
+
+    private var subtitle: Text {
+        if navigationState.isFilterActive {
+            Text("Showing \(navigationState.filteredPages(of: document).count) of \(document.totalPages) pages", comment: "Under the project's name in the title bar while a search or a filter hides some pages")
+        } else {
+            Text(document.totalPages == 1 ? "1 page" : "\(document.totalPages) pages")
+        }
+    }
+}
+#endif
 
 // MARK: - Presentation helpers
 
@@ -1934,16 +2261,19 @@ private struct DigestPresentation<Digest: View>: ViewModifier {
 
 // MARK: - Accessibility Rotors
 
-/// Both rotors derive from one sorted array
+/// The rotors derive from one sorted array, and call a page what its thumbnail and the text panel do.
 private struct PageRotors: ViewModifier {
-    let pages: [Page]
+    let document: Document
     let onSelect: (Int) -> Void
 
     func body(content: Content) -> some View {
+        let pages = document.sortedPages
+        let labels = document.pageLabels()
+
         content
             .accessibilityRotor("Pages") {
                 ForEach(pages) { page in
-                    AccessibilityRotorEntry(page.title, id: page.pageNumber) {
+                    AccessibilityRotorEntry(labels[page.pageNumber].short, id: page.pageNumber) {
                         onSelect(page.pageNumber)
                     }
                 }
@@ -1951,14 +2281,14 @@ private struct PageRotors: ViewModifier {
             .accessibilityRotor("Unreviewed") {
                 // `pages` is already sorted, so filtering preserves page order.
                 ForEach(pages.filter { !$0.isDone }) { page in
-                    AccessibilityRotorEntry(page.title, id: page.pageNumber) {
+                    AccessibilityRotorEntry(labels[page.pageNumber].short, id: page.pageNumber) {
                         onSelect(page.pageNumber)
                     }
                 }
             }
             .accessibilityRotor("Chapters") {
                 ForEach(pages.filter { $0.sectionTitle != nil }) { page in
-                    AccessibilityRotorEntry(page.sectionTitle ?? page.title, id: page.pageNumber) {
+                    AccessibilityRotorEntry(page.sectionTitle ?? labels[page.pageNumber].short, id: page.pageNumber) {
                         onSelect(page.pageNumber)
                     }
                 }

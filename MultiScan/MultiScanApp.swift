@@ -50,16 +50,21 @@ extension FocusedValues {
 
 @main
 struct MultiScanApp: App {
-    /// Set when the store can't be used: container creation failed, or the data was written by a newer app version. Shows `SchemaRecoveryView` instead of the app.
-    @State private var recoveryState: RecoveryState?
+    /// Set when the store couldn't be used at launch: container creation failed, or the data was written by a newer app version. (Newer data can also turn up later: `RootView`.)
+    private let launchProblem: RecoveryState?
 
     @Environment(\.scenePhase) private var scenePhase
+
+    #if os(macOS)
+    /// Asks before the app quits with changes that can't be saved.
+    @NSApplicationDelegateAdaptor private var quitGuard: QuitGuard
+    #endif
 
     init() {
         // Build the container first so the load-state check sees the real outcome.
         // The SwiftData + CloudKit setup, schema initialization, and versioning are documented in AppModelContainer and SchemaVersioning.
         _ = AppModelContainer.shared
-        _recoveryState = State(initialValue: Self.initialRecoveryState())
+        launchProblem = Self.problemAtLaunch()
 
         // App Intents: entity queries and intents resolve these through `@Dependency`.
         // (`add(dependency:)` takes a Sendable autoclosure, so the main-actor singletons are read here first.)
@@ -74,12 +79,17 @@ struct MultiScanApp: App {
         // Spotlight: reconcile after saves / remote changes.
         if !AppModelContainer.isHostingTestsOrCanvas {
             SpotlightIndexer.installTriggers()
+            // Which projects are still coming down from iCloud, and what a download brought.
+            CloudSyncMonitor.shared.start()
+            StoreSaveStatus.shared.follow(AppModelContainer.shared.mainContext)
+            // Copies of scans that an import left behind when the app ended in the middle of it. Called here, before anything can be imported.
+            ImportScratch.removeLeftovers()
             // Exported files left over from earlier runs.
             Task(priority: .utility) { await ExportFile.removeStaleInBackground() }
         }
     }
 
-    private static func initialRecoveryState() -> RecoveryState? {
+    private static func problemAtLaunch() -> RecoveryState? {
         if let error = AppModelContainer.creationError {
             return .failed(error: error)
         }
@@ -91,32 +101,25 @@ struct MultiScanApp: App {
 
     var body: some Scene {
         WindowGroup {
-            Group {
-                if let recoveryState {
-                    SchemaRecoveryView(state: recoveryState, onReset: AppModelContainer.resetStore)
-                } else {
-                    ContentView()
-                }
-            }
+            RootView(launchProblem: launchProblem)
             #if os(macOS)
             .windowToolbarFullScreenVisibility(.onHover)
             #endif
             .task {
                 // Post-load validation and self-healing. Skipped when already in recovery (and under test, where the store is a throwaway).
-                guard recoveryState == nil, !AppModelContainer.isHostingTestsOrCanvas else { return }
+                guard launchProblem == nil, !AppModelContainer.isHostingTestsOrCanvas else { return }
                 // Once per process, not once per window: this task runs again for every window that opens.
                 guard AppModelContainer.claimPostLoadMaintenance() else { return }
-                if let newerVersion = await AppModelContainer.performPostLoadMaintenance() {
-                    recoveryState = .incompatible(version: newerVersion)
-                } else {
-                    // After validation and self-healing: imports this device was in the middle of carry on.
-                    ProjectImportPipeline.shared.resumeInterruptedImports()
-                }
+                await AppModelContainer.performPostLoadMaintenance()
+                // After validation and self-healing: imports this device was in the middle of carry on.
+                guard AppModelContainer.isStoreUsable else { return }
+                ProjectImportPipeline.shared.resumeInterruptedImports()
             }
             .environment(AppRouter.shared)
             .onChange(of: scenePhase) { _, phase in
                 // Foregrounding is the reliable moment to pick up changes synced while inactive.
                 if phase == .active, !AppModelContainer.isHostingTestsOrCanvas {
+                    AppModelContainer.checkForNewerData()
                     Task { await SpotlightIndexer.shared.scheduleReconcile() }
                 }
             }
@@ -143,5 +146,22 @@ struct MultiScanApp: App {
         // ⚠️ The scene's own View-menu item comes out as a disabled "Show Window" (macOS 27.3): `ProgressWindowCommand` stands in for it.
         .commandsRemoved()
         #endif
+    }
+}
+
+// MARK: - Root View
+
+/// What a window shows: the app, or `SchemaRecoveryView` when the store can't be used. A view of its own so that every window follows `LibraryStatus`: data from a newer version can arrive from iCloud at any time, and the review view has to go away the moment it does.
+private struct RootView: View {
+    let launchProblem: RecoveryState?
+
+    private let library = LibraryStatus.shared
+
+    var body: some View {
+        if let problem = launchProblem ?? library.newerVersion.map({ .incompatible(version: $0) }) {
+            SchemaRecoveryView(state: problem, onReset: AppModelContainer.resetStore)
+        } else {
+            ContentView()
+        }
     }
 }

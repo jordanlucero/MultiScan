@@ -21,10 +21,7 @@
 
 import Foundation
 import SwiftData
-
-#if canImport(FoundationModels)
 import FoundationModels
-#endif
 
 nonisolated enum ChapterTitleSuggester {
 
@@ -73,8 +70,9 @@ nonisolated enum ChapterTitleSuggester {
     /// Gathers the evidence for the chapter that starts on `page`, inside an open project (its pages are loaded). `nil` when there is nothing to read: the page isn't in a project, or its text hasn't been recognized yet.
     @MainActor
     static func evidence(forChapterStartingAt page: Page) -> Evidence? {
-        guard let document = page.document, page.recognitionState != .pending else { return nil }
-        let pages = document.sortedPages
+        guard page.existsInStore, let document = page.document, page.recognitionState != .pending else { return nil }
+        // The page after it is read as well, and what a deleted page holds can't be.
+        let pages = document.pagesInStore().inPageOrder()
         guard let index = pages.firstIndex(where: { $0.persistentModelID == page.persistentModelID }) else { return nil }
         let following = pages.indices.contains(index + 1) ? pages[index + 1] : nil
         let nextChapter = pages[(index + 1)...].first { $0.sectionTitle?.isEmpty == false }
@@ -242,17 +240,14 @@ nonisolated enum ChapterTitleSuggester {
         defaults.object(forKey: DefaultsKey.suggestChapterTitles) == nil || defaults.bool(forKey: DefaultsKey.suggestChapterTitles)
     }
 
-    #if canImport(FoundationModels)
     @Generable(description: "Names proposed for one chapter of a scanned document")
     struct ChapterTitleCandidates {
         @Guide(description: "One to three different names for the chapter, the best first. Each is at most 60 characters and written in title case.", .count(1...3))
         var titles: [String]
     }
-    #endif
 
     /// Up to three names for the chapter the evidence was gathered from, each delivered as soon as the model has finished writing it. The stream just ends — with fewer names, or none — when the model isn't available, finds nothing to go on, fails, or runs past the deadline. Dropping the stream (the typing ended) stops the model.
     static func titleSuggestions(from evidence: Evidence, request: ProjectTitleSuggester.Request = .current(for: .chapterSuggestions)) -> AsyncStream<String> {
-        #if canImport(FoundationModels)
         ProjectTitleSuggester.nameSuggestions(
             generating: ChapterTitleCandidates.self,
             names: { $0.titles },
@@ -264,8 +259,5 @@ nonisolated enum ChapterTitleSuggester {
             guard !dossier.isEmpty else { return nil }
             return prompt(for: dossier, instruction: "\n" + request.closingInstruction)
         }
-        #else
-        AsyncStream { $0.finish() }
-        #endif
     }
 }

@@ -28,13 +28,34 @@ nonisolated struct ChapterMark: Equatable, Sendable {
     var isAutomatic: Bool
 }
 
+nonisolated extension Page {
+    /// The chapter mark this page carries, or `nil` when no chapter starts here. An empty title is no mark.
+    ///
+    /// The way to read and write a mark: its title and `sectionTitleIsAutomatic` always change together. (Code that only asks whether a chapter starts here can look at `sectionTitle`, which `Document.lightweightPages()` has loaded.) Only what differs is written, so putting the same mark on a page doesn't count as changing it.
+    var chapterMark: ChapterMark? {
+        get {
+            guard let sectionTitle, !sectionTitle.isEmpty else { return nil }
+            return ChapterMark(title: sectionTitle, isAutomatic: sectionTitleIsAutomatic)
+        }
+        set {
+            let mark = newValue.flatMap { $0.title.isEmpty ? nil : $0 }
+            if sectionTitle != mark?.title { sectionTitle = mark?.title }
+            let isAutomatic = mark?.isAutomatic ?? false
+            if sectionTitleIsAutomatic != isAutomatic { sectionTitleIsAutomatic = isAutomatic }
+        }
+    }
+}
+
 /// One section of the page list: a chapter and its pages (or the untitled pages before the first chapter).
 nonisolated struct ChapterSection: Identifiable {
-    /// The first page's identity. This is also the reorder collection identifier SwiftUI hands back for a drop into this section, and the key for its collapsed state.
-    let id: PersistentIdentifier
+    /// The page that opens the section. It isn't among `pages` when a filter hides it.
+    let openingPage: Page
     /// `nil` for the leading, untitled group.
     var mark: ChapterMark?
     var pages: [Page]
+
+    /// The opening page's identity. This is also the reorder collection identifier SwiftUI hands back for a drop into this section, and the key for its collapsed state.
+    var id: PersistentIdentifier { openingPage.persistentModelID }
 
     var title: String? { mark?.title }
 
@@ -93,19 +114,29 @@ nonisolated enum ChapterSections {
     static func sections(for pages: [Page]) -> [ChapterSection] {
         var sections: [ChapterSection] = []
         for page in pages {
-            if let title = page.sectionTitle, !title.isEmpty {
-                sections.append(ChapterSection(
-                    id: page.persistentModelID,
-                    mark: ChapterMark(title: title, isAutomatic: page.sectionTitleIsAutomatic),
-                    pages: [page]
-                ))
+            if let mark = page.chapterMark {
+                sections.append(ChapterSection(openingPage: page, mark: mark, pages: [page]))
             } else if sections.isEmpty {
-                sections.append(ChapterSection(id: page.persistentModelID, mark: nil, pages: [page]))
+                sections.append(ChapterSection(openingPage: page, mark: nil, pages: [page]))
             } else {
                 sections[sections.count - 1].pages.append(page)
             }
         }
         return sections
+    }
+
+    /// The sections of a filtered list: `pages` is the whole project, in order, and `shown` what the filters leave of it. A chapter with nothing to show is left out.
+    ///
+    /// Which chapter a page is in is a matter of the pages in front of it, so the filter comes second. Made from the pages that are shown, a chapter whose first page is hidden would lose its header, and the rest of it would be listed under the chapter before.
+    static func sections(for pages: [Page], showing shown: [Page]) -> [ChapterSection] {
+        let all = sections(for: pages)
+        guard shown.count < pages.count else { return all }
+        let shownIDs = Set(shown.map(\.persistentModelID))
+        return all.compactMap { section in
+            var section = section
+            section.pages.removeAll { !shownIDs.contains($0.persistentModelID) }
+            return section.pages.isEmpty ? nil : section
+        }
     }
 
     /// The outcome of a move: the pages in their new order, and the mark each chapter-opening page should carry (pages not listed carry none).
@@ -144,12 +175,7 @@ nonisolated enum ChapterSections {
         return arrangement(of: updated)
     }
 
-    /// Moves one page a single visual slot up (`offset` < 0) or down: within its section, or across the neighboring header when it sits at the section's edge. `nil` when there is nowhere to go.
-    static func applyingStep(of pageID: PersistentIdentifier, by offset: Int, in sections: [ChapterSection]) -> Arrangement? {
-        applyingStep(of: [pageID], by: offset, in: sections)
-    }
-
-    /// Moves each of `pageIDs` a single visual slot up (`offset` < 0) or down, the way a selection moves in any list: the pages keep their order, and one that has nowhere to go — it is at the end of the project, or right behind another moving page that is — stays where it is while the rest close up to it. `nil` when none of them can move.
+    /// Moves each of `pageIDs` a single visual slot up (`offset` < 0) or down — within its section, or across the neighboring header when it sits at the section's edge — the way a selection moves in any list: the pages keep their order, and one that has nowhere to go — it is at the end of the project, or right behind another moving page that is — stays where it is while the rest close up to it. `nil` when none of them can move.
     static func applyingStep(of pageIDs: [PersistentIdentifier], by offset: Int, in sections: [ChapterSection]) -> Arrangement? {
         guard offset != 0 else { return nil }
         let moving = Set(pageIDs)
@@ -204,9 +230,7 @@ nonisolated enum ChapterSections {
     static func marks(of pages: [Page]) -> [PersistentIdentifier: ChapterMark] {
         var marks: [PersistentIdentifier: ChapterMark] = [:]
         for page in pages {
-            if let title = page.sectionTitle, !title.isEmpty {
-                marks[page.persistentModelID] = ChapterMark(title: title, isAutomatic: page.sectionTitleIsAutomatic)
-            }
+            if let mark = page.chapterMark { marks[page.persistentModelID] = mark }
         }
         return marks
     }

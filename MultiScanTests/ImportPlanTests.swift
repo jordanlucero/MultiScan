@@ -159,6 +159,24 @@ struct ImportPlanTests {
         #expect(prepared.images.map(\.fileName) == ["01 front.jpg", "Page 1", "Page 2", "03 back.jpg", "Page 1"])
     }
 
+    @Test("Files that shared a name keep their order")
+    func prepareKeepsTheOrderOfFilesThatSharedAName() async throws {
+        let directory = try ImportFixtures.directory()
+        defer { ImportFixtures.remove(directory) }
+
+        // What files of one name are called once they are in a folder together (`SharedImportInbox.uniqueFileName`).
+        let names = ["image.jpg", "image 2.jpg", "image 3.jpg", "image 10.jpg"]
+        let urls = try names.map { try ImportFixtures.file($0, in: directory) }
+        let prepared = try await ProjectImportPipeline.shared.prepare(urls: urls)
+        #expect(prepared.images.map(\.fileName) == names)
+
+        // Photos without a capture date go by their names, too, and so do PDFs.
+        let photos = names.reversed().map { (fileName: $0, captureDate: Date?.none) }
+        #expect(ProjectImportPipeline.photoPageOrder(photos) == [3, 2, 1, 0])
+        let pdfs = ["Scan 2.pdf", "Scan.pdf"].map { directory.appending(path: $0) }
+        #expect(await ProjectImportPipeline.plan(for: pdfs).pdfs.map(\.lastPathComponent) == ["Scan.pdf", "Scan 2.pdf"])
+    }
+
     @Test("A folder's contents are ordered the same way, and the folder names the project")
     func prepareWalksFolders() async throws {
         let directory = try ImportFixtures.directory()
@@ -206,6 +224,157 @@ struct ImportPlanTests {
         await #expect(throws: PDFImportError.self) {
             try await ProjectImportPipeline.shared.prepare(urls: [broken])
         }
+    }
+
+    @Test("Folders stay whole: one after another, and by filename within each")
+    func prepareKeepsFoldersTogether() async throws {
+        let directory = try ImportFixtures.directory()
+        defer { ImportFixtures.remove(directory) }
+
+        func chapter(_ name: String, _ prefix: String, in parent: URL) throws -> URL {
+            let folder = try ImportFixtures.folder(name, in: parent)
+            for number in 1...2 { try ImportFixtures.file("00\(number)\(prefix).jpg", in: folder) }
+            return folder
+        }
+        let book = try ImportFixtures.folder("Book", in: directory)
+        let tenth = try chapter("Chapter 10", "c", in: book)
+        let second = try chapter("Chapter 2", "b", in: book)
+        _ = try chapter("Notes", "n", in: second)
+
+        // Nested in one picked folder.
+        let whole = try await ProjectImportPipeline.shared.prepare(urls: [book])
+        #expect(whole.images.map(\.fileName) == ["001b.jpg", "002b.jpg", "001n.jpg", "002n.jpg", "001c.jpg", "002c.jpg"])
+
+        // Picked side by side, with a file between them.
+        let cover = try ImportFixtures.file("Chapter 5.jpg", in: directory)
+        let sideBySide = try await ProjectImportPipeline.shared.prepare(urls: [tenth, cover, second])
+        #expect(sideBySide.images.map(\.fileName) == ["001b.jpg", "002b.jpg", "001n.jpg", "002n.jpg", "Chapter 5.jpg", "001c.jpg", "002c.jpg"])
+
+        // Two folders of the same name aren't mixed either.
+        let one = try chapter("Scans", "x", in: try ImportFixtures.folder("First", in: directory))
+        let other = try chapter("Scans", "y", in: try ImportFixtures.folder("Second", in: directory))
+        let sameName = try await ProjectImportPipeline.shared.prepare(urls: [other, one])
+        #expect(sameName.images.map(\.fileName) == ["001y.jpg", "002y.jpg", "001x.jpg", "002x.jpg"])
+
+        // What follows a period in a folder's name is no extension.
+        let year = try ImportFixtures.folder("Year", in: directory)
+        _ = try chapter("2024.02", "f", in: year)
+        _ = try chapter("2024.01", "j", in: year)
+        _ = try chapter("2024 Index", "i", in: year)
+        let dated = try await ProjectImportPipeline.shared.prepare(urls: [year])
+        #expect(dated.images.map(\.fileName) == ["001i.jpg", "002i.jpg", "001j.jpg", "002j.jpg", "001f.jpg", "002f.jpg"])
+    }
+
+    // MARK: Files that can't be read
+
+    @Test("Scans that are gone or can't be read are reported, in one notice")
+    func prepareReportsWhatItCannotRead() async throws {
+        let directory = try ImportFixtures.directory()
+        let folder = try ImportFixtures.folder("Scans", in: directory)
+        let locked = try ImportFixtures.file("b.jpg", in: folder)
+        let closed = try ImportFixtures.folder("Closed", in: folder)
+        let permissions = { (url: URL, mode: Int) in try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path) }
+        defer {
+            try? permissions(closed, 0o700)
+            ImportFixtures.remove(directory)
+        }
+        try ImportFixtures.file("a.jpg", in: folder)
+        try ImportFixtures.file("c.jpg", in: closed)
+        try ImportFixtures.file("readme.txt", in: folder)
+        try permissions(locked, 0)
+        try permissions(closed, 0)
+        let gone = directory.appending(path: "gone.jpg")
+
+        let prepared = try await ProjectImportPipeline.shared.prepare(urls: [folder, gone], toleratingFailures: true)
+        #expect(prepared.images.map(\.fileName) == ["a.jpg"])
+        #expect(Set(prepared.failures.map(\.fileName)) == ["b.jpg", "Closed", "gone.jpg"])
+
+        // One alert for the three of them, however many there are.
+        let notices = ProjectImportPipeline.notices(for: prepared.failures)
+        #expect(notices.count == 1)
+        #expect(notices.first?.message.contains("gone.jpg") == true)
+        // A single one is named in the title, and a failure of another kind has its own alert.
+        let single = ProjectImportPipeline.ImportFailure.unreadable("gone.jpg")
+        let password = ProjectImportPipeline.ImportFailure(fileName: "locked.pdf", message: "Password-protected")
+        #expect(ProjectImportPipeline.notices(for: [single, password]).map(\.title.isEmpty) == [false, false])
+        #expect(ProjectImportPipeline.notices(for: [single]).first?.title.contains("gone.jpg") == true)
+
+        // A caller with one input gets the error.
+        await #expect(throws: ProjectImportPipeline.ImportError.self) {
+            try await ProjectImportPipeline.shared.prepare(urls: [directory.appending(path: "gone.pdf")])
+        }
+    }
+
+    @Test("A PDF that is gone when its turn comes is reported by name")
+    func aVanishedPDFIsReported() async throws {
+        let name = "Vanished \(UUID().uuidString.prefix(8)).pdf"
+        let pipeline = ProjectImportPipeline()
+        await pipeline.importProjects(from: [FileManager.default.temporaryDirectory.appending(path: name)])
+        #expect(pipeline.notices.count == 1)
+        #expect(pipeline.notices.first?.title.contains(name) == true)
+        #expect(pipeline.pendingProjects.isEmpty)
+    }
+
+    @Test("Photos that couldn't be loaded are counted")
+    func missingPhotosAreCounted() {
+        #expect(ProjectImportPipeline.missingPhotosFailure(count: 0) == nil)
+        #expect(ProjectImportPipeline.missingPhotosFailure(count: 3)?.message.contains("3") == true)
+    }
+
+    // MARK: Files with several pages
+
+    @Test("Each page of a TIFF becomes a page, upright as it was; a preview doesn't")
+    func aTIFFIsTakenApart() async throws {
+        let directory = try ImportFixtures.directory()
+        defer { ImportFixtures.remove(directory) }
+
+        let tiff = try ImportFixtures.tiff([
+            (size: CGSize(width: 850, height: 1100), orientation: 1),
+            (size: CGSize(width: 170, height: 220), orientation: 1),
+            (size: CGSize(width: 1100, height: 850), orientation: 6),
+            (size: CGSize(width: 860, height: 1100), orientation: 1),
+        ])
+        let urls = [
+            try ImportFixtures.file("3 back.jpg", in: directory),
+            try ImportFixtures.file("2 fax.tiff", contents: tiff, in: directory),
+            try ImportFixtures.file("1 front.jpg", in: directory),
+        ]
+        var estimate = 0
+        let prepared = try await ProjectImportPipeline.shared.prepare(urls: urls) { estimate = $0 }
+
+        #expect(estimate == 5)
+        #expect(prepared.failures.isEmpty)
+        let names = prepared.images.map(\.fileName)
+        #expect(names.first == "1 front.jpg")
+        #expect(names.last == "3 back.jpg")
+        #expect(names.dropFirst().dropLast().allSatisfy { $0.hasPrefix("2 fax.tiff") })
+        #expect(Set(names).count == 5)
+
+        // In order, one image each, orientation and resolution kept.
+        let pages = try prepared.images.dropFirst().dropLast().map { image in
+            let source = try #require(CGImageSourceCreateWithData(image.data as CFData, nil))
+            #expect(CGImageSourceGetCount(source) == 1)
+            return try #require(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])
+        }
+        #expect(pages.map { $0[kCGImagePropertyPixelWidth] as? Int } == [850, 1100, 860])
+        #expect(pages.map { $0[kCGImagePropertyOrientation] as? Int } == [1, 6, 1])
+        #expect(pages.map { $0[kCGImagePropertyDPIWidth] as? Int } == [200, 200, 200])
+
+        // One that is stored whole is left that way: re-encoded, it would be its first page.
+        #expect(PlatformImage.heicReencoding(tiff) == nil)
+        let page = try #require(prepared.images.dropFirst().first)
+        #expect(PlatformImage.heicReencoding(page.data) != nil)
+    }
+
+    @Test func onlyASmallCopyOfThePageBeforeItIsAPreview() {
+        let letter = CGSize(width: 1700, height: 2200)
+        #expect(MultiPageTIFF.isPreview(CGSize(width: 170, height: 220), of: letter))
+        // Half-size, but big enough to read: a smaller sheet.
+        #expect(!MultiPageTIFF.isPreview(CGSize(width: 850, height: 1100), of: letter))
+        // Another shape: a receipt.
+        #expect(!MultiPageTIFF.isPreview(CGSize(width: 200, height: 500), of: letter))
+        #expect(!MultiPageTIFF.isPreview(letter, of: letter))
+        #expect(!MultiPageTIFF.isPreview(.zero, of: letter))
     }
 
     // MARK: Photos
@@ -269,7 +438,7 @@ struct ImportPlanTests {
     }
 }
 
-/// The queue itself, end to end: real files, real rendering and recognition, the hosted app's in-memory store. One test, because the queue and its notices are process-wide state.
+/// The queue itself, end to end: real files, real rendering and recognition, the hosted app's in-memory store. A pipeline of its own, because other suites have imports waiting in the app's.
 @Suite("Import queue")
 struct ImportQueueTests {
 
@@ -294,7 +463,7 @@ struct ImportQueueTests {
             try ImportFixtures.pdf("Bylaws \(tag).pdf", pageCount: 1, in: directory),
         ]
 
-        let pipeline = ProjectImportPipeline.shared
+        let pipeline = ProjectImportPipeline()
         let context = AppModelContainer.shared.mainContext
         func projects() throws -> [Document] {
             try context.fetch(FetchDescriptor<Document>())
@@ -312,7 +481,6 @@ struct ImportQueueTests {
             // Leave the hosted app as it was found.
             for document in made { context.delete(document) }
             try? context.save()
-            for notice in pipeline.notices { pipeline.acknowledge(notice) }
         }
 
         // The folder's project first, then each PDF in filename order — the broken one made nothing.
@@ -328,8 +496,6 @@ struct ImportQueueTests {
         if made.count == 3 {
             #expect(made[1].totalPages == 1)
             #expect(made[2].totalPages == 2)
-            // Named by a person, so the on-device model is not asked for a title.
-            #expect(made.allSatisfy { !$0.isAutoTitled })
         }
 
         // Both problems were reported: the unsupported file, and the PDF that wouldn't open (named in its title).
@@ -391,6 +557,66 @@ struct DroppedFilesTests {
         // The original is untouched.
         #expect(FileManager.default.fileExists(atPath: source.path))
     }
+
+    @Test("Every item is asked for before the first has arrived", .timeLimit(.minutes(1)))
+    func asksForEveryItemAtOnce() async throws {
+        let directory = try ImportFixtures.directory()
+        defer { ImportFixtures.remove(directory) }
+        let sources = try (1...3).map { try ImportFixtures.file("\($0).pdf", in: directory) }
+
+        // None is handed over until all three have been asked for. Asked one after another, the first would be waited for forever.
+        let gate = Gate(opensAt: sources.count)
+        let providers = sources.map { source in
+            let provider = NSItemProvider()
+            provider.registerFileRepresentation(for: .pdf, visibility: .all) { completion in
+                gate.ask { completion(source, false, nil) }
+                return nil
+            }
+            return provider
+        }
+        let loaded = await DroppedFiles.begin(loading: providers).finished()
+        defer { loaded.cleanUp() }
+        #expect(loaded.urls.map(\.lastPathComponent) == ["1.pdf", "2.pdf", "3.pdf"])
+        #expect(loaded.failures.isEmpty)
+    }
+
+    /// Holds answers back until there are `limit` of them. The providers ask on queues of their own.
+    private nonisolated final class Gate: @unchecked Sendable {
+        private let lock = NSLock()
+        private let limit: Int
+        private var waiting: [() -> Void] = []
+
+        init(opensAt limit: Int) { self.limit = limit }
+
+        func ask(_ answer: @escaping () -> Void) {
+            let ready = lock.withLock {
+                waiting.append(answer)
+                return waiting.count == limit ? waiting : []
+            }
+            for answer in ready { answer() }
+        }
+    }
+
+    @Test("An item that can't be delivered is reported by its name; one MultiScan has no use for isn't")
+    func reportsWhatCannotBeLoaded() async {
+        func undeliverable(_ name: String?) -> NSItemProvider {
+            let provider = NSItemProvider()
+            provider.suggestedName = name
+            provider.registerFileRepresentation(for: .jpeg, visibility: .all) { completion in
+                completion(nil, false, URLError(.notConnectedToInternet))
+                return nil
+            }
+            return provider
+        }
+        let loaded = await DroppedFiles.load(from: [undeliverable("IMG_1234"), NSItemProvider(object: "just some text" as NSString), undeliverable(nil)])
+        defer { loaded.cleanUp() }
+
+        #expect(loaded.urls.isEmpty)
+        #expect(loaded.failures.count == 2)
+        #expect(loaded.failures.first?.fileName == "IMG_1234")
+        #expect(loaded.failures.last?.fileName.isEmpty == false)
+        #expect(loaded.failures.allSatisfy { $0.isUnreadable })
+    }
 }
 
 /// Files on disk for the import tests. Types come from the extension, so most files need no real contents.
@@ -417,6 +643,21 @@ private enum ImportFixtures {
         let url = directory.appending(path: name)
         try contents.write(to: url)
         return url
+    }
+
+    /// A TIFF with an image of each size, at 200 DPI.
+    static func tiff(_ images: [(size: CGSize, orientation: Int)]) throws -> Data {
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(output, UTType.tiff.identifier as CFString, images.count, nil) else { throw CocoaError(.fileWriteUnknown) }
+        for image in images {
+            CGImageDestinationAddImage(destination, Fixtures.scanImage(width: Int(image.size.width), height: Int(image.size.height), columns: []), [
+                kCGImagePropertyOrientation: image.orientation,
+                kCGImagePropertyDPIWidth: 200,
+                kCGImagePropertyDPIHeight: 200
+            ] as CFDictionary)
+        }
+        guard CGImageDestinationFinalize(destination) else { throw CocoaError(.fileWriteUnknown) }
+        return output as Data
     }
 
     /// A real PDF with `pageCount` small blank pages (small, so rendering at 300 DPI stays quick).

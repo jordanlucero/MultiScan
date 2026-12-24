@@ -5,10 +5,11 @@
 //  Read-side data access for App Intents, entity queries, Spotlight indexing, and app-wide search.
 //
 //  ## Isolation
-//  `ProjectStore` is a `@ModelActor`: every fetch runs on its own context, off the main actor, and only `Sendable` snapshots (entities, search hits, fingerprints) cross the actor boundary — never `@Model` objects. All *writes* stay on the main context (`ProjectMaintenance`) so `@Query` views and the in-memory objects the UI holds stay coherent.
+//  `ProjectStore` is a model actor with a queue of its own (`BackgroundModelExecutor`): every fetch runs on its own context, off the main thread, whoever asks. Only `Sendable` snapshots (entities, search hits, fingerprints) cross the actor boundary — never `@Model` objects. All *writes* stay on the main context (`ProjectMaintenance`) so `@Query` views and the in-memory objects the UI holds stay coherent.
 //
 
 import AppIntents
+import CryptoKit
 import Foundation
 import SwiftData
 import UniformTypeIdentifiers
@@ -28,7 +29,10 @@ nonisolated struct PageSearchHit: Identifiable, Hashable, Sendable {
     let projectID: UUID
     let projectName: String
     let projectEmoji: String?
+    /// The page's place in the project, for finding it. What it is called is `label`.
     let pageNumber: Int
+    /// What the page is called once the project is open (`PageDisplayLabel.short`): its printed number where the project has them.
+    let label: String
     /// A short window of the page text around the first match.
     let snippet: String
 }
@@ -37,6 +41,8 @@ nonisolated struct SearchResults: Sendable {
     let term: String
     let projects: [ProjectSearchHit]
     let pages: [PageSearchHit]
+    /// More pages match than `pages` holds. The list says so.
+    var hasMorePages = false
 
     static let empty = SearchResults(term: "", projects: [], pages: [])
     var isEmpty: Bool { projects.isEmpty && pages.isEmpty }
@@ -48,6 +54,25 @@ nonisolated struct IndexFingerprints: Sendable {
     var pages: [UUID: String] = [:]
     /// Page → owning project, so changed pages can be re-fetched by project.
     var pageProject: [UUID: UUID] = [:]
+
+    /// The pages whose fingerprint isn't the one in `indexed` (by uuid string), one project after another. Entities are fetched by project, and pages in no order had nearly every project read again for every batch.
+    func changedPages(since indexed: [String: String]) -> [UUID] {
+        let changed = pages.filter { indexed[$0.key.uuidString] != $0.value }.map(\.key)
+        return Dictionary(grouping: changed) { pageProject[$0] }.values.flatMap(\.self)
+    }
+
+    /// The pages in `indexed` that are no longer in the library.
+    func deletedPages(since indexed: [String: String]) -> [UUID] {
+        indexed.keys.compactMap { UUID(uuidString: $0) }.filter { pages[$0] == nil }
+    }
+
+    func changedProjects(since indexed: [String: String]) -> [UUID] {
+        projects.filter { indexed[$0.key.uuidString] != $0.value }.map(\.key)
+    }
+
+    func deletedProjects(since indexed: [String: String]) -> [UUID] {
+        indexed.keys.compactMap { UUID(uuidString: $0) }.filter { projects[$0] == nil }
+    }
 }
 
 nonisolated struct ProjectTextExport: Sendable {
@@ -76,11 +101,43 @@ nonisolated enum ProjectStoreError: LocalizedError, CustomLocalizedStringResourc
 
 // MARK: - Store
 
-@ModelActor
-actor ProjectStore {
+/// Runs a model actor's work on a queue of its own.
+///
+/// ⚠️ **`@ModelActor` doesn't.** The executor it makes runs the work on the thread the call comes from, wherever the actor was created: a search started by a view, or a query App Intents asks on the main actor, ran on the main thread, and typing and scrolling stopped until it was done (seen on macOS 27.4). A `@concurrent` function that only passes the call on doesn't help either.
+nonisolated final class BackgroundModelExecutor: SerialModelExecutor, @unchecked Sendable {
+    // Unchecked: the context is only used by the jobs below, which run one at a time.
+    let modelContext: ModelContext
+    private let queue = DispatchSerialQueue(label: "co.jservices.MultiScan.ProjectStore", autoreleaseFrequency: .workItem)
+
+    init(modelContext: ModelContext) {
+        self.modelContext = modelContext
+    }
+
+    func enqueue(_ job: consuming ExecutorJob) {
+        let job = UnownedJob(job)
+        queue.async { job.runSynchronously(on: self.asUnownedSerialExecutor()) }
+    }
+
+    func asUnownedSerialExecutor() -> UnownedSerialExecutor {
+        UnownedSerialExecutor(ordinary: self)
+    }
+
+    func checkIsolated() {
+        dispatchPrecondition(condition: .onQueue(queue))
+    }
+}
+
+/// `ModelActor` by hand and not with the macro, for the sake of the executor.
+actor ProjectStore: ModelActor {
     @MainActor static let shared = ProjectStore(modelContainer: AppModelContainer.shared)
 
-    private nonisolated static let logger = Logger(subsystem: "co.jservices.MultiScan", category: "ProjectStore")
+    nonisolated let modelContainer: ModelContainer
+    nonisolated let modelExecutor: any ModelExecutor
+
+    init(modelContainer: ModelContainer) {
+        self.modelContainer = modelContainer
+        modelExecutor = BackgroundModelExecutor(modelContext: ModelContext(modelContainer))
+    }
 
     /// Characters of page text used for summaries / Spotlight descriptions.
     private nonisolated static let summaryLength = 200
@@ -101,6 +158,14 @@ actor ProjectStore {
 
     private func allDocuments() -> [Document] {
         (try? modelContext.fetch(FetchDescriptor<Document>())) ?? []
+    }
+
+    /// What the pages of `document` are called. Works out the numbering plan only where there is one, and reads only the pages' small columns for it.
+    private func pageLabels(of document: Document) -> PageLabels {
+        guard document.printedNumberingData != nil else {
+            return PageLabels(total: document.totalPages, isNumbered: false, printed: [:])
+        }
+        return withExtendedLifetime(document.lightweightPages()) { document.pageLabels() }
     }
 
     // MARK: Project entities
@@ -151,11 +216,16 @@ actor ProjectStore {
             if results.count >= limit { return results }
         }
 
-        var byText = FetchDescriptor<Page>(predicate: #Predicate { $0.plainText.localizedStandardContains(trimmed) })
-        byText.fetchLimit = 200
-        for page in (try? modelContext.fetch(byText)) ?? [] {
-            // Checked before the entity is built: building one sorts the project's pages and encodes a cover image, and a term found on two hundred pages of one book used to do that two hundred times for a single result.
-            guard let document = page.document, let id = document.uuid, !seen.contains(id),
+        // One question per project, "is it on any page?", which stops at the first page that has it. Asking for the matching pages and seeing which projects they belong to needs a limit, and one book with the term on every page used it up: the other projects weren't found.
+        let documents = (try? modelContext.fetch(FetchDescriptor<Document>(sortBy: [SortDescriptor(\.createdAt, order: .reverse)]))) ?? []
+        for document in documents {
+            guard let id = document.uuid, !seen.contains(id) else { continue }
+            let documentID = document.persistentModelID
+            var onAnyPage = FetchDescriptor<Page>(predicate: #Predicate {
+                $0.document?.persistentModelID == documentID && $0.plainText.localizedStandardContains(trimmed)
+            })
+            onAnyPage.fetchLimit = 1
+            guard (try? modelContext.fetchIdentifiers(onAnyPage))?.isEmpty == false,
                   let entity = makeProjectEntity(document) else { continue }
             seen.insert(id)
             results.append(entity)
@@ -197,7 +267,7 @@ actor ProjectStore {
         guard !uuids.isEmpty else { return [] }
         let wanted = Set(uuids.map { Optional($0) })
         let descriptor = FetchDescriptor<Page>(predicate: #Predicate { wanted.contains($0.uuid) })
-        let entities = ((try? modelContext.fetch(descriptor)) ?? []).compactMap { makePageEntity($0) }
+        let entities = makePageEntities((try? modelContext.fetch(descriptor)) ?? [])
         let byID = Dictionary(entities.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return uuids.compactMap { byID[$0] }
     }
@@ -209,9 +279,7 @@ actor ProjectStore {
             guard let document = document(uuid: projectID) else { continue }
             let wanted = Set(pageIDs)
             // Only the wanted pages are loaded whole (`lightweightPages`).
-            for page in document.lightweightPages() where page.uuid.map(wanted.contains) == true {
-                if let entity = makePageEntity(page) { entities.append(entity) }
-            }
+            entities += makePageEntities(document.lightweightPages().filter { $0.uuid.map(wanted.contains) == true })
         }
         return entities
     }
@@ -221,10 +289,7 @@ actor ProjectStore {
         let documents = allDocuments()
         let modified = modificationDates(of: documents)
         guard let document = documents.max(by: { modified($0) < modified($1) }) else { return [] }
-        return document.lightweightPages()
-            .sorted { $0.pageNumber < $1.pageNumber }
-            .prefix(limit)
-            .compactMap { makePageEntity($0) }
+        return makePageEntities(document.lightweightPages().inPageOrder().prefix(limit))
     }
 
     func pageEntities(matching term: String, limit: Int = 50) -> [PageEntity] {
@@ -235,45 +300,47 @@ actor ProjectStore {
             sortBy: [SortDescriptor(\.pageNumber)]
         )
         descriptor.fetchLimit = limit
-        return ((try? modelContext.fetch(descriptor)) ?? []).compactMap { makePageEntity($0) }
+        return makePageEntities((try? modelContext.fetch(descriptor)) ?? [])
     }
 
-    /// Executes a parsed Shortcuts "Find Pages where…" filter. The page store is unbounded, so a full-text term is pushed down into the fetch (the one filter that would otherwise scan every page's OCR text); the remaining comparators are cheap field checks evaluated in memory. An `.or` query has no single pushable predicate, so it scans — that's the trade the mode implies.
+    /// Executes a parsed Shortcuts "Find Pages where…" filter. There can be any number of pages, and a page's row holds its thumbnail and its text, so the store does all of the work: every filter, the order and the limit are part of the fetch (`PageQueryFilter.predicate`), and only the pages that are returned are loaded, some at a time.
     func pageEntities(
         matching filters: [PageQueryFilter],
         matchAll: Bool,
         sortedBy: [QuerySortOrder<PageSortKey>],
         limit: Int?
     ) -> [PageEntity] {
-        var descriptor = FetchDescriptor<Page>()
-        if matchAll, let term = filters.compactMap(\.fullTextTerm).first, !term.isEmpty {
-            descriptor.predicate = #Predicate { $0.plainText.localizedStandardContains(term) }
-        }
-        var pages = (try? modelContext.fetch(descriptor)) ?? []
-        if !filters.isEmpty {
-            pages = pages.filter { page in
-                matchAll
-                    ? filters.allSatisfy { $0.matches(page) }
-                    : filters.contains { $0.matches(page) }
-            }
-        }
-        pages.sort { a, b in
-            for order in sortedBy {
-                if let ascending = order.compare(a, b) { return ascending }
-            }
-            return a.pageNumber < b.pageNumber
-        }
-        if let limit { pages = Array(pages.prefix(limit)) }
+        // For a fetch, 0 means no limit.
+        if let limit, limit <= 0 { return [] }
+        var descriptor = FetchDescriptor<Page>(
+            predicate: PageQueryFilter.predicate(for: filters, matchAll: matchAll, among: allDocuments),
+            sortBy: sortedBy.flatMap(\.sortDescriptors) + [SortDescriptor(\.pageNumber), SortDescriptor(\.uuid)]
+        )
+        descriptor.fetchLimit = limit
+        // There never are any on this context, and with them identifiers can't be fetched in order.
+        descriptor.includePendingChanges = false
+        guard let found = try? modelContext.fetchIdentifiers(descriptor) else { return [] }
+
         // Every page that matches is returned — but a Find with no limit can match the whole library, and each entity's thumbnail is a decode and a JPEG encode. Only the results a list will plausibly show get one.
-        return pages.enumerated().compactMap { index, page in
-            makePageEntity(page, includingThumbnail: index < Self.thumbnailedResultLimit)
+        var entities: [PageEntity] = []
+        var labels: [PersistentIdentifier: PageLabels] = [:]
+        for start in stride(from: 0, to: found.count, by: Self.findBatchSize) {
+            let batch = Array(found[start..<min(start + Self.findBatchSize, found.count)])
+            autoreleasepool {
+                let pages = (try? modelContext.fetch(FetchDescriptor<Page>(predicate: #Predicate { batch.contains($0.persistentModelID) }))) ?? []
+                let byID = Dictionary(pages.map { ($0.persistentModelID, $0) }, uniquingKeysWith: { first, _ in first })
+                entities += makePageEntities(batch.compactMap { byID[$0] }, labels: &labels, thumbnails: Self.thumbnailedResultLimit - entities.count)
+            }
         }
+        return entities
     }
 
     private nonisolated static let thumbnailedResultLimit = 60
+    private nonisolated static let findBatchSize = 100
 
     // MARK: App-wide search
 
+    /// Projects whose name matches and pages whose text does. At most `pageLimit` pages, the ones nearest the beginning of their project first; `SearchResults.hasMorePages` says when there are others.
     func search(term: String, pageLimit: Int = 200) -> SearchResults {
         let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .empty }
@@ -291,26 +358,34 @@ actor ProjectStore {
             predicate: #Predicate { $0.plainText.localizedStandardContains(trimmed) },
             sortBy: [SortDescriptor(\.pageNumber)]
         )
-        pageDescriptor.fetchLimit = pageLimit
-        let pages: [PageSearchHit] = ((try? modelContext.fetch(pageDescriptor)) ?? []).compactMap { page in
+        // One more than is shown, to know whether there are more.
+        pageDescriptor.fetchLimit = pageLimit + 1
+        let found = (try? modelContext.fetch(pageDescriptor)) ?? []
+        var labels: [PersistentIdentifier: PageLabels] = [:]
+        let pages: [PageSearchHit] = found.prefix(pageLimit).compactMap { page in
             guard let id = page.uuid, let document = page.document, let projectID = document.uuid else { return nil }
+            let projectLabels = labels[document.persistentModelID] ?? pageLabels(of: document)
+            labels[document.persistentModelID] = projectLabels
             return PageSearchHit(
                 id: id,
                 projectID: projectID,
                 projectName: document.name,
                 projectEmoji: document.emoji,
                 pageNumber: page.pageNumber,
+                label: projectLabels[page.pageNumber].short,
                 snippet: Self.snippet(in: page.plainText, matching: trimmed)
             )
         }
         .sorted { lhs, rhs in
             if lhs.projectID != rhs.projectID {
-                return lhs.projectName.localizedStandardCompare(rhs.projectName) == .orderedAscending
+                let names = lhs.projectName.localizedStandardCompare(rhs.projectName)
+                // Two projects of the same name one after the other, not page by page between each other.
+                return names == .orderedSame ? lhs.projectID.uuidString < rhs.projectID.uuidString : names == .orderedAscending
             }
             return lhs.pageNumber < rhs.pageNumber
         }
 
-        return SearchResults(term: trimmed, projects: projects, pages: pages)
+        return SearchResults(term: trimmed, projects: projects, pages: pages, hasMorePages: found.count > pageLimit)
     }
 
     /// A single-line window of `text` around the first case/diacritic-insensitive match of `term`.
@@ -341,22 +416,27 @@ actor ProjectStore {
         document(uuid: uuid).map(ProjectTitleSuggester.evidence(for:))
     }
 
-    /// One page's stored RTF bytes (already RTF for 2.x data; legacy JSON is re-encoded).
+    /// One page's text as RTF: the stored bytes when they are RTF already, which is every page without tables or illustrations. RTF has no attachments, so in the others a table becomes a real one (or tabs, on iOS) and an illustration a note, like in an exported project. Left in, both would be missing without a trace.
     func pageRTF(uuid: UUID) throws -> Data {
         guard let page = page(uuid: uuid) else { throw ProjectStoreError.pageNotFound }
         if let data = page.richTextData, RichTextArchiver.isRTF(data) { return data }
-        return RichTextArchiver.rtfData(from: page.attributedText) ?? Data()
+        var hasImages = false
+        // No captures: they are only asked for pictures and draft marks, and these options leave both out.
+        let text = TextExporter.resolveAttachments(in: page.attributedText, captures: [], options: .simple(separatePages: false), baseFont: PageTextStyle.storageFont, hasImages: &hasImages)
+        return RichTextArchiver.rtfData(from: text) ?? Data()
     }
 
     /// The page image with rotation and display adjustments applied, encoded as JPEG.
-    func pageJPEG(uuid: UUID) throws -> Data {
+    func pageJPEG(uuid: UUID) async throws -> Data {
         guard let page = page(uuid: uuid) else { throw ProjectStoreError.pageNotFound }
-        guard let source = page.imageSource,
+        // Read before the wait: the page can be deleted meanwhile.
+        let (rotation, increaseContrast, increaseBlackPoint) = (page.rotation, page.increaseContrast, page.increaseBlackPoint)
+        guard let source = await page.loadImageSource(),
               let cgImage = PlatformImage.processedCGImage(
                 from: source,
-                userRotation: page.rotation,
-                increaseContrast: page.increaseContrast,
-                increaseBlackPoint: page.increaseBlackPoint
+                userRotation: rotation,
+                increaseContrast: increaseContrast,
+                increaseBlackPoint: increaseBlackPoint
               ),
               let jpeg = PlatformImage.encode(cgImage, as: .jpeg, quality: 0.85) else {
             throw ProjectStoreError.noImage
@@ -376,12 +456,18 @@ actor ProjectStore {
             let pages = document.lightweightPages()
             let newest = pages.max(by: { $0.lastModified < $1.lastModified })
             let modified = [newest?.lastModified, document.lastModified, document.createdAt].compactMap { $0 }.max() ?? document.createdAt
+            // `nil` where pages go by their place in the project, which is in the fingerprint anyway.
+            let labels = document.printedNumberingData == nil ? nil : document.pageLabels()
             result.projects[documentID] = [
                 document.name,
                 document.emoji ?? "",
                 String(document.totalPages),
                 String(modified.timeIntervalSinceReferenceDate),
-                newest?.uuid?.uuidString ?? ""
+                newest?.uuid?.uuidString ?? "",
+                newest?.plainTextUpdatedAt.map { String($0.timeIntervalSinceReferenceDate) } ?? "",
+                // What the entry says about the pages and no date tells: how many are reviewed, and which one the summary is from.
+                String(pages.count(where: \.isDone)),
+                pages.inPageOrder().first?.uuid?.uuidString ?? ""
             ].joined(separator: "|")
 
             for page in pages {
@@ -392,7 +478,11 @@ actor ProjectStore {
                     String(page.pageNumber),
                     page.isDone ? "1" : "0",
                     String(page.lastModified.timeIntervalSinceReferenceDate),
-                    page.originalFileName ?? ""
+                    // The indexed text is the mirror, which can be put right without the page having changed (`ProjectMaintenance`).
+                    page.plainTextUpdatedAt.map { String($0.timeIntervalSinceReferenceDate) } ?? "",
+                    page.originalFileName ?? "",
+                    // The page's own name and not the numbering plan: a changed plan renames some of the pages.
+                    labels?[page.pageNumber].short ?? ""
                 ].joined(separator: "|")
                 result.pageProject[pageID] = documentID
             }
@@ -405,7 +495,7 @@ actor ProjectStore {
     private func makeProjectEntity(_ document: Document) -> ProjectEntity? {
         guard let uuid = document.uuid else { return nil }
         // Two pages are read whole — the newest (its thumbnail is the cover) and the first (its text is the summary) — and the rest only as far as their small columns.
-        let pages = document.lightweightPages().sorted { $0.pageNumber < $1.pageNumber }
+        let pages = document.lightweightPages().inPageOrder()
         let newest = pages.max(by: { $0.lastModified < $1.lastModified })
         let cover = newest?.thumbnailData ?? pages.first?.thumbnailData
         return ProjectEntity(
@@ -421,11 +511,33 @@ actor ProjectStore {
         )
     }
 
-    private func makePageEntity(_ page: Page, includingThumbnail: Bool = true) -> PageEntity? {
+    private func makePageEntities(_ pages: some Sequence<Page>) -> [PageEntity] {
+        var labels: [PersistentIdentifier: PageLabels] = [:]
+        return makePageEntities(pages, labels: &labels, thumbnails: .max)
+    }
+
+    /// - Parameters:
+    ///   - labels: what the pages are called, by project. Filled as projects come up, so that each project's numbering is worked out once.
+    ///   - thumbnails: how many of the pages get their thumbnail.
+    private func makePageEntities(_ pages: some Sequence<Page>, labels: inout [PersistentIdentifier: PageLabels], thumbnails: Int) -> [PageEntity] {
+        var entities: [PageEntity] = []
+        for page in pages {
+            guard let document = page.document else { continue }
+            let projectLabels = labels[document.persistentModelID] ?? pageLabels(of: document)
+            labels[document.persistentModelID] = projectLabels
+            if let entity = makePageEntity(page, label: projectLabels[page.pageNumber], includingThumbnail: entities.count < thumbnails) {
+                entities.append(entity)
+            }
+        }
+        return entities
+    }
+
+    private func makePageEntity(_ page: Page, label: PageDisplayLabel, includingThumbnail: Bool) -> PageEntity? {
         guard let uuid = page.uuid, let document = page.document, let projectID = document.uuid else { return nil }
         return PageEntity(
             id: uuid,
             projectID: projectID,
+            displayLabel: label.short,
             pageNumber: page.pageNumber,
             projectName: document.name,
             isReviewed: page.isDone,
@@ -443,79 +555,134 @@ actor ProjectStore {
 
 // MARK: - Main-context maintenance & commands
 
+/// Why an operation on whole projects (combining them, deleting them) stopped before it changed anything, or isn't finished.
+nonisolated enum LibraryWriteError: LocalizedError {
+    /// The store doesn't take a save; the reason in the system's words. Nothing was changed.
+    case cannotBeWritten(String)
+    /// The disk is too full for what would have to be written. Nothing was changed.
+    case notEnoughSpace
+    /// Everything was changed and couldn't be saved. The next save tries again.
+    case notSavedYet(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .cannotBeWritten(let reason): String(localized: "Your projects can’t be changed right now. \(reason)", comment: "The placeholder is the system's description of the error, a full sentence")
+        case .notEnoughSpace: String(localized: "There isn’t enough storage space left for this. Make some room and try again.")
+        case .notSavedYet(let reason): String(localized: "The change couldn’t be saved yet. MultiScan will try again. \(reason)", comment: "The placeholder is the system's description of the error, a full sentence")
+        }
+    }
+}
+
 /// Writes that App Intents and the launch sequence perform. Everything here runs on the main
 /// context (main-actor isolated, the project default) so the UI's in-memory objects and `@Query` results update immediately.
 enum ProjectMaintenance {
     private nonisolated static let logger = Logger(subsystem: "co.jservices.MultiScan", category: "ProjectMaintenance")
 
-    /// Assigns missing `uuid`s and (re)derives stale `plainText` mirrors. Idempotent; runs after schema self-healing on every launch and is a no-op once all rows are current.
-    /// - Returns: number of pages updated.
+    /// Assigns missing `uuid`s, gets back text that an upgrade from 1.5 lost, and (re)derives `plainText` mirrors that are stale. Idempotent; runs at every launch before the store is checked and repaired, and again after a download from iCloud; a no-op once all rows are current.
+    ///
+    /// **A mirror is only written from text that could be read.** Data that doesn't decode leaves it as it is, stale: it may be the last readable copy of the page's words, and the editor falls back on it. Such a page is looked at again at the next pass.
+    /// - Returns: number of pages that got an identity or a new mirror.
     @discardableResult
-    static func backfillIdentityAndPlainText(context: ModelContext) async -> Int {
+    static func backfillIdentityAndPlainText(context: ModelContext, syncEnabled: Bool = SchemaVersioning.isICloudSyncEnabled) async -> Int {
+        // First, while nothing has had a chance to write over the old caches.
+        recoverTextOfEarlierVersions(context: context, syncEnabled: syncEnabled)
+
         let documents = (try? context.fetch(FetchDescriptor<Document>())) ?? []
+        assignIdentities(to: documents)
+
+        // Pages that have stored text but an empty mirror. Their dates don't give them away: a development build that couldn't read the unformatted pages of a 1.6 library stored empty mirrors for them and marked them as current. What is left here afterwards is pages that really are blank.
+        let withoutMirror = Set((try? context.fetchIdentifiers(FetchDescriptor<Page>(predicate: #Predicate { $0.plainText == "" && $0.richTextData != nil }))) ?? [])
         var updatedPages = 0
-        var touched = false
 
         for document in documents {
-            // There are waits in this loop, and Home is on screen: a project further down the list can be gone by the time its turn comes.
-            guard isLive(document) else { continue }
-            if document.uuid == nil {
-                document.uuid = UUID()
-                touched = true
-            }
+            // The interface gets a turn between projects (below), and Home is on screen: a project further down the list can be gone by the time its turn comes, deleted by the user or by a change from iCloud.
+            guard document.existsInStore else { continue }
 
-            // Three small columns per page decide whether anything needs doing — on every launch after the first, nothing does. Only the pages that are stale are then loaded whole.
-            let stalePages = document.lightweightPages().filter { page in
-                page.uuid == nil
-                    || page.plainTextUpdatedAt == nil
-                    || (page.plainTextUpdatedAt ?? .distantPast) < page.lastModified
-            }
-            guard !stalePages.isEmpty else {
-                if migratePrintedNumbering(of: document) { touched = true }
-                // The interface gets a turn between projects: this is the main actor, just after launch.
-                await Task.yield()
-                continue
-            }
+            // Small columns per page decide whether anything needs doing — on every launch after the first, nothing does. Only the pages that need something are then loaded whole.
+            let pages = document.lightweightPages()
+            // Not while part of the project is still in iCloud: of two pages with the same file name, the one that is here would get the identity that belongs to the other. The pass that runs when the rest has come names them all.
+            let isPartial = syncEnabled && document.totalPages > pages.count
+            var updated: Set<PersistentIdentifier> = isPartial ? [] : assignIdentities(to: pages, of: document)
 
-            // One cache decode per document supplies plain text for every page without external reads.
-            var cachedText: [Int: String] = [:]
-            if let data = document.textExportCache {
-                let fingerprints = TextExportCacheService.fingerprints(of: document)
-                let cache = await TextExportCacheService.decodeCacheInBackground(from: data)
-                // The project may have been deleted during that wait (by the user — Home is on screen while this runs — or by a change from iCloud). A deleted model must not be read or written.
-                guard isLive(document) else { continue }
-                if let cache, TextExportCacheService.isFresh(cache, against: fingerprints) {
-                    for entry in cache.pages { cachedText[entry.pageNumber] = entry.plainText }
-                }
-            }
-
-            for page in stalePages where isLive(page) {
-                if page.uuid == nil { page.uuid = UUID() }
-                page.plainText = cachedText[page.pageNumber] ?? RichTextArchiver.plainText(from: page.richTextData)
+            for page in pages {
+                let isStale = (page.plainTextUpdatedAt ?? .distantPast) < page.lastModified
+                guard isStale || withoutMirror.contains(page.persistentModelID) else { continue }
+                // A page with no stored text at all has nothing to derive a mirror from; the one it has stays.
+                guard let text = page.richTextData == nil ? page.plainText : RichTextArchiver.plainText(from: page.richTextData) else { continue }
+                guard isStale || text != page.plainText else { continue }
+                page.plainText = text
                 page.plainTextUpdatedAt = page.lastModified
-                updatedPages += 1
+                updated.insert(page.persistentModelID)
             }
-            touched = true
+            updatedPages += updated.count
+
             // After the uuids exist: the numbering plan anchors to them.
             migratePrintedNumbering(of: document)
 
-            do {
-                try context.save()
-            } catch {
-                logger.error("Backfill save failed for \(document.name, privacy: .private): \(error.localizedDescription, privacy: .public)")
-            }
+            if context.hasChanges { context.saveOrReport() }
+            // The interface gets a turn between projects: this is the main actor, just after launch.
             await Task.yield()
         }
 
-        if touched {
-            try? context.save()
+        if updatedPages > 0 {
             logger.info("Backfill complete: \(updatedPages) pages updated across \(documents.count) projects")
         }
         return updatedPages
     }
 
-    private static func isLive(_ model: any PersistentModel) -> Bool {
-        model.modelContext != nil && !model.isDeleted
+    /// Libraries that skipped 1.6, or that 1.6 already damaged: pages without any text, stored or mirrored, that count as read. (A page that has only its plain-text mirror keeps it: that is the last copy of its words, and reading the page would write over it.) See `TextExportCacheService.recoverText(of:)`, which gets the text back from the project's old export cache.
+    ///
+    /// Where there is none to get back (1.4.2 and earlier had no such cache; a page that was blank in 1.5 can't be told from one whose text is gone), the pages are marked as not read. They are not blank, and an empty editor says they are; a page that isn't read says so and offers to read it. Not while iCloud sync is on: then the mark would go to devices that may still have the text.
+    private static func recoverTextOfEarlierVersions(context: ModelContext, syncEnabled: Bool) {
+        let recognized = PageRecognitionState.recognized.rawValue
+        let lost = (try? context.fetch(FetchDescriptor<Page>(predicate: #Predicate { $0.richTextData == nil && $0.plainText == "" && $0.recognitionStateRaw == recognized }))) ?? []
+        guard !lost.isEmpty else { return }
+
+        var recovered = 0
+        for document in Set(lost.compactMap(\.document)) {
+            recovered += TextExportCacheService.recoverText(of: document)
+        }
+        if !syncEnabled {
+            // No engine: only pages from before 2.0 have none. A page read since then can be without text too, when reading it failed.
+            for page in lost where page.richTextData == nil && page.ocrEngine == nil {
+                page.recognitionState = .pending
+            }
+        }
+        if context.hasChanges { context.saveOrReport() }
+        logger.notice("Pages without stored text: \(lost.count), recovered: \(recovered)")
+    }
+
+    // MARK: Identities of rows from before 2.0
+
+    /// Gives every project without a `uuid` one.
+    ///
+    /// **Worked out from the row, not made up.** Two devices that share a 1.6 library over iCloud each do this on their own, when they are updated. With random values each would use its own, one set would replace the other when they sync, and everything that names a page by it (the anchors of the printed numbering, saved shortcuts) would point at nothing on one of them. So the values come from what 1.6 stored and both devices have. Dates go in as whole seconds, cut off, so that it doesn't matter how precisely iCloud keeps them.
+    private static func assignIdentities(to documents: [Document]) {
+        let nameless = documents.filter { $0.uuid == nil }
+        guard !nameless.isEmpty else { return }
+        var identities = DerivedIdentities(taken: documents.compactMap(\.uuid))
+        for document in nameless.sorted(by: { $0.createdAt < $1.createdAt }) {
+            let created = DerivedIdentities.seconds(document.createdAt)
+            document.uuid = identities.next(from: [["project", created], ["project", created, document.name]])
+        }
+    }
+
+    /// Gives every page of `document` without a `uuid` one, the same way.
+    ///
+    /// The file name alone, where it is enough: reading a page again moves its `createdAt`, and a page can be moved to another number, both on one device before the other is updated.
+    /// - Returns: the pages that got one.
+    private static func assignIdentities(to pages: [Page], of document: Document) -> Set<PersistentIdentifier> {
+        let nameless = pages.filter { $0.uuid == nil }
+        guard !nameless.isEmpty, let project = document.uuid?.uuidString else { return [] }
+        var identities = DerivedIdentities(taken: pages.compactMap(\.uuid))
+        for page in nameless.sorted(by: { ($0.createdAt, $0.pageNumber) < ($1.createdAt, $1.pageNumber) }) {
+            let created = DerivedIdentities.seconds(page.createdAt)
+            let name = page.originalFileName ?? ""
+            var candidates = [["page", project, name, created], ["page", project, name, created, String(page.pageNumber)]]
+            if !name.isEmpty { candidates.insert(["page", project, name], at: 0) }
+            page.uuid = identities.next(from: candidates)
+        }
+        return Set(nameless.map(\.persistentModelID))
     }
 
     /// Rewrites a position-based printed-numbering plan (plan version 1, written by schema-3 development builds) in its current page-anchored form. The getter already reads version 1 by anchoring each range to the page now at its position; this just makes that permanent, so later page moves carry the numbering with them. Skipped while any page still lacks a `uuid` — the plan would lose that range.
@@ -528,39 +695,57 @@ enum ProjectMaintenance {
         return true
     }
 
-    /// Deletes projects by identity. Cascades to pages; Spotlight cleanup follows from the save notification.
-    ///
-    /// A project that is open in a window is closed first (`AppRouter.closeWindows`) — the Delete Project intent can name the very project on screen. Everything after that wait happens in one main-actor turn, as stopping an import requires.
+    /// Deletes projects by identity: `delete(_:context:)` for those that are there.
     static func deleteProjects(uuids: [UUID], context: ModelContext) async throws -> Int {
-        await AppRouter.shared.closeWindows(showing: uuids)
-
-        var deleted: [UUID] = []
+        var projects: [Document] = []
         for uuid in uuids {
             var descriptor = FetchDescriptor<Document>(predicate: #Predicate { $0.uuid == uuid })
             descriptor.fetchLimit = 1
-            if let document = try context.fetch(descriptor).first {
-                // Stops an import still running into it (see `ProjectImportPipeline.cancelImport`).
-                ProjectImportPipeline.shared.cancelImport(of: document)
-                context.delete(document)
-                deleted.append(uuid)
-            }
+            projects += try context.fetch(descriptor)
         }
-        try context.save()
-        deleteDonations(forProjects: deleted)
-        return deleted.count
+        return try await delete(projects, context: context)
+    }
+
+    /// Deletes projects, from Home and from the Delete Project intent. Cascades to pages; Spotlight cleanup follows from the save notification.
+    ///
+    /// A project that is open in a window is closed first (`AppRouter.closeWindows`) — another window may have it open, and the intent can name the very project on screen. Everything after that wait happens in one main-actor turn, as stopping an import requires.
+    ///
+    /// Throws `LibraryWriteError`: with nothing changed when the store doesn't take a save, or `.notSavedYet` when only the last save failed. The projects are gone from the screen then, and the next save that works deletes them (see StoreSaving.swift).
+    /// - Returns: how many there were to delete.
+    static func delete(_ projects: [Document], context: ModelContext) async throws -> Int {
+        await AppRouter.shared.closeWindows(showing: projects.filter(\.existsInStore).compactMap(\.uuid))
+
+        // Another device may have deleted some of them, while the user was asked or just now.
+        let live = projects.filter(\.existsInStore)
+        guard let first = live.first else { return 0 }
+        guard context.canBeWritten(with: first) else { throw LibraryWriteError.cannotBeWritten(StoreSaveStatus.shared.failure ?? "") }
+
+        let uuids = live.compactMap(\.uuid)
+        for project in live {
+            // Stops an import still running into it (see `ProjectImportPipeline.cancelImport`).
+            ProjectImportPipeline.shared.cancelImport(of: project)
+            context.delete(project)
+        }
+        guard context.saveOrReport() else { throw LibraryWriteError.notSavedYet(StoreSaveStatus.shared.failure ?? "") }
+        // Donations outlive the data they point at unless we prune them.
+        deleteDonations(forProjects: uuids)
+        return live.count
     }
 
     /// Drops donations that point at projects which no longer exist. Stale donations degrade
     /// prediction quality, and the system never prunes them on its own.
     nonisolated static func deleteDonations(forProjects uuids: [UUID]) {
-        guard !uuids.isEmpty else { return }
-        Task.detached(priority: .utility) {
-            for uuid in uuids {
-                let identifier = EntityIdentifier(for: ProjectEntity.self, identifier: uuid)
-                _ = try? await IntentDonationManager.shared.deleteDonations(
-                    matching: .entityIdentifier(identifier)
-                )
-            }
+        guard !uuids.isEmpty, !AppModelContainer.isHostingTestsOrCanvas else { return }
+        Task(priority: .utility) { await removeDonations(forProjects: uuids) }
+    }
+
+    @concurrent
+    private nonisolated static func removeDonations(forProjects uuids: [UUID]) async {
+        for uuid in uuids {
+            let identifier = EntityIdentifier(for: ProjectEntity.self, identifier: uuid)
+            _ = try? await IntentDonationManager.shared.deleteDonations(
+                matching: .entityIdentifier(identifier)
+            )
         }
     }
 
@@ -569,6 +754,37 @@ enum ProjectMaintenance {
         var descriptor = FetchDescriptor<Document>(predicate: #Predicate { $0.uuid == uuid })
         descriptor.fetchLimit = 1
         return (try? context.fetch(descriptor))?.first
+    }
+}
+
+/// Hands out `uuid`s that are worked out from a row's own values, never the same one twice.
+private struct DerivedIdentities {
+    private var taken: Set<UUID>
+
+    init(taken: [UUID]) {
+        self.taken = Set(taken)
+    }
+
+    /// The identity made from the first of `candidates` that nothing has yet. The later ones are more particular. A random one if none is free.
+    mutating func next(from candidates: [[String]]) -> UUID {
+        for parts in candidates {
+            let id = Self.uuid(from: parts)
+            if taken.insert(id).inserted { return id }
+        }
+        return UUID()
+    }
+
+    static func seconds(_ date: Date) -> String {
+        String(format: "%.0f", date.timeIntervalSinceReferenceDate.rounded(.down))
+    }
+
+    /// ⚠️ The result is a promise (see `Page.uuid`): the same parts must give the same value in every version of the app.
+    private static func uuid(from parts: [String]) -> UUID {
+        var bytes = Array(SHA256.hash(data: Data(parts.joined(separator: "\n").utf8)).prefix(16))
+        // Version 8 (made by the app's own rule) and the standard variant.
+        bytes[6] = bytes[6] & 0x0F | 0x80
+        bytes[8] = bytes[8] & 0x3F | 0x80
+        return bytes.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
     }
 }
 

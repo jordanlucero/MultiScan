@@ -7,6 +7,7 @@
 //  - The list opens oldest project first (`ProjectCombiner.defaultOrder`) and is reordered by dragging; VoiceOver gets Move Up / Move Down on each row.
 //  - The pages go into the **first** project of the list — that project stays, the others are removed — so the name field starts on its name and follows the first row until something is typed.
 //  - Nothing happens until Combine is chosen, and what happens then can't be undone: the sheet says so. When the projects can't be combined right now (one is importing, or still arriving from iCloud) it says that instead and the button is off.
+//  - A project deleted on another device while the sheet is up leaves the list. If that isn't noticed before Combine is chosen, nothing is combined (`ProjectCombiner` asks the store itself).
 //
 //  `ProjectOrderList` — the reorderable list alone — is also what the export panel shows for the order of several projects in one file.
 //
@@ -19,7 +20,8 @@ struct CombineProjectsSheet: View {
     let onCombine: ([Document], String) -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @AppStorage(SchemaVersioning.iCloudSyncEnabledKey) private var iCloudSyncEnabled = false
+    /// Every project there is. Only watched: a deletion on another device doesn't change the projects held here, and nothing else would tell the sheet.
+    @Query private var library: [Document]
 
     @State private var projects: [Document]
     @State private var name: String
@@ -27,7 +29,8 @@ struct CombineProjectsSheet: View {
     @State private var nameWasEdited = false
 
     init(projects: [Document], onCombine: @escaping ([Document], String) -> Void) {
-        let ordered = ProjectCombiner.defaultOrder(projects)
+        // Made again whenever Home is drawn while the sheet is up, and one of the projects can be gone by then.
+        let ordered = ProjectCombiner.defaultOrder(projects.filter(\.existsInStore))
         _projects = State(initialValue: ordered)
         _name = State(initialValue: ordered.first?.name ?? "")
         self.onCombine = onCombine
@@ -35,7 +38,7 @@ struct CombineProjectsSheet: View {
 
     /// The projects that are still there. (One can go while the sheet is up — deleted on another device.)
     private var liveProjects: [Document] {
-        projects.filter { $0.modelContext != nil && !$0.isDeleted }
+        projects.filter(\.existsInStore)
     }
 
     private var typedName: Binding<String> {
@@ -48,13 +51,17 @@ struct CombineProjectsSheet: View {
         let canCombine = live.count > 1 && obstacle == nil
 
         content(obstacle: obstacle, canCombine: canCombine)
+            .onChange(of: library.map(\.persistentModelID)) {
+                projects.removeAll { !$0.existsInStore }
+            }
             .onChange(of: projects.first?.persistentModelID) {
                 if !nameWasEdited, let first = liveProjects.first { name = first.name }
             }
     }
 
     private func combine() {
-        let ordered = liveProjects
+        // As the list shows them.
+        let ordered = projects
         let name = name
         dismiss()
         onCombine(ordered, name)
@@ -65,7 +72,7 @@ struct CombineProjectsSheet: View {
     }
 
     private var consequences: Text {
-        if iCloudSyncEnabled {
+        if AppModelContainer.isSyncing {
             Text("The pages move into the first project in the list, and the other projects are removed — on your other iCloud devices too. This can’t be undone.")
         } else {
             Text("The pages move into the first project in the list, and the other projects are removed. This can’t be undone.")
@@ -223,7 +230,7 @@ private struct ProjectOrderRow: View {
 
     var body: some View {
         // A project that has just been deleted elsewhere must not be read.
-        if project.modelContext != nil, !project.isDeleted {
+        if project.existsInStore {
             HStack(spacing: 10) {
                 Text(position, format: .number)
                     .font(.callout.monospacedDigit())

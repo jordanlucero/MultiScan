@@ -12,6 +12,14 @@
 //  ## Memory
 //  Scans are megabytes each, and a record lives for as long as its action can be undone (until the project is closed). Their bytes are moved out of the heap into mapped, already-unlinked scratch files (`ImportScratch.spilled`) — the storage goes when the record does.
 //
+//  The scan of separated pages is always kept, also when a page that stays still shows it. That page can lose it later (rejoining what is left of the scan puts it on the page itself), and an undo that is used up without having been carried out — during an import, say — means that nothing puts it back before this one.
+//
+//  ## Where a restored page goes
+//  Next to the pages it stood between, not to its old number. Separating scans and adding pages move every later page and can't be undone, so by the time a deletion is undone its number may belong somewhere else entirely; the page would have come back among strangers, and taken its chapter mark there. A record therefore knows the whole project's order before the operation, by `uuid` (`pageOrder`), and `restore` goes by whichever neighbors are still there (`Places`).
+//
+//  ## Illustrations the record doesn't know
+//  An illustration can have been captured, or captured again, on a rejoined page before the rejoin is undone. It is newer than the record and is kept: with its place measured in the half it lies on, and that half's text referring to it.
+//
 //  ## What restoring leaves alone
 //  Only the pages of the record are written. Pages that were never part of the operation keep everything — except for the two things an operation can hand to a neighbor: a chapter mark (a deleted chapter-opening page gives its mark to the page after it) and a printed-numbering anchor. Those are put back only where they still are as the operation left them, so an edit made since is never undone along with it.
 //
@@ -33,7 +41,6 @@ nonisolated struct CaptureArchive: Sendable {
     var pixelWidth: Int
     var pixelHeight: Int
     var isDraft: Bool
-    var caption: String?
 
     init(_ capture: PageCapture) {
         // A capture from before identities were assigned gets one now: the page's text refers to it by this.
@@ -47,7 +54,6 @@ nonisolated struct CaptureArchive: Sendable {
         pixelWidth = capture.pixelWidth
         pixelHeight = capture.pixelHeight
         isDraft = capture.isDraft
-        caption = capture.caption
     }
 
     func apply(to capture: PageCapture) {
@@ -60,11 +66,10 @@ nonisolated struct CaptureArchive: Sendable {
         capture.pixelWidth = pixelWidth
         capture.pixelHeight = pixelHeight
         capture.isDraft = isDraft
-        capture.caption = caption
     }
 }
 
-/// The scan separated pages share. Its bytes are kept only when the operation removes the scan itself (every page showing it is part of the record); a scan that stays in the project is found again by identity.
+/// The scan separated pages share. A scan that is still in the project when the operation is undone is found again by identity; the bytes are for when it isn't.
 nonisolated struct SharedScanArchive: Sendable {
     let uuid: UUID
     var createdAt: Date
@@ -94,8 +99,7 @@ nonisolated struct PageArchive: Sendable {
     var visionLayoutData: Data?
     var visionTranscript: String?
     var ocrEngine: String?
-    var sectionTitle: String?
-    var sectionTitleIsAutomatic: Bool
+    var chapterMark: ChapterMark?
     var splitPosition: Int
     var sharedScanID: UUID?
     var imageCrop: CGRect?
@@ -123,8 +127,7 @@ nonisolated struct PageArchive: Sendable {
         visionLayoutData = page.visionLayoutData
         visionTranscript = page.visionTranscript
         ocrEngine = page.ocrEngine
-        sectionTitle = page.sectionTitle
-        sectionTitleIsAutomatic = page.sectionTitleIsAutomatic
+        chapterMark = page.chapterMark
         splitPosition = page.splitPosition
         if let scan = page.sharedScan {
             if scan.uuid == nil { scan.uuid = UUID() }
@@ -133,11 +136,6 @@ nonisolated struct PageArchive: Sendable {
         imageCrop = page.imageCrop
         recognitionStateRaw = page.recognitionStateRaw
         captures = page.unwrappedCaptures.map(CaptureArchive.init)
-    }
-
-    var chapterMark: ChapterMark? {
-        guard let sectionTitle, !sectionTitle.isEmpty else { return nil }
-        return ChapterMark(title: sectionTitle, isAutomatic: sectionTitleIsAutomatic)
     }
 }
 
@@ -153,6 +151,9 @@ nonisolated struct PageStructureRecord: Sendable {
     var pages: [PageArchive]
     var scans: [SharedScanArchive]
 
+    /// Every page of the project before the operation, in page order: what says where a page that has to be made again belongs.
+    var pageOrder: [UUID]
+
     /// The project's printed-numbering plan before the operation and after it.
     var numberingBefore: PrintedNumberingPlan?
     var numberingAfter: PrintedNumberingPlan?
@@ -164,6 +165,19 @@ nonisolated struct PageStructureRecord: Sendable {
     fileprivate var marksBefore: [UUID: ChapterMark] = [:]
 
     var pageIDs: [UUID] { pages.map(\.uuid) }
+
+    /// How many bytes restoring the record has to write, and how big the largest piece is: what the pages and scans hold that aren't in `document` any more.
+    func missingBytes(in document: Document) -> (total: Int, largest: Int) {
+        let pagesThere = Set(document.unwrappedPages.compactMap(\.uuid))
+        let scansThere = Set(document.unwrappedSharedScans.compactMap(\.uuid))
+        var pieces = scans.filter { !scansThere.contains($0.uuid) }.map(\.imageData)
+        for page in pages where !pagesThere.contains(page.uuid) {
+            pieces += [page.imageData, page.thumbnailData, page.richTextData, page.visionLayoutData, page.boundingBoxesData]
+            pieces += page.captures.flatMap { [$0.imageData, $0.thumbnailData] }
+        }
+        let sizes = pieces.map { $0?.count ?? 0 }
+        return (sizes.reduce(0, +), sizes.max() ?? 0)
+    }
 }
 
 // MARK: - Capturing and restoring
@@ -172,28 +186,38 @@ enum PageArchiveService {
 
     /// Starts the record of an operation about to remove or rewrite `pages` — taken *before* anything changes. Call `finish` once the operation is done.
     static func record(of pages: [Page], in document: Document) -> PageStructureRecord {
-        let recorded = Set(pages.map(\.persistentModelID))
         var scans: [SharedScanArchive] = []
         var seenScans = Set<PersistentIdentifier>()
         for page in pages {
             guard let scan = page.sharedScan, seenScans.insert(scan.persistentModelID).inserted else { continue }
             if scan.uuid == nil { scan.uuid = UUID() }
-            // The scan goes with the operation only when nothing else shows it.
-            let goesAway = scan.unwrappedPages.allSatisfy { recorded.contains($0.persistentModelID) }
             scans.append(SharedScanArchive(
                 uuid: scan.uuid ?? UUID(),
                 createdAt: scan.createdAt,
                 originalFileName: scan.originalFileName,
-                imageData: goesAway ? scan.imageData.map(ImportScratch.spilled) : nil
+                imageData: imageData(of: scan).map(ImportScratch.spilled)
             ))
         }
+        // The archives first: they give a page without a `uuid` one, and the order goes by those.
+        let archives = pages.inPageOrder().map(PageArchive.init)
         return PageStructureRecord(
-            pages: pages.sorted { $0.pageNumber < $1.pageNumber }.map(PageArchive.init),
+            pages: archives,
             scans: scans,
+            pageOrder: document.sortedPages.compactMap(\.uuid),
             numberingBefore: document.printedNumbering,
             numberingAfter: nil,
             marksBefore: marks(of: document)
         )
+    }
+
+    /// The scan's bytes, read through a context of their own: the scan may stay in the project, and would keep them in memory for as long as it is open (see PageImageLoading.swift).
+    private static func imageData(of scan: SharedScan) -> Data? {
+        let id = scan.persistentModelID
+        guard !id.isTemporary, let container = scan.modelContext?.container else { return scan.imageData }
+        let context = ModelContext(container)
+        var descriptor = FetchDescriptor<SharedScan>(predicate: #Predicate { $0.persistentModelID == id })
+        descriptor.fetchLimit = 1
+        return (try? context.fetch(descriptor))?.first?.imageData
     }
 
     /// Completes a record once the operation is done: what it left of the numbering plan, and which chapter marks it moved on the pages that stayed.
@@ -210,8 +234,7 @@ enum PageArchiveService {
     private static func marks(of document: Document) -> [UUID: ChapterMark] {
         var marks: [UUID: ChapterMark] = [:]
         for page in document.unwrappedPages {
-            guard let id = page.uuid, let title = page.sectionTitle, !title.isEmpty else { continue }
-            marks[id] = ChapterMark(title: title, isAutomatic: page.sectionTitleIsAutomatic)
+            if let id = page.uuid, let mark = page.chapterMark { marks[id] = mark }
         }
         return marks
     }
@@ -228,7 +251,7 @@ enum PageArchiveService {
 
     /// Puts the pages of `record` back as they were: a page that is gone is made again at its place, one that is still there gets its recorded fields back. Scans that went with the operation are made again first.
     ///
-    /// A page comes back at the number it had. When the project has changed since (pages added or removed that no undo accounts for) the number is kept within the project; nothing else is renumbered beyond making room.
+    /// A page comes back between the pages it stood between (`Places`); nothing else is renumbered beyond making room. However many pages there are, the pages are renumbered once and the export cache is written once.
     @discardableResult
     static func restore(_ record: PageStructureRecord, in document: Document, context: ModelContext) -> Outcome {
         var outcome = Outcome()
@@ -259,43 +282,44 @@ enum PageArchiveService {
             newScanBytes += Int64(bytes.count)
         }
 
-        // Lowest number first: each page that is made again finds the pages before it already in place.
+        // Taken before the pages change: an illustration's place is measured on the page as it is now.
+        let newerCaptures = capturesNewer(than: record, on: existing)
+        let newerIDs = Set(newerCaptures.map(\.capture.persistentModelID))
+
+        // In page order: each page that is made again finds the pages before it already in place.
+        var places = Places(of: document, before: record)
         var touched = existing
         var remade: [(was: PersistentIdentifier, page: Page)] = []
-        for archive in record.pages.sorted(by: { $0.pageNumber < $1.pageNumber }) {
+        for archive in record.pages {
             if let page = pagesByUUID[archive.uuid] {
-                apply(archive, to: page, scans: scansByUUID, capturesAmong: touched, context: context)
-                TextExportCacheService.replaceEntry(for: page, in: document)
+                apply(archive, to: page, scans: scansByUUID, capturesAmong: touched, leaving: newerIDs, context: context)
                 outcome.rewritten.append(page)
             } else {
-                let number = min(max(archive.pageNumber, 1), document.unwrappedPages.count + 1)
-                for other in document.unwrappedPages where other.pageNumber >= number {
-                    other.pageNumber += 1
-                }
-                let page = Page(pending: number, imageData: nil, originalFileName: nil)
+                // Its number comes below, with everyone else's.
+                let page = Page(pending: archive.pageNumber, imageData: nil, originalFileName: nil)
                 context.insert(page)
                 page.document = document
                 document.pages?.append(page)
                 document.totalPages += 1
                 touched.append(page)
                 pagesByUUID[archive.uuid] = page
-                apply(archive, to: page, scans: scansByUUID, capturesAmong: touched, context: context)
-                TextExportCacheService.insertEntries(for: [page], in: document, shiftingFrom: number, by: 1)
+                apply(archive, to: page, scans: scansByUUID, capturesAmong: touched, leaving: newerIDs, context: context)
+                places.insert(page, archive)
                 outcome.inserted.append(page)
                 remade.append((archive.persistentID, page))
             }
         }
+        let newNumbers = places.assignNumbers()
+        place(newerCaptures, among: record.pages, pages: pagesByUUID)
+        TextExportCacheService.replaceEntries(for: touched, renumbering: newNumbers, in: document)
 
         // What the operation handed to the pages around it goes back, where it still is as the operation left it.
         if record.numberingBefore != record.numberingAfter, document.printedNumbering == record.numberingAfter {
             document.printedNumbering = record.numberingBefore
         }
         for (id, change) in record.markChanges {
-            guard let page = pagesByUUID[id] else { continue }
-            let current = page.sectionTitle.flatMap { $0.isEmpty ? nil : ChapterMark(title: $0, isAutomatic: page.sectionTitleIsAutomatic) }
-            guard current == change.after else { continue }
-            page.sectionTitle = change.before?.title
-            page.sectionTitleIsAutomatic = change.before?.isAutomatic ?? false
+            guard let page = pagesByUUID[id], page.chapterMark == change.after else { continue }
+            page.chapterMark = change.before
         }
 
         let bytesAfter = touched.reduce(Int64(0)) { $0 + $1.storageBytes }
@@ -303,15 +327,163 @@ enum PageArchiveService {
         document.cachedStorageBytes = max(0, storageBefore - bytesBefore + bytesAfter + newScanBytes + cacheGrowth)
         document.lastModified = Date()
         // Saved at once: a page made here has a temporary identity until it is, and navigation, the selection and the undo history go by identity.
-        try? context.save()
+        context.saveOrReport()
         for (was, page) in remade where was != page.persistentModelID {
             outcome.identityChanges[was] = page.persistentModelID
         }
         return outcome
     }
 
-    /// Writes an archive's fields into `page`. The page's number and project are the caller's to set.
-    private static func apply(_ archive: PageArchive, to page: Page, scans: [UUID: SharedScan], capturesAmong candidates: [Page], context: ModelContext) {
+    // MARK: Where the pages go
+
+    /// The project's pages and their numbers as plain values, while pages are put back in between them. (Moving the later pages of a thousand up by one for each of two hundred restored pages took longer than everything else.)
+    private struct Places {
+        private struct Place {
+            var id: UUID?
+            var scanID: UUID?
+            var page: Page
+            /// `nil` for a page that is being put back.
+            var oldNumber: Int?
+            var number: Int
+        }
+
+        private var places: [Place]
+        private let order: [UUID]
+        private let positions: [UUID: Int]
+        private let recorded: Set<UUID>
+        /// The pages of `order` that are in the project now.
+        private var present: Set<UUID>
+
+        init(of document: Document, before record: PageStructureRecord) {
+            places = document.sortedPages.map {
+                Place(id: $0.uuid, scanID: $0.sharedScan?.uuid, page: $0, oldNumber: $0.pageNumber, number: $0.pageNumber)
+            }
+            order = record.pageOrder
+            positions = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+            recorded = Set(record.pageIDs)
+            present = Set(places.compactMap(\.id)).intersection(order)
+        }
+
+        /// Puts `page` back in its place and moves the pages after it up by one.
+        mutating func insert(_ page: Page, _ archive: PageArchive) {
+            let (index, number) = place(for: archive)
+            for later in places.indices[index...] { places[later].number += 1 }
+            places.insert(Place(id: archive.uuid, scanID: archive.sharedScanID, page: page, oldNumber: nil, number: number), at: index)
+            if positions[archive.uuid] != nil { present.insert(archive.uuid) }
+        }
+
+        private func index(of id: UUID) -> Int? {
+            places.firstIndex { $0.id == id }
+        }
+
+        private func place(for archive: PageArchive) -> (index: Int, number: Int) {
+            if let position = positions[archive.uuid] {
+                // The page before it was part of the operation too, and is there again: a run of deleted pages stays together, and so do the halves of a scan.
+                if position > 0, recorded.contains(order[position - 1]), let before = index(of: order[position - 1]) {
+                    return (before + 1, places[before].number + 1)
+                }
+                if let next = order[(position + 1)...].first(where: present.contains), let after = index(of: next) {
+                    return (after, places[after].number)
+                }
+                if let previous = order[..<position].last(where: present.contains), var before = index(of: previous) {
+                    // That page may have been separated since. It kept its identity as the first half; the second belongs right after it.
+                    while before + 1 < places.count, let scanID = places[before].scanID, places[before + 1].scanID == scanID,
+                          places[before + 1].id.map({ positions[$0] == nil }) ?? true {
+                        before += 1
+                    }
+                    return (before + 1, places[before].number + 1)
+                }
+            }
+            // Nothing it knows is left: at the number it had, as far as there are that many.
+            let number = min(max(archive.pageNumber, 1), places.count + 1)
+            return (places.firstIndex { $0.number >= number } ?? places.count, number)
+        }
+
+        /// Gives every page its number.
+        /// - Returns: old → new, for the pages that moved.
+        func assignNumbers() -> [Int: Int] {
+            var newNumbers: [Int: Int] = [:]
+            for place in places where place.oldNumber != place.number {
+                place.page.pageNumber = place.number
+                if let oldNumber = place.oldNumber { newNumbers[oldNumber] = place.number }
+            }
+            return newNumbers
+        }
+    }
+
+    // MARK: Illustrations the record doesn't know
+
+    /// An illustration that was captured, captured again, or marked as a draft (or not) after the record was made.
+    private struct NewerCapture {
+        let capture: PageCapture
+        /// Where it is on the scan, upright: what stays the same however the pages divide it.
+        let onScan: CGRect
+        /// The page of the record it is on, and the one it was on then.
+        let holder: UUID
+        let archivedOn: UUID?
+    }
+
+    private static func capturesNewer(than record: PageStructureRecord, on pages: [Page]) -> [NewerCapture] {
+        var archived: [UUID: (date: Date, page: UUID)] = [:]
+        for page in record.pages {
+            for capture in page.captures { archived[capture.uuid] = (capture.lastModified, page.uuid) }
+        }
+        var newer: [NewerCapture] = []
+        // Each once, however the relationship lists it.
+        var seen = Set<PersistentIdentifier>()
+        for page in pages {
+            guard let holder = page.uuid else { continue }
+            for capture in page.unwrappedCaptures where seen.insert(capture.persistentModelID).inserted {
+                let known = capture.uuid.flatMap { archived[$0] }
+                if let known, capture.lastModified <= known.date { continue }
+                let upright = NormalizedGeometry.unrotated(capture.normalizedRect, clockwise: page.rotation)
+                newer.append(NewerCapture(
+                    capture: capture,
+                    onScan: NormalizedGeometry.absolute(upright, in: page.imageCrop ?? NormalizedGeometry.unit),
+                    holder: holder,
+                    archivedOn: known?.page
+                ))
+            }
+        }
+        return newer
+    }
+
+    /// Puts each newer illustration on the page it lies on now that the pages are as they were, and has the texts refer to what their pages have.
+    private static func place(_ captures: [NewerCapture], among archives: [PageArchive], pages: [UUID: Page]) {
+        var changed = Set<UUID>()
+        for newer in captures {
+            guard let holder = archives.first(where: { $0.uuid == newer.holder }), let current = newer.capture.page else { continue }
+            // The halves of the scan it was captured from.
+            let halves = holder.sharedScanID == nil ? [holder] : archives.filter { $0.sharedScanID == holder.sharedScanID }
+            let regions = halves.map { $0.imageCrop ?? NormalizedGeometry.unit }
+            let index = PageSeparationService.nearestRegion(to: CGPoint(x: newer.onScan.midX, y: newer.onScan.midY), among: regions)
+            guard let page = pages[halves[index].uuid] else { continue }
+            let onPage = NormalizedGeometry.relative(newer.onScan, to: regions[index])
+            newer.capture.normalizedRect = NormalizedGeometry.clampedToUnit(NormalizedGeometry.rotated(onPage, clockwise: halves[index].rotation))
+            if current !== page { move(newer.capture, from: current, to: page) }
+            changed.insert(halves[index].uuid)
+            if let archivedOn = newer.archivedOn { changed.insert(archivedOn) }
+        }
+        for id in changed {
+            // The text of a page that hasn't been read gets its illustrations when it is.
+            guard let page = pages[id], page.recognitionState != .pending,
+                  let text = PageRecognitionService.reconcilingCaptureReferences(in: page.attributedText, with: page.unwrappedCaptures) else { continue }
+            let wasEdited = page.isTextEditedSinceRead
+            page.attributedText = text
+            if !wasEdited { page.markTextAsRead() }
+        }
+    }
+
+    private static func move(_ capture: PageCapture, from holder: Page, to page: Page) {
+        holder.captures?.removeAll { $0.persistentModelID == capture.persistentModelID }
+        capture.page = page
+        page.captures?.append(capture)
+    }
+
+    // MARK: Writing a page
+
+    /// Writes an archive's fields into `page`. The page's number and project are the caller's to set, and so is the place of the illustrations in `newer`.
+    private static func apply(_ archive: PageArchive, to page: Page, scans: [UUID: SharedScan], capturesAmong candidates: [Page], leaving newer: Set<PersistentIdentifier>, context: ModelContext) {
         page.uuid = archive.uuid
         page.createdAt = archive.createdAt
         page.isDone = archive.isDone
@@ -329,8 +501,7 @@ enum PageArchiveService {
         page.visionLayoutData = archive.visionLayoutData
         page.visionTranscript = archive.visionTranscript
         page.ocrEngine = archive.ocrEngine
-        page.sectionTitle = archive.sectionTitle
-        page.sectionTitleIsAutomatic = archive.sectionTitleIsAutomatic
+        page.chapterMark = archive.chapterMark
         page.splitPosition = archive.splitPosition
         page.imageCrop = archive.imageCrop
         page.recognitionStateRaw = archive.recognitionStateRaw
@@ -345,15 +516,14 @@ enum PageArchiveService {
             }
         }
 
-        // Illustrations: each one the page had is on it again — still there, taken back from the page it was moved to (a rejoin gives the surviving page both halves' illustrations), or made again. One captured since stays.
+        // Illustrations: each one the page had is on it again — still there, taken back from the page it was moved to (a rejoin gives the surviving page both halves' illustrations), or made again. What was captured since is `place`'s business.
         for captureArchive in archive.captures {
             if let own = page.unwrappedCaptures.first(where: { $0.uuid == captureArchive.uuid }) {
-                captureArchive.apply(to: own)
-            } else if let (holder, moved) = capture(captureArchive.uuid, among: candidates, except: page) {
-                holder.captures?.removeAll { $0.persistentModelID == moved.persistentModelID }
-                moved.page = page
-                page.captures?.append(moved)
-                captureArchive.apply(to: moved)
+                if !newer.contains(own.persistentModelID) { captureArchive.apply(to: own) }
+            } else if let (holder, found) = capture(captureArchive.uuid, among: candidates, except: page) {
+                guard !newer.contains(found.persistentModelID) else { continue }
+                move(found, from: holder, to: page)
+                captureArchive.apply(to: found)
             } else {
                 let capture = PageCapture(
                     page: page,

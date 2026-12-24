@@ -79,7 +79,7 @@ struct ChapterDetectorTests {
     @Test func titleSuggesterDossierIsCompact() async {
         let texts = ["THE GREAT BOOK\nby Someone\n\n1", "The Great Book\nChapter One\nBody\n2", "The Great Book\nMore body\n3", "The Great Book\nThe End\n4"]
         let document = Fixtures.makeProject(texts: texts, in: container.mainContext)
-        let dossier = await ProjectTitleSuggester.dossier(for: document)
+        let dossier = await ProjectTitleSuggester.completedDossier(from: ProjectTitleSuggester.evidence(for: document))
         #expect(dossier.firstPageLines.first == "THE GREAT BOOK")
         #expect(dossier.pageCount == 4)
         #expect(dossier.repeatedHeaders.contains("The Great Book"))
@@ -124,6 +124,35 @@ struct ChapterDetectorTests {
         #expect(ProjectTitleSuggester.cleanTitle("iPhone User Guide") == "iPhone User Guide")
         #expect(ProjectTitleSuggester.cleanTitle("書類 2026") == "書類 2026")
         #expect(ProjectTitleSuggester.cleanTitle("Can't We All Live In The Same House ?") == "Can't We All Live In The Same House?")
+        // Roman numerals stay numerals, whichever case they came in; words that only look like one don't become one.
+        #expect(ProjectTitleSuggester.cleanTitle("HISTORY OF WORLD WAR II") == "History of World War II")
+        #expect(ProjectTitleSuggester.cleanTitle("history of world war ii") == "History of World War II")
+        #expect(ProjectTitleSuggester.cleanTitle("HENRY VIII'S WIVES (PART IV)") == "Henry VIII's Wives (Part IV)")
+        #expect(ProjectTitleSuggester.cleanTitle("THE GREAT MIX") == "The Great Mix")
+        #expect(ProjectTitleSuggester.cleanTitle("THE POETRY OF LI BAI") == "The Poetry of Li Bai")
+        #expect(ProjectTitleSuggester.cleanTitle("LIV AND INGMAR") == "Liv and Ingmar")
+        #expect(ProjectTitleSuggester.cleanTitle("L'AMOUR IN XI'AN") == "L'amour in Xi'an")
+        // A subtitle begins after a colon.
+        #expect(ProjectTitleSuggester.cleanTitle("CHAPTER III: THE WILD WOOD") == "Chapter III: The Wild Wood")
+    }
+
+    /// Quotation marks go when they enclose the whole name, and stay when they are part of it.
+    @Test func onlyEnclosingQuotationMarksAreRemoved() {
+        #expect(ProjectTitleSuggester.cleanTitle("“The Pioneer”") == "The Pioneer")
+        #expect(ProjectTitleSuggester.cleanTitle("'Can't We All Live Here'") == "Can't We All Live Here")
+        #expect(ProjectTitleSuggester.cleanTitle("\"“The Pioneer”\"") == "The Pioneer")
+        #expect(ProjectTitleSuggester.cleanTitle("« Les Misérables »") == "Les Misérables")
+        #expect(ProjectTitleSuggester.cleanTitle("The Story of “O”") == "The Story of “O”")
+        #expect(ProjectTitleSuggester.cleanTitle("“A” Is for “Alibi”") == "“A” Is for “Alibi”")
+        #expect(ProjectTitleSuggester.cleanTitle("'Tis Pity She's a Whore") == "'Tis Pity She's a Whore")
+        #expect(ProjectTitleSuggester.cleanTitle("\"").isEmpty)
+    }
+
+    /// A number that is still in a running header's title belongs to it.
+    @Test func aRunningHeadersOwnNumberIsKept() {
+        #expect(ChapterDetector.cleanedTitle("  FAHRENHEIT   451 ") == "FAHRENHEIT 451")
+        #expect(ChapterDetector.cleanedTitle("Chapter 3") == "Chapter 3")
+        #expect(ChapterDetector.cleanedTitle(String(repeating: "a", count: 90)).count == 80)
     }
 
     /// Names are handed over one by one, so what was offered for a shorter answer must still open the list for a longer one.
@@ -171,7 +200,7 @@ struct ChapterDetectorTests {
 
     /// An edited request is stored per feature and is what the next request is asked with; the standard is stored as nothing at all.
     @Test func anEditedRequestIsStoredForItsOwnFeature() {
-        let defaults = Fixtures.defaults("titleRequests-\(UUID().uuidString)")
+        let defaults = Fixtures.defaults("titleRequests")
         #expect(ProjectTitleSuggester.Request.stored(for: .automaticTitle, defaults: defaults) == .standard(for: .automaticTitle))
 
         var edited = ProjectTitleSuggester.Request.standard(for: .automaticTitle)
@@ -193,7 +222,7 @@ struct ChapterDetectorTests {
 
     /// A request stored by a build with other fields keeps what the two have in common, and the standard for the rest.
     @Test func aRequestStoredByAnotherBuildKeepsWhatItHasInCommon() {
-        let defaults = Fixtures.defaults("titleRequests-\(UUID().uuidString)")
+        let defaults = Fixtures.defaults("titleRequests")
         defaults.set(Data(#"{"closingInstruction":"Answer in one line.","minimumConfidence":250,"tone":"formal","options":{"sampling":"sideways","topK":7}}"#.utf8), forKey: ProjectTitleSuggester.Feature.renameSuggestions.defaultsKey)
         let request = ProjectTitleSuggester.Request.stored(for: .renameSuggestions, defaults: defaults)
         #expect(request.closingInstruction == "Answer in one line.")

@@ -8,7 +8,7 @@
 //  - `ImportStatusRow` — the "Import Status" entry pinned above the page list in the thumbnail sidebar. Deliberately *not* a row of the list: the list is a lazy, reorderable, sectioned stack, and this is neither a page nor reorderable.
 //  - `ImportStatusButton` — the same entry as a toolbar button, for the iPhone page grid.
 //  - `PageReadingIndicator` — the spinner that sits to the left of a page's label while the page is waiting to be read.
-//  - `PageTextStatusView` / `EmptyPageTextView` — what the text panel shows in place of the editor for a page that hasn't been read yet, and for one that was read and had no text.
+//  - `PageTextStatusView` / `EmptyPageTextView` — what the text panel shows in place of the editor for a page that hasn't been read yet, and for one without text.
 //  - `engineChoicePrompt()` — the "which model?" question, for whichever view is in front: `EngineChoiceSheet` (its own file).
 //
 
@@ -22,16 +22,30 @@ struct ImportStatusView: View {
     let document: Document
     let activity: ImportActivity
 
-    /// "Processing Page 2 of 10…", or what is happening before any page is being read.
+    /// Which page is being read, or what is happening before any is.
     private var headline: String {
         if activity.phase == .adding {
             return String(localized: "Adding pages…")
         }
         if let id = activity.currentPageID,
            let page = document.unwrappedPages.first(where: { $0.persistentModelID == id }) {
-            return String(localized: "Processing Page \(page.pageNumber) of \(document.totalPages)…", comment: "Import status: the page being read and the number of pages in the project")
+            return Self.headline(forReading: document.pageLabels()[page.pageNumber])
         }
         return String(localized: "Preparing…", comment: "Import status before the first page is being read")
+    }
+
+    /// The page goes by the name it has in the page list, where a spinner stands beside it. Its place in the project is said as well: how far the import has got is what one looks here for.
+    static func headline(forReading page: PageDisplayLabel) -> String {
+        let place = PageDisplayLabel.numeral(page.number)
+        let total = PageDisplayLabel.numeral(page.total)
+        return switch page {
+        case .plain:
+            String(localized: "Processing Page \(place) of \(total)…", comment: "Import status: the page being read and the number of pages in the project")
+        case .printed(let label, _, _):
+            String(localized: "Processing Page \(label) (import page \(place) of \(total))…", comment: "Import status, in a project that uses the page numbers printed on the pages: the printed number of the page being read, its place in the project, and the number of pages in the project")
+        case .unnumbered:
+            String(localized: "Processing Import Page \(place) of \(total)…", comment: "Import status: a page without a printed number, by its place in the project, and the number of pages in the project")
+        }
     }
 
     var body: some View {
@@ -122,7 +136,7 @@ struct PageReadingIndicator: View {
             Image(systemName: "hourglass")
                 .imageScale(.small)
                 .foregroundStyle(.secondary)
-                .accessibilityLabel("Not recognized yet")
+                .accessibilityLabel("Not Recognized Yet")
         case nil:
             EmptyView()
         }
@@ -171,16 +185,53 @@ struct PageTextStatusView: View {
     }
 }
 
-/// In place of the editor for a page that was read and had no text. "Add…" swaps in an empty editor; a page the user empties by hand never comes back here.
+/// In place of the editor for a page that has no text, with the reason. "Add…" swaps in an empty editor; a page the user empties by hand never comes back here.
 struct EmptyPageTextView: View {
+    let page: Page
+    /// Reads the page now. Offered where there may be text on it after all.
+    var onRecognize: (() -> Void)?
+    /// An import is under way in the project, and reading a page has to wait for it.
+    var isImporting = false
     let onAdd: () -> Void
 
+    /// Why a page is `PageRecognitionState.empty`. The state doesn't say; what is noted about the reading (`Page.ocrEngine`) does.
+    enum Cause: Equatable {
+        /// Imported with "Don’t Recognize Text".
+        case notAskedFor
+        /// Nothing could read it. The reason stands after a colon.
+        case unreadable(reason: String)
+        /// It was read, and there was nothing on it.
+        case blank
+
+        init(provenance: String?) {
+            if provenance == OCREngineKind.noTextProvenance {
+                self = .notAskedFor
+            } else if let reason = provenance.flatMap(RecognitionProblem.failureReason(inProvenance:)) {
+                self = .unreadable(reason: reason)
+            } else {
+                self = .blank
+            }
+        }
+    }
+
     var body: some View {
+        let cause = Cause(provenance: page.ocrEngine)
         ContentUnavailableView {
             Label("No Text", systemImage: "text.page.slash")
         } description: {
-            Text("No text was found on this page.")
+            switch cause {
+            case .notAskedFor:
+                Text("This page was imported without its text.", comment: "Text panel: the page was imported with “Don’t Recognize Text”")
+            case .unreadable(let reason):
+                Text("This page couldn’t be read: \(reason).", comment: "Text panel: nothing could read the page's text; the placeholder is the reason, e.g. “its image wasn’t available”")
+            case .blank:
+                Text("No text was found on this page.")
+            }
         } actions: {
+            if cause != .blank, let onRecognize {
+                Button("Recognize Text", action: onRecognize)
+                    .disabled(isImporting)
+            }
             Button("Add…", action: onAdd)
                 .accessibilityLabel("Add text")
         }
@@ -195,7 +246,14 @@ private struct EngineChoicePrompt: ViewModifier {
     /// `false` while something else of this view's is in front (a sheet that asks for itself); the question then belongs to that.
     let isActive: Bool
 
+    /// `nil` in previews.
+    @Environment(AppRouter.self) private var router: AppRouter?
+    @Environment(\.routerWindow) private var window
+
     private let pipeline = ProjectImportPipeline.shared
+
+    /// One window asks (`AppRouter.dialogWindow`).
+    private var asks: Bool { isActive && router?.showsDialogs(in: window) != false }
 
     func body(content: Content) -> some View {
         let request = pipeline.engineRequest
@@ -203,9 +261,10 @@ private struct EngineChoicePrompt: ViewModifier {
         content
             // Closing the sheet any way but with its button is no answer.
             .sheet(item: Binding(
-                get: { isActive ? request : nil },
+                get: { asks ? request : nil },
                 set: { newValue in
-                    guard newValue == nil, let id = request?.id else { return }
+                    // Taken away because another window asks now, it hasn't been answered.
+                    guard newValue == nil, asks, let id = request?.id else { return }
                     // The sheet's own buttons answer first; this only catches one that went away some other way (a swipe, Escape).
                     Task {
                         if pipeline.engineRequest?.id == id { pipeline.dismissEngineRequest() }
@@ -290,6 +349,11 @@ extension View {
         currentPageID: pages[0].persistentModelID,
         totalCount: 3
     )
+    let withoutText = Page(pageNumber: 4, text: "", imageData: nil)
+    withoutText.ocrEngine = OCREngineKind.noTextProvenance
+    let unreadable = Page(pageNumber: 5, text: "", imageData: nil)
+    unreadable.ocrEngine = RecognitionProblem.imageUnavailable.failureProvenance
+    let blank = Page(pageNumber: 6, text: "", imageData: nil)
 
     return VStack(spacing: 0) {
         PageTextStatusView(page: pages[0], activity: activity)
@@ -299,9 +363,13 @@ extension View {
         // Not in any import's queue: an interrupted import, or another device's.
         PageTextStatusView(page: pages[2], activity: nil, onRecognize: {})
         Divider()
-        EmptyPageTextView {}
+        EmptyPageTextView(page: withoutText, onRecognize: {}) {}
+        Divider()
+        EmptyPageTextView(page: unreadable, onRecognize: {}) {}
+        Divider()
+        EmptyPageTextView(page: blank, onRecognize: {}) {}
     }
-    .frame(width: 320, height: 900)
+    .frame(width: 320, height: 1300)
     .modelContainer(container)
 }
 

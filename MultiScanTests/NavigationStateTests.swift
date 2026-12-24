@@ -12,10 +12,10 @@ import Testing
 struct NavigationStateTests {
     let container = Fixtures.container()
 
-    private func makeState(_ texts: [String]) -> (NavigationState, Document) {
+    private func makeState(_ texts: [String], isSyncing: Bool = false, hasBeenMirrored: Bool = false) -> (NavigationState, Document) {
         let document = Fixtures.makeProject(texts: texts, in: container.mainContext)
-        let settings = NavigationSettings(defaults: Fixtures.defaults("navigation-\(UUID().uuidString)"))
-        let state = NavigationState(settings: settings)
+        let settings = NavigationSettings(defaults: Fixtures.defaults("navigation"))
+        let state = NavigationState(settings: settings, isSyncing: isSyncing, hasBeenMirrored: hasBeenMirrored)
         state.setupNavigation(for: document)
         return (state, document)
     }
@@ -45,10 +45,10 @@ struct NavigationStateTests {
 
     @Test func togglingDoneUpdatesCounts() {
         let (state, _) = makeState(["A", "B"])
-        state.toggleCurrentPageDone()
+        state.toggleReviewed(state.actionPages)
         #expect(state.currentPage?.isDone == true)
         #expect(state.donePageCount == 1)
-        state.toggleCurrentPageDone()
+        state.toggleReviewed(state.actionPages)
         #expect(state.donePageCount == 0)
     }
 
@@ -87,6 +87,8 @@ struct NavigationStateTests {
         state.toggleRandomization()
         #expect(state.isRandomized)
         #expect(state.currentPageNumber == 1)
+        // Nothing has been visited before this page.
+        #expect(!state.hasPrevious)
 
         state.nextPage()
         let visited = state.currentPageNumber
@@ -107,8 +109,8 @@ struct NavigationStateTests {
         let pages = Fixtures.sortedPages(of: document)
         let (a, b, c) = (pages[0], pages[1], pages[2])
 
-        #expect(!state.canMoveCurrentPageUp)
-        #expect(state.canMoveCurrentPageDown)
+        #expect(!state.canMovePages([a], by: -1))
+        #expect(state.canMovePages([a], by: 1))
 
         state.goToPage(pageNumber: 2)
         let versionBefore = state.pageOrderVersion
@@ -163,10 +165,10 @@ struct NavigationStateTests {
         state.undoManager = undoManager
 
         undoManager.beginUndoGrouping()
-        state.rotatePage(page, by: 90)
+        state.rotatePages([page], by: 90)
         undoManager.endUndoGrouping()
         undoManager.beginUndoGrouping()
-        state.rotatePage(page, by: 90)
+        state.rotatePages([page], by: 90)
         undoManager.endUndoGrouping()
         #expect(page.rotation == 180)
         #expect(undoManager.undoActionName == String(localized: "Rotate Clockwise"))
@@ -181,7 +183,7 @@ struct NavigationStateTests {
         #expect(page.rotation == 90)
 
         undoManager.beginUndoGrouping()
-        state.rotatePage(page, by: 270)
+        state.rotatePages([page], by: 270)
         undoManager.endUndoGrouping()
         #expect(page.rotation == 0)
         #expect(undoManager.undoActionName == String(localized: "Rotate Counterclockwise"))
@@ -362,14 +364,204 @@ struct NavigationStateTests {
         state.previousPage()
         #expect(state.currentPage?.plainText == "A")
 
-        // Whatever else is further back (shuffled order starts on a page of its own choosing), it is never the deleted page and never a number without a page.
-        var earlier: [String] = []
-        while state.hasPrevious {
-            state.previousPage()
-            earlier.append(state.currentPage?.plainText ?? "no page")
+        #expect(!state.hasPrevious)
+    }
+
+    @Test func choosingThePageOnScreenIsNotAnotherVisit() {
+        let (state, _) = makeState(["A", "B", "C"])
+        state.toggleRandomization()          // history: A
+        state.goToPage(pageNumber: 2)        // history: A, B
+        state.goToPage(pageNumber: 2)
+        state.previousPage()
+        #expect(state.currentPage?.plainText == "A")
+        #expect(!state.hasPrevious)
+    }
+
+    /// The way back leads over a page that is gone: what was visited before and after it is one place, not two.
+    @Test func aDeletionBetweenTwoVisitsToAPageLeavesOne() {
+        let (state, document) = makeState(["A", "B", "C", "D"])
+        let pages = Fixtures.sortedPages(of: document)
+        state.toggleRandomization()          // history: A
+        for number in [3, 1, 2, 1] { state.goToPage(pageNumber: number) }   // A, C, A, B, A
+
+        state.deletePage(pages[1], modelContext: container.mainContext)     // B
+        #expect(state.currentPage?.plainText == "A")
+        state.previousPage()
+        #expect(state.currentPage?.plainText == "C")
+        state.previousPage()
+        #expect(state.currentPage?.plainText == "A")
+        #expect(!state.hasPrevious)
+    }
+
+    // MARK: Pages changed by another window or another device
+
+    @Test func aPageThatArrivesCanBeOpened() throws {
+        let (state, document) = makeState(["A", "B"])
+        let version = state.pageOrderVersion
+        state.pagesDidChange()
+        // Nothing has changed: the shuffled order and Smart Cleanup's analysis stay as they are.
+        #expect(state.pageOrderVersion == version)
+
+        let page = Page(pageNumber: 3, text: "C", imageData: nil)
+        page.document = document
+        document.pages?.append(page)
+        try container.mainContext.save()
+        state.pagesDidChange()
+        #expect(state.pageOrderVersion == version + 1)
+        state.goToPage(pageNumber: 3)
+        #expect(state.currentPage === page)
+
+        // This window's own changes are known already.
+        state.movePages([page], by: -1)
+        #expect(state.pageOrderVersion == version + 2)
+        state.pagesDidChange()
+        #expect(state.pageOrderVersion == version + 2)
+    }
+
+    @Test func renumberingFromElsewhereNeverSwitchesThePageOnScreen() throws {
+        let (state, document) = makeState(["A", "B", "C", "D"])
+        let pages = Fixtures.sortedPages(of: document)
+        state.goToPage(pageNumber: 3)
+
+        document.pages?.removeAll { $0 === pages[0] }
+        container.mainContext.delete(pages[0])
+        for page in pages.dropFirst() { page.pageNumber -= 1 }
+        // Also before navigation has caught up: the viewer and the editor go by this.
+        #expect(state.currentPage === pages[2])
+
+        state.pagesDidChange()
+        #expect(state.currentPage === pages[2])
+        #expect(state.currentPageNumber == 2)
+        state.nextPage()
+        #expect(state.currentPage === pages[3])
+        #expect(!state.hasNext)
+    }
+
+    // MARK: Pages that haven't arrived yet
+
+    /// Pages 1, 2, 3, 40 and 41 of 300 are here.
+    private func makeArrivingState(isSyncing: Bool, hasBeenMirrored: Bool = false) -> (NavigationState, [Page]) {
+        let (state, document) = makeState(["1", "2", "3", "40", "41"], isSyncing: isSyncing, hasBeenMirrored: hasBeenMirrored)
+        let pages = Fixtures.sortedPages(of: document)
+        (pages[3].pageNumber, pages[4].pageNumber) = (40, 41)
+        document.totalPages = 300
+        state.pagesDidChange()
+        return (state, pages)
+    }
+
+    enum PageChange: CaseIterable {
+        case delete, move, reorder
+    }
+
+    /// Also when sync was turned off before all of it had come down: the missing pages are still in iCloud.
+    @Test(arguments: PageChange.allCases, [true, false])
+    func aProjectThatIsStillArrivingIsNotRenumberedWithoutAsking(change: PageChange, isSyncing: Bool) throws {
+        let (state, pages) = makeArrivingState(isSyncing: isSyncing, hasBeenMirrored: true)
+        let numbers = { pages.filter { !$0.isDeleted }.map(\.pageNumber) }
+        func perform() {
+            switch change {
+            case .delete: state.deletePages([pages[1]], modelContext: container.mainContext)
+            case .move: state.movePages([pages[1]], by: 1)
+            case .reorder: state.applyReorder(of: [pages[1].persistentModelID], before: nil)
+            }
         }
-        #expect(!earlier.contains("B"))
-        #expect(!earlier.contains("no page"))
+        perform()
+        #expect(numbers() == [1, 2, 3, 40, 41])
+        try #require(state.incompleteProjectQuestion != nil)
+
+        state.dismissIncompleteProjectQuestion()
+        #expect(numbers() == [1, 2, 3, 40, 41])
+
+        // Pages can be missing for good. Whoever says so gets what was asked for, and isn't asked again.
+        perform()
+        state.changePagesAnyway(try #require(state.incompleteProjectQuestion))
+        #expect(state.incompleteProjectQuestion == nil)
+        #expect(numbers() != [1, 2, 3, 40, 41])
+        #expect(state.mayChangePages(orElse: { _ in }))
+    }
+
+    /// The other half has no picture of its own.
+    @Test(arguments: [true, false])
+    func theScanOfAHalfThatHasNotArrivedIsNotDeletedWithoutAsking(isSyncing: Bool) throws {
+        let (state, pages) = makeArrivingState(isSyncing: isSyncing, hasBeenMirrored: true)
+        let document = try #require(state.selectedDocument)
+        let scan = SharedScan(imageData: Data([1]), originalFileName: nil, document: document)
+        container.mainContext.insert(scan)
+        document.sharedScans?.append(scan)
+        pages[2].sharedScan = scan
+        pages[2].splitPosition = 1
+        try container.mainContext.save()
+
+        state.deletePages([pages[2]], modelContext: container.mainContext)
+        #expect(state.incompleteProjectQuestion != nil)
+        #expect(document.unwrappedSharedScans.count == 1 && pages[2].sharedScan === scan)
+    }
+
+    @Test func aProjectShortOfPagesIsLeftAloneOnlyInAStoreThatHasBeenInICloud() {
+        let (state, pages) = makeArrivingState(isSyncing: false)
+        state.deletePages([pages[1]], modelContext: container.mainContext)
+        #expect(state.incompleteProjectQuestion == nil)
+        #expect(pages[4].pageNumber == 4)
+
+        // Everything is here.
+        let (complete, _) = makeState(["A", "B"], isSyncing: true)
+        #expect(complete.mayChangePages(orElse: { _ in }))
+    }
+
+    /// Undoing would renumber the pages, too. The deleted page is only in the undo history, so the action must not be used up.
+    @Test func anUndoThatHasToWaitIsStillThereAfterwards() async throws {
+        let (state, document) = makeState(["A", "B", "C", "D"], isSyncing: true)
+        let pages = Fixtures.sortedPages(of: document)
+        let undoManager = UndoManager()
+        undoManager.groupsByEvent = false
+        state.undoManager = undoManager
+        func act(_ body: () -> Void) {
+            undoManager.beginUndoGrouping()
+            body()
+            undoManager.endUndoGrouping()
+        }
+        act { state.deletePages([pages[0]], modelContext: container.mainContext) }
+        act { state.movePages([pages[1]], by: 1) }
+        act { state.rotatePages([pages[1]], by: 90) }
+        undoManager.undo()
+        let (undoName, redoName) = (undoManager.undoActionName, undoManager.redoActionName)
+        func texts() -> [String] { Fixtures.sortedPages(of: document).map(\.plainText) }
+        #expect(texts() == ["C", "B", "D"])
+
+        // The reorder, refused.
+        document.totalPages += 1
+        undoManager.undo()
+        for _ in 0..<100 where undoManager.undoActionName != undoName { await Task.yield() }
+        #expect(texts() == ["C", "B", "D"])
+        #expect(undoManager.undoActionName == undoName && undoManager.redoActionName == redoName)
+        try #require(state.incompleteProjectQuestion != nil)
+        state.dismissIncompleteProjectQuestion()
+
+        document.totalPages -= 1
+        undoManager.undo()
+        #expect(texts() == ["B", "C", "D"])
+
+        // The deletion, refused; then the same for its redo.
+        document.totalPages += 1
+        undoManager.undo()
+        for _ in 0..<100 where !undoManager.canUndo { await Task.yield() }
+        #expect(undoManager.canUndo && texts() == ["B", "C", "D"])
+        document.totalPages -= 1
+        undoManager.undo()
+        #expect(texts() == ["A", "B", "C", "D"])
+        #expect(!undoManager.canUndo)
+
+        document.totalPages += 1
+        undoManager.redo()
+        for _ in 0..<100 where undoManager.canUndo { await Task.yield() }
+        #expect(!undoManager.canUndo && texts() == ["A", "B", "C", "D"])
+        state.dismissIncompleteProjectQuestion()
+        document.totalPages -= 1
+        for expected in [["B", "C", "D"], ["C", "B", "D"]] {
+            undoManager.redo()
+            #expect(texts() == expected)
+        }
+        #expect(undoManager.redoActionName == redoName)
     }
 
     @Test func shuffledOrderInAProjectWithoutPagesDoesNotTrap() {
@@ -444,6 +636,18 @@ struct NavigationStateTests {
         #expect(page.plainText == "typed by hand")
         undoManager.redo()
         #expect(page.plainText == "vision reading, corrected")
+    }
+
+    /// What was typed since the last save belongs to the text that Undo brings back. The editor is asked for it at the last moment.
+    @Test func whatIsBeingTypedIsPartOfTheTextThatIsReplaced() async throws {
+        let (_, document) = makeState(["saved"])
+        let page = Fixtures.sortedPages(of: document)[0]
+        page.visionTranscript = "vision reading"
+        let replaced = try await PageRecognitionService.restoreVisionText(page) {
+            page.attributedText = NSAttributedString(string: "saved, and typed since")
+        }
+        #expect(replaced.plainText == "saved, and typed since")
+        #expect(page.plainText == "vision reading")
     }
 
     @Test func undoingAReplacementOfADeletedPageDoesNothing() async throws {
@@ -526,5 +730,86 @@ struct NavigationStateTests {
         // No reference to an illustration that is gone (a blank box in the editor), none missing for one that is there.
         #expect(InlineAttachments.captureIDs(in: page.attributedText) == [secondID])
         #expect(page.plainText.contains("Line one") && page.plainText.contains("Line two"))
+    }
+
+    // MARK: Pages another device has written to
+
+    enum SmallChange: CaseIterable {
+        case reviewCurrentPage, reviewPages, rotate, move, reorder, chapterTitle, deleteAnother, undoOfAMove, undoOfAReviewMark
+    }
+
+    /// The correction is in the store, and the page object here still says what it said before. Saving any other property of it must not write the old text back.
+    @Test(arguments: SmallChange.allCases)
+    func aSmallChangeKeepsWhatAnotherDeviceWrote(change: SmallChange) throws {
+        let (state, document) = makeState(["One", "Two", "Three"])
+        let pages = Fixtures.sortedPages(of: document)
+        let undoManager = UndoManager()
+        state.undoManager = undoManager
+        switch change {
+        case .undoOfAMove: state.movePage(pages[0], by: 1)
+        case .undoOfAReviewMark: state.toggleReviewed(pages)
+        default: break
+        }
+        try container.mainContext.save()
+        _ = pages.map { ($0.richTextData, $0.plainText) }
+
+        // The page after a deleted one gets another number.
+        let corrected = change == .deleteAnother ? pages[2] : pages[0]
+        let elsewhere = ModelContext(container)
+        let same = try #require(elsewhere.model(for: corrected.persistentModelID) as? Page)
+        same.attributedText = NSAttributedString(string: "Corrected", attributes: [.font: PageTextStyle.storageFont])
+        try elsewhere.save()
+        try #require(corrected.plainText != "Corrected")
+
+        switch change {
+        case .reviewCurrentPage: state.toggleReviewed(state.actionPages)
+        case .reviewPages: state.toggleReviewed(pages)
+        case .rotate: state.rotatePages([pages[0]], by: 90)
+        case .move: state.movePage(pages[0], by: 1)
+        case .reorder: state.applyReorder(of: [pages[0].persistentModelID], before: nil)
+        case .chapterTitle: state.setChapterTitle("Chapter", for: pages[0])
+        case .deleteAnother: state.deletePages([pages[1]], modelContext: container.mainContext)
+        case .undoOfAMove, .undoOfAReviewMark: undoManager.undo()
+        }
+        #expect(container.mainContext.hasChanges)
+        try container.mainContext.save()
+
+        let stored = try #require(ModelContext(container).model(for: corrected.persistentModelID) as? Page)
+        #expect(stored.plainText == "Corrected")
+        #expect(stored.attributedText.string == "Corrected")
+    }
+
+    @Test func markingAPageThatAnotherDeviceHasMarkedKeepsTheMark() throws {
+        let (state, _) = makeState(["One"])
+        let page = try #require(state.currentPage)
+        try container.mainContext.save()
+        _ = page.isDone
+
+        let elsewhere = ModelContext(container)
+        try #require(elsewhere.model(for: page.persistentModelID) as? Page).isDone = true
+        try elsewhere.save()
+        try #require(!page.isDone)
+
+        // The button said "Mark as Reviewed".
+        state.toggleReviewed([page])
+        #expect(page.isDone)
+    }
+
+    @Test func aDeletedPageComesBackWithWhatAnotherDeviceWrote() throws {
+        let (state, document) = makeState(["One", "Two"])
+        let pages = Fixtures.sortedPages(of: document)
+        let undoManager = UndoManager()
+        state.undoManager = undoManager
+        try container.mainContext.save()
+        _ = pages.map { ($0.richTextData, $0.plainText) }
+
+        let elsewhere = ModelContext(container)
+        try #require(elsewhere.model(for: pages[1].persistentModelID) as? Page).attributedText = NSAttributedString(string: "Corrected", attributes: [.font: PageTextStyle.storageFont])
+        try elsewhere.save()
+        try #require(pages[1].plainText == "Two")
+
+        state.deletePages([pages[1]], modelContext: container.mainContext)
+        undoManager.undo()
+        #expect(document.sortedPages.map(\.attributedText.string) == ["One", "Corrected"])
     }
 }

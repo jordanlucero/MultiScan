@@ -34,10 +34,9 @@ struct ThumbnailSidebar: View {
     /// Pages are being added to the project (read, recognized, not yet in the list): a spinner is pinned to the bottom of the column.
     var isAddingPages = false
 
-    /// What the page context menu can ask the review view to do (insert pages, capture artwork, separate / rejoin, read the text again).
+    /// What the page context menu can ask the review view to do (insert pages, separate / rejoin, read the text again).
     var actions = PageActions()
 
-    @State private var searchText = ""
     @State private var textFilterAnnounceTask: Task<Void, Never>?
 
     /// What the page context menus of this list have asked for (delete confirmation, printed-number alert, share).
@@ -50,14 +49,6 @@ struct ThumbnailSidebar: View {
         navigationState.activeStatusFilter
     }
 
-    private var isFilterActive: Bool {
-        filterOption != .all
-    }
-
-    private var isAnyFilterActive: Bool {
-        isFilterActive || !searchText.isEmpty || navigationState.isChapterFilterActive
-    }
-
     /// Total number of pages in the document
     private var totalPageCount: Int {
         document.unwrappedPages.count
@@ -67,7 +58,7 @@ struct ThumbnailSidebar: View {
     private var filterDescription: String {
         var parts: [String] = []
 
-        if isFilterActive {
+        if filterOption != .all {
             parts.append(String(localized: "status: \(String(localized: filterOption.label))", comment: "Part of a VoiceOver filter announcement"))
         }
 
@@ -75,24 +66,23 @@ struct ThumbnailSidebar: View {
             parts.append(String(localized: "chapter: \(chapters)", comment: "Part of a VoiceOver filter announcement; the argument is a chapter's title, or \"3 chapters\""))
         }
 
-        if !searchText.isEmpty {
-            parts.append(String(localized: "text: \"\(searchText)\"", comment: "Part of a VoiceOver filter announcement"))
+        if !navigationState.activeSearchText.isEmpty {
+            parts.append(String(localized: "text: \"\(navigationState.activeSearchText)\"", comment: "Part of a VoiceOver filter announcement"))
         }
 
         if parts.isEmpty {
             return String(localized: "No filter active")
         }
 
-        let separator = String(localized: " and ", comment: "Separator joining parts of the filter announcement")
-        return String(localized: "Filtered by \(parts.joined(separator: separator))")
+        return String(localized: "Filtered by \(parts.formatted(.list(type: .and)))")
     }
 
     /// Announces filter changes to VoiceOver users
     private func announceFilterChange() {
-        let visible = filteredPages.count
+        let visible = navigationState.filteredPages(of: document).count
         let total = totalPageCount
 
-        if !isAnyFilterActive {
+        if !navigationState.isFilterActive {
             AccessibilityNotification.Announcement(String(localized: "Filter cleared. Showing all \(total) pages.")).post()
         } else {
             let description = filterDescription
@@ -100,25 +90,20 @@ struct ThumbnailSidebar: View {
         }
     }
 
-    var filteredPages: [Page] {
-        // Reference pageOrderVersion to trigger re-computation when page order changes
-        _ = navigationState.pageOrderVersion
-        return PageFilter.apply(to: document.unwrappedPages, option: filterOption, chapters: navigationState.chapterFilter, searchText: searchText)
-    }
-
     var body: some View {
-        // Filter once per body evaluation. Reading `filteredPages` from the ForEach, the visible-page count, and the scroll-to handler ran the whole filter three times on every keystroke and page change.
-        let pages = filteredPages
+        // Filtered once per body evaluation, for the list, the visible-page count, and the scroll-to handler.
+        let sections = navigationState.listedSections(of: document)
+        let pages = sections.flatMap(\.pages)
         let activity = pipeline.activity(for: document)
 
         ScrollViewReader { proxy in
             ScrollView {
                 ThumbnailPageList(
-                    pages: pages,
+                    sections: sections,
                     document: document,
                     navigationState: navigationState,
                     // The import owns the page structure while it runs (see `NavigationState.isStructureLocked`).
-                    isReorderEnabled: !isAnyFilterActive && activity == nil,
+                    isReorderEnabled: !navigationState.isFilterActive && activity == nil,
                     activity: activity,
                     actions: actions,
                     menuRequests: menuRequests
@@ -127,12 +112,15 @@ struct ThumbnailSidebar: View {
             // The names suggested for a chapter title being typed (`ChapterTitleField`), above the list so the next rows don't cover them.
             .renameSuggestionsOverlay()
             .pageMenuDialogs(menuRequests, navigationState: navigationState)
-            // A selected page the list stops showing (a filter, a search, a deletion) stops being selected.
-            .onChange(of: pages.map(\.persistentModelID)) { _, visible in
+            // A selected page the list stops showing (a filter, a search, a deletion, its chapter folded) stops being selected.
+            .onChange(of: navigationState.listedPageIDs(in: sections)) { _, visible in
                 navigationState.pruneSelection(toVisible: Set(visible))
             }
-            // A selection nobody can see must not be what a command acts on.
-            .onDisappear { navigationState.selection.end() }
+            .onDisappear {
+                // A selection nobody can see must not be what a command acts on.
+                navigationState.selection.end()
+                textFilterAnnounceTask?.cancel()
+            }
             #if os(iOS)
             // Select mode's own bar, for as long as the mode is on.
             .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -150,7 +138,7 @@ struct ThumbnailSidebar: View {
             #endif
             .onChange(of: navigationState.chapterBeingTitled, initial: true) { _, chapter in
                 guard let chapter else { return }
-                // A chapter whose first page the filter hides has no header here to type into: it keeps the name it was marked with.
+                // The page isn't in this project any more. (One that a filter hides is listed while its chapter is being named, see `NavigationState.filteredPages`.)
                 guard pages.contains(where: { $0.persistentModelID == chapter }) else {
                     navigationState.endTitlingChapter()
                     return
@@ -160,15 +148,20 @@ struct ThumbnailSidebar: View {
                     withAnimation { proxy.scrollTo(chapter, anchor: .center) }
                 }
             }
-            .onChange(of: navigationState.currentPageNumber) { _, newValue in
-                // The selection must never sit inside a folded chapter.
+            .onChange(of: PagePlace(page: navigationState.currentPage?.persistentModelID, number: navigationState.currentPageNumber)) { old, place in
+                // While a chapter's title is typed the list stays where the field is, unless someone went to another page: a header scrolled out of the lazy stack takes its field, and the typing, with it. A new number (an import separated a scan in front) and Import Status giving way to the page are nobody going anywhere. Unfolding a chapter pushes the field away just as scrolling does.
+                let wentElsewhere = old.page != nil && place.page != nil && old.page != place.page
+                guard wentElsewhere || navigationState.chapterBeingTitled == nil else { return }
+                // The page on screen must never sit inside a folded chapter.
                 navigationState.revealCurrentPage()
-                // Scroll to page by finding its stable ID
-                if let pageNumber = newValue,
-                   let page = pages.first(where: { $0.pageNumber == pageNumber }) {
-                    withAnimation {
-                        proxy.scrollTo(page.persistentModelID, anchor: .center)
-                    }
+                if let page = place.page {
+                    withAnimation { proxy.scrollTo(page, anchor: .center) }
+                }
+            }
+            // Pages that come in front of a chapter being named push its header down. The list goes along, so that the field stays where it is (SwiftUI by itself leaves it at the very edge). Not animated: during an animated scroll the lazy stack dropped the header when two pages came together. More than two at a time (Insert Pages, iCloud) push it out before anything can scroll. `scrollPosition` and `defaultScrollAnchor` don't prevent that. The typing then ends, and the field keeps what was typed as it goes.
+            .onChange(of: pages.first { $0.persistentModelID == navigationState.chapterBeingTitled }.map { PagePlace(page: $0.persistentModelID, number: $0.pageNumber) }) { old, place in
+                if let page = place?.page, page == old?.page {
+                    proxy.scrollTo(page, anchor: .center)
                 }
             }
             // Declared before the filter bar's inset so that on the Mac, where both are at the bottom, the spinner sits above the bar rather than under it.
@@ -182,7 +175,7 @@ struct ThumbnailSidebar: View {
             .safeAreaInset(edge: searchBarEdge, spacing: 0) {
                 ThumbnailFilterBar(
                     filterOption: Bindable(navigationState).activeStatusFilter,
-                    searchText: $searchText,
+                    searchText: Bindable(navigationState).activeSearchText,
                     visiblePageCount: pages.count,
                     totalPageCount: totalPageCount,
                     navigationState: navigationState
@@ -201,34 +194,35 @@ struct ThumbnailSidebar: View {
                 }
             }
             .animation(.default, value: activity == nil)
-            // The status and chapter filters live in NavigationState (the menu, the menu bar and the panel write them there); only the announcement is left to do.
+            // The filters and the search live in NavigationState; only the announcement is left to do.
             .onChange(of: navigationState.activeStatusFilter) { _, _ in
                 announceFilterChange()
             }
             .onChange(of: navigationState.chapterFilter) { _, _ in
                 announceFilterChange()
             }
-            .onChange(of: searchText) { _, newValue in
-                // Sync to NavigationState immediately for filtered navigation
-                navigationState.activeSearchText = newValue
+            .onChange(of: navigationState.activeSearchText) {
                 // Debounce text filter announcements to avoid announcing on every keystroke
                 textFilterAnnounceTask?.cancel()
                 textFilterAnnounceTask = Task {
                     do {
                         // Wait for typing to stop (0.8 seconds)
                         try await Task.sleep(for: .milliseconds(800))
+                        guard document.isLive else { return }
                         announceFilterChange()
                     } catch {
                         // Task was cancelled, no announcement needed
                     }
                 }
             }
-            .onAppear {
-                // Initial sync of the search text to NavigationState
-                navigationState.activeSearchText = searchText
-            }
         }
     }
+}
+
+/// A page the list follows (the one on screen, the one whose chapter is being named) and where it is. By both: the page that takes a deleted one's place has the number of that one, and a page dragged into another chapter is still the same page.
+private struct PagePlace: Equatable {
+    var page: PersistentIdentifier?
+    var number: Int?
 }
 
 // MARK: - Chapter header
@@ -330,7 +324,7 @@ struct ChapterSectionHeader: View {
     let navigationState: NavigationState
 
     var body: some View {
-        if let title = section.title, let page = section.pages.first {
+        if let title = section.title {
             ChapterDisclosureHeader(
                 title: title,
                 progress: progress,
@@ -340,9 +334,9 @@ struct ChapterSectionHeader: View {
                 ),
                 // Read here, so a title being typed re-evaluates the headers on screen and not the list.
                 isEditing: navigationState.chapterBeingTitled == section.id,
-                onBeginEditing: { navigationState.beginTitlingChapter(at: page, reveal: false) }
+                onBeginEditing: { navigationState.beginTitlingChapter(at: section.openingPage, reveal: false) }
             ) {
-                ChapterTitleField(page: page, navigationState: navigationState)
+                ChapterTitleField(page: section.openingPage, navigationState: navigationState)
             }
         }
     }
@@ -466,8 +460,10 @@ struct ChapterTitleField: View {
             .onChange(of: isFocused) { _, focused in
                 if !focused { finish() }
             }
-            // On iOS a tap on a page doesn't move focus; going to another page ends the typing there too.
-            .onChange(of: navigationState.currentPageNumber) { finish() }
+            // On iOS a tap on a page doesn't move focus; going to another page ends the typing there too. The page itself is watched and not its number, which an import changes when it separates a scan in front of it. Nor does Import Status giving way to the page end it: nobody went anywhere.
+            .onChange(of: navigationState.currentPage) { old, new in
+                if let old, let new, old !== new { finish() }
+            }
         #if os(macOS)
             .onExitCommand { cancel() }
         #else
@@ -555,12 +551,12 @@ struct ChapterTitleField: View {
 
 // MARK: - Page List
 
-/// The scrolling thumbnail column, in chapter sections. Takes an already-filtered page array so the filter doesn't re-run here, and keeps the reorder plumbing out of the sidebar's own body.
+/// The scrolling thumbnail column, in chapter sections. Takes the sections with their pages already filtered (`NavigationState.listedSections`) so the filter doesn't re-run here, and keeps the reorder plumbing out of the sidebar's own body.
 ///
 /// ## Reordering
 /// The documented shape for a sectioned reorderable list: every section's `ForEach` is `.reorderable(collectionID:)` with the section's identity, inside one `.reorderContainer(for:in:isEnabled:move:)`. (The plain `.reorderable()` for a single collection can't tell "the end of this chapter" from "the top of the next".) A drop therefore says which *chapter* it landed in as well as which page it landed before, and `NavigationState.applyReorder` moves the pages into that chapter (see `ChapterSections` for why chapters are containers). A folded chapter contributes no rows, so dragging past it is a short trip; drop on either side of its header to put a page before or after the chapter.
 struct ThumbnailPageList: View {
-    let pages: [Page]
+    let sections: [ChapterSection]
     let document: Document
     let navigationState: NavigationState
     let isReorderEnabled: Bool
@@ -574,7 +570,6 @@ struct ThumbnailPageList: View {
 
     var body: some View {
         let currentPageNumber = navigationState.currentPageNumber
-        let sections = ChapterSections.sections(for: pages)
         let collapsed = navigationState.collapsedChapters
         // Read once for the list, like the current page: a cell is told whether it is selected.
         let selectedIDs = navigationState.selection.ids
@@ -599,6 +594,10 @@ struct ThumbnailPageList: View {
                                 isInSelection: selectedIDs.contains(page.persistentModelID),
                                 showsSelectionMark: isSelecting
                             ) {
+                                #if os(macOS)
+                                // The click is about pages now, so ⌘⌫ is too: it must not go on editing the text (`TextEditingFocus`).
+                                TextEditingFocus.endEditing()
+                                #endif
                                 // Shows the page — or, with ⌘ or ⇧ held (the Mac) or in Select mode (iOS), selects it.
                                 navigationState.choosePage(page, modifiers: .current)
                             }
@@ -768,18 +767,29 @@ struct PageLabelText: View {
 // MARK: - Thumbnail image
 
 /// A page's thumbnail, decoded off the main actor and kept in `ThumbnailCache`, with the page's rotation and display adjustments applied. Shows nothing while the first decode is under way (a few milliseconds), and the "no image" symbol for a page that has no thumbnail at all.
+///
+/// Also nothing for a page another device has deleted, for as long as the list or the card on Home still has it. The thumbnail is read from the store when it is asked for, and for such a page that ends the app (ModelLiveness.swift). Only the thumbnails on screen ask, so the query is no loop over the project.
 struct PageThumbnailImage: View {
     let page: Page
 
     @State private var decoded: CGImage?
 
     var body: some View {
+        if page.existsInStore {
+            thumbnail
+        } else {
+            Color.clear
+        }
+    }
+
+    @ViewBuilder
+    private var thumbnail: some View {
         let data = page.thumbnailData
         let key = ThumbnailCache.Key(page: page.persistentModelID, byteCount: data?.count ?? 0)
 
         Group {
             if let image = ThumbnailCache.shared.image(for: key) ?? decoded {
-                Image(decorative: image, scale: 1, orientation: PlatformImage.combinedOrientation(exif: .up, userRotation: page.rotation))
+                Image(decorative: image, scale: 1, orientation: PlatformImage.imageOrientation(rotation: page.rotation))
                     .resizable()
                     .aspectRatio(contentMode: .fit)
                     .contrast(page.increaseContrast ? 1.3 : 1.0)
@@ -808,6 +818,36 @@ struct PageThumbnailImage: View {
             if let image { ThumbnailCache.shared.store(image, for: key) }
             decoded = image
         }
+    }
+}
+
+// MARK: - Page state
+
+/// On a page with draft illustrations: the reviewer's cue that a rescan is pending. Shared by the sidebar and the compact grid; VoiceOver hears of it in the cell's value (`Page.spokenState`).
+struct DraftIllustrationsFlag: View {
+    var body: some View {
+        Image(systemName: "flag.fill")
+            .font(.caption)
+            .foregroundStyle(.white)
+            .padding(4)
+            .background(.orange, in: Circle())
+    }
+}
+
+extension Page {
+    /// What VoiceOver says about a page in a list, after its name. A cell has a label of its own, which replaces whatever the marks drawn on it say, so everything they show has to be in here.
+    /// - Parameter reading: where the page stands in an import, for a cell that includes the `PageReadingIndicator`.
+    func spokenState(hasDraftCaptures: Bool, reading: ImportActivity.PageStatus? = nil) -> String {
+        var parts = [isDone
+            ? String(localized: "Reviewed", comment: "Accessibility value for reviewed page")
+            : String(localized: "Not reviewed", comment: "Accessibility value for unreviewed page")]
+        if hasDraftCaptures { parts.append(String(localized: "Has draft illustrations")) }
+        switch reading {
+        case .reading, .queued: parts.append(String(localized: "Being processed"))
+        case .waiting: parts.append(String(localized: "Not Recognized Yet"))
+        case nil: break
+        }
+        return parts.formatted(.list(type: .and, width: .narrow))
     }
 }
 
@@ -856,24 +896,14 @@ struct ThumbnailView: View {
                         }
                     }
 
-                    // Draft illustrations on this page: the reviewer's cue that a rescan is pending.
-                    if hasDraftCaptures {
-                        VStack {
-                            Spacer()
-                            HStack {
-                                Image(systemName: "flag.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(.white)
-                                    .padding(4)
-                                    .background(.orange, in: Circle())
-                                    .padding(8)
-                                Spacer()
-                            }
-                        }
-                        .accessibilityLabel("Has draft illustrations")
-                    }
                 }
                 .aspectRatio(8.5/11, contentMode: .fit)
+                .overlay(alignment: .bottomLeading) {
+                    if hasDraftCaptures {
+                        DraftIllustrationsFlag()
+                            .padding(8)
+                    }
+                }
                 .overlay(alignment: .bottomTrailing) {
                     if showsSelectionMark {
                         PageSelectionMark(isSelected: isInSelection)
@@ -883,9 +913,7 @@ struct ThumbnailView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(label.short)
-            .accessibilityValue(page.isDone
-                ? String(localized: "Reviewed", comment: "Accessibility value for reviewed page")
-                : String(localized: "Not reviewed", comment: "Accessibility value for unreviewed page"))
+            .accessibilityValue(page.spokenState(hasDraftCaptures: hasDraftCaptures))
             .accessibilityAddTraits(isSelected || isInSelection ? .isSelected : [])
             .accessibilityHint(showsSelectionMark
                 ? String(localized: "Selects this page", comment: "Accessibility hint for a page thumbnail while selecting pages")
@@ -1004,7 +1032,7 @@ struct ThumbnailView: View {
     navigationState.selectPages([pages[0], pages[1], pages[3]].map(\.persistentModelID))
 
     return NavigationStack {
-        ThumbnailSidebar(document: document, navigationState: navigationState, actions: PageActions(recognizeAgain: { _ in }, exportPages: { _ in }))
+        ThumbnailSidebar(document: document, navigationState: navigationState)
     }
     .modelContainer(container)
     .frame(width: 220, height: 760)
@@ -1054,7 +1082,7 @@ struct ThumbnailView: View {
 
     return ScrollView {
         ThumbnailPageList(
-            pages: document.sortedPages,
+            sections: ChapterSections.sections(for: document.sortedPages),
             document: document,
             navigationState: navigationState,
             isReorderEnabled: false,

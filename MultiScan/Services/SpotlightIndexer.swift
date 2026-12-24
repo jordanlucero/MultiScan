@@ -117,10 +117,11 @@ actor SpotlightIndexer {
     }
 
     // MARK: Public operations
+    //
+    // Every one of these asks first whether this process is hosting tests or Xcode's canvas. Its store is a throwaway, but the index and the manifest are the user's, and the system can send that process a reindex request like it would the app.
 
     /// Diffs the database against the manifest and applies the difference to the index.
     func reconcile() async {
-        // Under test the store is a throwaway; reconciling it would wipe the user's real index.
         guard CSSearchableIndex.isIndexingAvailable(), !AppModelContainer.isHostingTestsOrCanvas else { return }
         // The same goes for a store that couldn't be loaded (the container is an empty stand-in — every indexed project would look deleted) or that belongs to a newer build.
         guard await AppModelContainer.isStoreUsable else { return }
@@ -138,32 +139,37 @@ actor SpotlightIndexer {
     }
 
     /// Re-donates specific projects (and their pages) — `IndexedEntityQuery.reindexEntities`.
+    ///
+    /// The fingerprint is emptied, not removed. The system can ask for something that was just deleted here and is still in the index; the next pass finds out what to delete by going through the manifest, so what isn't in it would stay searchable.
     func reindex(projects ids: [UUID]) async {
+        guard !AppModelContainer.isHostingTestsOrCanvas else { return }
         let store = await ProjectStore.shared
         // Before the manifest is read, not after: a copy held across this wait could be written back over what a reconcile pass saved meanwhile.
         guard let fingerprints = await store.fingerprints() else { return }
         var manifest = loadManifest()
-        for id in ids { manifest.projects[id.uuidString] = nil }
+        for id in ids { manifest.projects[id.uuidString] = "" }
         let projectSet = Set(ids)
         for (pageID, projectID) in fingerprints.pageProject where projectSet.contains(projectID) {
-            manifest.pages[pageID.uuidString] = nil
+            manifest.pages[pageID.uuidString] = ""
         }
         saveManifest(manifest)
         manifestGeneration += 1
         await reconcile()
     }
 
-    /// Re-donates specific pages — `IndexedEntityQuery.reindexEntities`.
+    /// Re-donates specific pages — `IndexedEntityQuery.reindexEntities`. Emptied fingerprints here too.
     func reindex(pages ids: [UUID]) async {
+        guard !AppModelContainer.isHostingTestsOrCanvas else { return }
         var manifest = loadManifest()
-        for id in ids { manifest.pages[id.uuidString] = nil }
+        for id in ids { manifest.pages[id.uuidString] = "" }
         saveManifest(manifest)
         manifestGeneration += 1
         await reconcile()
     }
 
-    /// Drops everything and rebuilds — `IndexedEntityQuery.reindexAllEntities`.
+    /// Drops everything and rebuilds — `IndexedEntityQuery.reindexAllEntities`. Doesn't ask whether the store is usable: with a store that isn't, this empties the index and rebuilds nothing, which is what `AppModelContainer.resetStore` calls it for.
     func reindexAll() async {
+        guard !AppModelContainer.isHostingTestsOrCanvas else { return }
         // First, so a pass that is running stops writing its copy of the manifest back.
         manifestGeneration += 1
         do {
@@ -191,16 +197,10 @@ actor SpotlightIndexer {
             return false
         }
 
-        let deletedPages = manifest.pages.keys.compactMap { key -> UUID? in
-            guard let id = UUID(uuidString: key), current.pages[id] == nil else { return nil }
-            return id
-        }
-        let deletedProjects = manifest.projects.keys.compactMap { key -> UUID? in
-            guard let id = UUID(uuidString: key), current.projects[id] == nil else { return nil }
-            return id
-        }
-        let changedProjects = current.projects.filter { manifest.projects[$0.key.uuidString] != $0.value }.map(\.key)
-        let changedPages = current.pages.filter { manifest.pages[$0.key.uuidString] != $0.value }.map(\.key)
+        let deletedPages = current.deletedPages(since: manifest.pages)
+        let deletedProjects = current.deletedProjects(since: manifest.projects)
+        let changedProjects = current.changedProjects(since: manifest.projects)
+        let changedPages = current.changedPages(since: manifest.pages)
 
         guard !deletedPages.isEmpty || !deletedProjects.isEmpty || !changedProjects.isEmpty || !changedPages.isEmpty else {
             return
@@ -231,7 +231,7 @@ actor SpotlightIndexer {
                 saveManifest(manifest)
             }
 
-            // Pages in batches, fetched by owning project. Manifest is saved after every batch so a crash mid-pass only redoes the remainder.
+            // Pages in batches, fetched by owning project (`changedPages` has each project's pages together). Manifest is saved after every batch so a crash mid-pass only redoes the remainder.
             var batch: [UUID] = []
             batch.reserveCapacity(Self.batchSize)
             for pageID in changedPages {

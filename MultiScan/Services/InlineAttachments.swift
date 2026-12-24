@@ -14,7 +14,7 @@
 //
 //  RTFD serializes each attachment as a file inside the package and restores it as a plain `NSTextAttachment` with a `fileWrapper` — subclasses do **not** survive the round trip, which is why identity lives in the file type + contents, not in a Swift type. `kind(of:)` classifies any attachment coming out of `RichTextArchiver.decodeRTFD`.
 //
-//  Rendering is handled by `NSTextAttachmentViewProvider` subclasses registered per file type (`AttachmentViewProviders.swift`), so TextKit 2 asks us for a view wherever one of these appears — in the editor, the export preview, and the Digest alike. Exception: on macOS, table attachments are expanded into native `NSTextTable` paragraphs before display/export and collapsed back on save (`TextTableRendering`), so the Mac gets real, editable tables while the stored form stays portable.
+//  Rendering is handled by `NSTextAttachmentViewProvider` subclasses registered per file type (`AttachmentViewProviders.swift`), so TextKit 2 asks us for a view wherever one of these appears — in the editor, the export preview, and the Digest alike. Text that leaves the app has the real thing in their place: pictures, and on the Mac `NSTextTable`s (`TextExporter.resolveAttachments`).
 //
 //  Why references and not pixels: see `PageCapture.swift`.
 //
@@ -29,14 +29,14 @@ import UIKit
 
 // MARK: - Table model
 
-/// A simple rectangular text table — what Vision's table detection, a markdown table from a transformer OCR engine, or a user edit produce. Cells are plain strings; formatting inside cells is out of scope for 2.0.
+/// A simple rectangular text table — what a markdown table from a transformer OCR engine, a table pasted on the Mac, or a user edit produce. (Tables Vision finds stay part of the page's text.) Cells are plain strings; formatting inside cells is out of scope for 2.0.
 nonisolated struct TextTableModel: Codable, Sendable, Equatable, Hashable {
     static let currentVersion = 1
 
     var version: Int = currentVersion
     /// `rows[r][c]`; every row is padded to `columnCount` on init so consumers can index freely.
     var rows: [[String]]
-    /// Whether the first row is a header (markdown tables always have one; Vision tables usually do).
+    /// Whether the first row is a header (markdown tables always have one).
     var hasHeaderRow: Bool
 
     init(rows: [[String]], hasHeaderRow: Bool = true) {
@@ -51,26 +51,11 @@ nonisolated struct TextTableModel: Codable, Sendable, Equatable, Hashable {
     var columnCount: Int { rows.first?.count ?? 0 }
     var isEmpty: Bool { rows.isEmpty || columnCount == 0 }
 
-    /// Tab-separated rows, newline-separated — the plain-text/iOS export form and what search should see.
+    /// Tab-separated rows, newline-separated — the plain-text/iOS export form and what search should see. A row is always one line: a line break in a cell (⌥Return on the Mac) or a tab becomes a space, or everything after it would land in the wrong row or column of a spreadsheet.
     var tabSeparatedText: String {
-        rows.map { $0.joined(separator: "\t") }.joined(separator: "\n")
-    }
-
-    /// GitHub-flavored markdown, for Digest copy and for round-tripping through markdown-based engines.
-    var markdown: String {
-        guard !isEmpty else { return "" }
-        var lines: [String] = []
-        let header = hasHeaderRow ? rows[0] : Array(repeating: "", count: columnCount)
-        lines.append("| " + header.map(escapeCell).joined(separator: " | ") + " |")
-        lines.append("|" + Array(repeating: " --- |", count: columnCount).joined())
-        for row in rows.dropFirst(hasHeaderRow ? 1 : 0) {
-            lines.append("| " + row.map(escapeCell).joined(separator: " | ") + " |")
-        }
-        return lines.joined(separator: "\n")
-    }
-
-    private func escapeCell(_ text: String) -> String {
-        text.replacingOccurrences(of: "|", with: "\\|").replacingOccurrences(of: "\n", with: " ")
+        rows.map { cells in
+            cells.map { $0.split { $0.isNewline || $0 == "\t" }.joined(separator: " ") }.joined(separator: "\t")
+        }.joined(separator: "\n")
     }
 
     func encoded() -> Data? {
@@ -80,19 +65,6 @@ nonisolated struct TextTableModel: Codable, Sendable, Equatable, Hashable {
     static func decode(_ data: Data?) -> TextTableModel? {
         guard let data, let table = try? JSONDecoder().decode(TextTableModel.self, from: data), table.version == currentVersion else { return nil }
         return table
-    }
-
-    /// From a Vision table: merged cells are placed at their start row/column; other covered slots stay empty.
-    init(visionTable table: VisionDocumentLayout.Table) {
-        let rowCount = table.rowCount
-        let columnCount = table.columnCount
-        var grid = Array(repeating: Array(repeating: "", count: max(columnCount, 0)), count: max(rowCount, 0))
-        for row in table.rows {
-            for cell in row where cell.rowStart < rowCount && cell.columnStart < columnCount {
-                grid[cell.rowStart][cell.columnStart] = cell.text
-            }
-        }
-        self.init(rows: grid, hasHeaderRow: rowCount > 1)
     }
 }
 
@@ -116,12 +88,9 @@ nonisolated enum InlineAttachments {
     static let tableTypeIdentifier = "co.jservices.multiscan.table"
     static let tableFileExtension = "multiscantable"
 
-    static var captureType: UTType { UTType(captureTypeIdentifier) ?? UTType(exportedAs: captureTypeIdentifier) }
-    static var tableType: UTType { UTType(tableTypeIdentifier) ?? UTType(exportedAs: tableTypeIdentifier) }
-
     // MARK: Creating attachments
 
-    /// A reference attachment for `capture`. `aspectRatio` seeds `bounds` so layout is right before the view provider loads.
+    /// A reference to the illustration with that `PageCapture.uuid`.
     static func makeCaptureAttachment(captureID: UUID) -> NSTextAttachment {
         let contents = Data(captureID.uuidString.utf8)
         let attachment = NSTextAttachment(data: contents, ofType: captureTypeIdentifier)
@@ -139,6 +108,29 @@ nonisolated enum InlineAttachments {
         wrapper.preferredFilename = "table-\(UUID().uuidString).\(tableFileExtension)"
         attachment.fileWrapper = wrapper
         return attachment
+    }
+
+    /// Writes `table` into the table attachment that is already in the text, for a cell that was edited in place. Replacing the attachment instead would take the view being typed into away with it.
+    ///
+    /// ⚠️ Undo snapshots of the text share the attachment. That works because every change made here is itself in the same undo history (`PageTextController.setCell`): by the time a snapshot is restored, the changes made since have been undone. Text that has to outlive the history needs `copyingTables(in:)`.
+    static func setTable(_ table: TextTableModel, of attachment: NSTextAttachment) {
+        guard let contents = table.encoded() else { return }
+        let wrapper = FileWrapper(regularFileWithContents: contents)
+        wrapper.preferredFilename = attachment.fileWrapper?.preferredFilename ?? "table-\(UUID().uuidString).\(tableFileExtension)"
+        attachment.contents = contents
+        attachment.fileType = tableTypeIdentifier
+        attachment.fileWrapper = wrapper
+    }
+
+    /// `text` with table attachments of its own, which `setTable` on the original doesn't reach.
+    static func copyingTables(in text: NSAttributedString) -> NSAttributedString {
+        let result = NSMutableAttributedString(attributedString: text)
+        enumerateAttachments(in: text) { attachment, range in
+            if case .table(let table) = kind(of: attachment), let copy = makeTableAttachment(table) {
+                result.addAttribute(.attachment, value: copy, range: range)
+            }
+        }
+        return NSAttributedString(attributedString: result)
     }
 
     /// An attributed string containing just the attachment, on `font` so line height around it is sane. Insert this into page text.
@@ -201,6 +193,48 @@ nonisolated enum InlineAttachments {
         return found
     }
 
+    /// The table attachment at `index`, if that is what stands there.
+    static func tableAttachment(at index: Int, in text: NSAttributedString) -> NSTextAttachment? {
+        guard index >= 0, index < text.length,
+              let attachment = text.attribute(.attachment, at: index, effectiveRange: nil) as? NSTextAttachment,
+              case .table = kind(of: attachment) else { return nil }
+        return attachment
+    }
+
+    // MARK: Editing references
+
+    /// Takes the reference to `captureID` out of `text`. When it is alone on its line, a line break next to it goes along (and spaces around it): the line the illustration stood on doesn't stay behind empty. The last line goes with both of its line breaks. A line with other text on it, a caption, stays a line.
+    static func removeReference(to captureID: UUID, from text: NSMutableAttributedString) {
+        guard let reference = range(ofCapture: captureID, in: text) else { return }
+        let plain = text.string as NSString
+        func isSpace(at index: Int) -> Bool { Unicode.Scalar(plain.character(at: index)).map(CharacterSet.whitespaces.contains) ?? false }
+        var removal = reference
+        while removal.location > 0, isSpace(at: removal.location - 1) {
+            removal.location -= 1
+            removal.length += 1
+        }
+        while removal.upperBound < plain.length, isSpace(at: removal.upperBound) { removal.length += 1 }
+
+        let hasLineBreakAfter = removal.upperBound < plain.length && plain.character(at: removal.upperBound) == 0x0A
+        let beginsLine = removal.location == 0 || plain.character(at: removal.location - 1) == 0x0A
+        guard beginsLine, hasLineBreakAfter || removal.upperBound == plain.length else { return text.deleteCharacters(in: reference) }
+        if hasLineBreakAfter { removal.length += 1 }
+        if !hasLineBreakAfter || removal.upperBound == plain.length, removal.location > 0, plain.character(at: removal.location - 1) == 0x0A {
+            removal.location -= 1
+            removal.length += 1
+        }
+        text.deleteCharacters(in: removal)
+    }
+
+    /// Adds a reference to `captureID` at the end of a page's stored text, on a line of its own.
+    static func appendReference(to captureID: UUID, in text: NSMutableAttributedString) {
+        let font = PageTextStyle.storageFont
+        if text.length > 0, !text.string.hasSuffix("\n") {
+            text.append(NSAttributedString(string: "\n", attributes: [.font: font]))
+        }
+        text.append(attributedString(for: makeCaptureAttachment(captureID: captureID), font: font))
+    }
+
     static func enumerateAttachments(in text: NSAttributedString, _ body: (NSTextAttachment, NSRange) -> Void) {
         guard text.length > 0 else { return }
         text.enumerateAttribute(.attachment, in: NSRange(location: 0, length: text.length), options: .longestEffectiveRangeNotRequired) { value, range, _ in
@@ -208,28 +242,34 @@ nonisolated enum InlineAttachments {
         }
     }
 
-    /// The plain text to store in `Page.plainText` / cache entries / Spotlight: captures vanish, tables become tab-separated text (so their cells are searchable). Cheap when there are no attachments.
-    static func searchablePlainText(of text: NSAttributedString) -> String {
-        guard RichTextArchiver.containsAttachments(text) else { return text.string }
-        return flattenedToText(text, captureLabel: { _ in "" }).string.strippingAttachmentCharacters()
-    }
-
-    /// Replaces every reference attachment in `text` with a plain-text rendering (`[Illustration]`, tab-separated table) — the fallback for destinations that can't show attachments (plain-text share, Spotlight, iOS RTF export of tables).
-    static func flattenedToText(_ text: NSAttributedString, captureLabel: (UUID) -> String) -> NSAttributedString {
-        let result = NSMutableAttributedString(attributedString: text)
-        var replacements: [(NSRange, String)] = []
-        enumerateAttachments(in: result) { attachment, range in
-            switch kind(of: attachment) {
-            case .capture(let id): replacements.append((range, captureLabel(id)))
-            case .table(let table): replacements.append((range, "\n" + table.tabSeparatedText + "\n"))
-            case .image, .unknown: replacements.append((range, ""))
-            }
+    /// `text` with its tables as tab-separated text, for other apps on iOS. Handed back as it is when it has none.
+    static func writingOutTables(in text: NSAttributedString) -> NSAttributedString {
+        var tables: [(range: NSRange, text: String)] = []
+        enumerateAttachments(in: text) { attachment, range in
+            if case .table(let table) = kind(of: attachment) { tables.append((range, "\n" + table.tabSeparatedText + "\n")) }
         }
-        // Back to front so earlier ranges stay valid.
-        for (range, replacement) in replacements.reversed() {
-            let attributes = result.attributes(at: range.location, effectiveRange: nil).filter { $0.key != .attachment }
-            result.replaceCharacters(in: range, with: NSAttributedString(string: replacement, attributes: attributes))
+        guard !tables.isEmpty else { return text }
+        let result = NSMutableAttributedString(attributedString: text)
+        for table in tables.reversed() {
+            var attributes = text.attributes(at: table.range.location, effectiveRange: nil)
+            attributes[.attachment] = nil
+            result.replaceCharacters(in: table.range, with: NSAttributedString(string: table.text, attributes: attributes))
         }
         return result
+    }
+
+    /// A page's words as plain text, for `Page.plainText` (and through it search and Spotlight) and for every word and character count: captures vanish, tables become tab-separated text (so their cells are searchable). Cheap when there are no attachments.
+    static func searchablePlainText(of text: NSAttributedString) -> String {
+        guard RichTextArchiver.containsAttachments(text) else { return text.string }
+        let result = NSMutableString(string: text.string)
+        var tables: [(range: NSRange, text: String)] = []
+        enumerateAttachments(in: text) { attachment, range in
+            if case .table(let table) = kind(of: attachment) { tables.append((range, "\n" + table.tabSeparatedText + "\n")) }
+        }
+        // Back to front so earlier ranges stay valid.
+        for table in tables.reversed() {
+            result.replaceCharacters(in: table.range, with: table.text)
+        }
+        return (result as String).strippingAttachmentCharacters()
     }
 }

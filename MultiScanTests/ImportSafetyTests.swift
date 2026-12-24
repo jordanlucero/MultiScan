@@ -7,6 +7,7 @@
 
 import Foundation
 import Testing
+import UniformTypeIdentifiers
 @testable import MultiScan
 
 @Suite("Import safety")
@@ -59,6 +60,54 @@ struct ImportSafetyTests {
         #expect(SharedImportInbox.uniqueFileName(for: "scan", among: ["scan"]) == "scan 2")
     }
 
+    @Test func filesThatShareANameStayInTheirOrder() {
+        // Twelve pictures handed over under one name, in page order. The import sorts by name.
+        var staged: [String] = []
+        for _ in 0..<12 {
+            staged.append(SharedImportInbox.uniqueFileName(for: "image.jpg", among: staged))
+        }
+        #expect(staged.shuffled().sorted { FileNameOrder.compare($0, $1) == .orderedAscending } == staged)
+
+        // Everything else as before.
+        let names = ["01 front.jpg", "page.jpg", "page.pdf", "page 2.jpg", "page 10.jpg", "Page 11.jpg"]
+        #expect(names.reversed().sorted { FileNameOrder.compare($0, $1) == .orderedAscending } == names)
+        #expect(FileNameOrder.compare("a.jpg", "a.jpg") == .orderedSame)
+    }
+
+    @Test func aPeriodInANameIsNotAnExtension() {
+        #expect(SharedImportInbox.title(forFileNamed: "Invoice v1.2") == "Invoice v1.2")
+        #expect(SharedImportInbox.title(forFileNamed: "3.5.2025") == "3.5.2025")
+        #expect(SharedImportInbox.title(forFileNamed: "Invoice v1.2.pdf") == "Invoice v1.2")
+        #expect(SharedImportInbox.title(forFileNamed: "A/B Test.HEIC") == "A/B Test")
+        #expect(SharedImportInbox.title(forFileNamed: "Lease") == "Lease")
+
+        #expect(SharedImportInbox.fileName("Invoice v1.2", ofType: .pdf) == "Invoice v1.2.pdf")
+        #expect(SharedImportInbox.fileName("Scan", ofType: .pdf) == "Scan.pdf")
+        #expect(SharedImportInbox.fileName("Scan.PDF", ofType: .pdf) == "Scan.PDF")
+        #expect(SharedImportInbox.fileName("photo.jpg", ofType: .jpeg) == "photo.jpg")
+        #expect(SharedImportInbox.fileName("Scan", ofType: nil) == "Scan")
+    }
+
+    // MARK: What the share sheet left out
+
+    @Test func whatCouldNotBeSharedIsSaidOnceTheAppHasTheRest() {
+        #expect(SharedImportCoordinator.failures(for: []).isEmpty)
+
+        let failures = SharedImportCoordinator.failures(for: [
+            .init(name: "Letter.docx"),
+            .init(name: "IMG_0004.heic", reason: "It is still in iCloud."),
+            .init(name: "Budget.xlsx"),
+        ])
+        // The kinds MultiScan can't read in one alert, worded as on Home; a file that failed in its own.
+        let notices = failures.map(ProjectImportPipeline.notice(for:))
+        let expected = ProjectImportPipeline.unsupportedFilesNotice(for: ["Letter.docx", "Budget.xlsx"])
+        #expect(notices.count == 2)
+        #expect(notices.first?.title == expected?.title)
+        #expect(notices.first?.message == expected?.message)
+        #expect(notices.last?.title.contains("IMG_0004.heic") == true)
+        #expect(notices.last?.message == "It is still in iCloud.")
+    }
+
     // MARK: A PDF that lost pages
 
     @Test func aPDFThatRenderedOnlyInPartIsReportedAsSuch() throws {
@@ -78,23 +127,32 @@ struct ImportSafetyTests {
         #expect(ProjectImportPipeline.notice(for: whole).title.contains("locked.pdf"))
         #expect(ProjectImportPipeline.notice(for: whole).title != "locked.pdf")
 
-        // A long list is cut short.
+        // A long list is cut short, and says by how much. Either way it is a sentence: several of these can follow one another.
+        #expect(failure.message.hasSuffix("4, 9."))
         let many = try #require(ProjectImportPipeline.skippedPagesFailure(fileName: "book.pdf", pages: Array(1...40)))
-        #expect(many.message.contains("…"))
+        #expect(many.message.hasSuffix("11, 12 and 28 more."))
         #expect(!many.message.contains("13"))
     }
 
     // MARK: Where an import's scans live
 
+    /// The scratch files in the temporary folder that hold `size` bytes. Other tests import at the same time and have files of their own there, so the tests below look only for theirs, by a size nothing else has.
+    private func scratchFiles(ofSize size: Int) -> Set<String> {
+        let manager = FileManager.default
+        let folder = manager.temporaryDirectory
+        return Set(((try? manager.contentsOfDirectory(atPath: folder.path)) ?? []).filter {
+            $0.hasPrefix("ImportScratch-") && (try? manager.attributesOfItem(atPath: folder.appending(path: $0).path))?[.size] as? Int == size
+        })
+    }
+
     @Test func scratchDataIsTheSameBytesAndOutlivesItsFile() throws {
-        let bytes = Data((0..<1_000_000).map { UInt8(truncatingIfNeeded: $0 &* 31) })
+        let bytes = Data((0..<1_000_031).map { UInt8(truncatingIfNeeded: $0 &* 31) })
 
         // Made in memory, moved out of it: identical, and nothing left in the temporary directory.
-        let before = Set((try? FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path)) ?? [])
+        let before = scratchFiles(ofSize: bytes.count)
         let spilled = ImportScratch.spilled(bytes)
         #expect(spilled == bytes)
-        let after = Set((try? FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path)) ?? [])
-        #expect(after.subtracting(before).filter { $0.hasPrefix("ImportScratch-") }.isEmpty)
+        #expect(scratchFiles(ofSize: bytes.count).subtracting(before).isEmpty)
 
         // Something small isn't worth a file and comes back as it is.
         let small = Data("tiny".utf8)
@@ -106,6 +164,46 @@ struct ImportSafetyTests {
         let read = try ImportScratch.contents(of: url)
         try FileManager.default.removeItem(at: url)
         #expect(read == bytes)
+    }
+
+    @Test func theCopyOfALockedFileIsDeletedAllTheSame() throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appending(path: "locked-\(UUID().uuidString)", directoryHint: .isDirectory)
+        let folder = directory.appending(path: "Scans", directoryHint: .isDirectory)
+        try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { ImportScratch.remove(directory) }
+
+        let bytes = Data((0..<1_000_013).map { UInt8(truncatingIfNeeded: $0 &* 13) })
+        let original = folder.appending(path: "locked.bin")
+        try bytes.write(to: original)
+        try manager.setAttributes([.immutable: true], ofItemAtPath: original.path)
+        // A link among the copies leads to a file that isn't ours to unlock.
+        try manager.createSymbolicLink(at: folder.appending(path: "link"), withDestinationURL: original)
+
+        let before = scratchFiles(ofSize: bytes.count)
+        #expect(try ImportScratch.contents(of: original) == bytes)
+        #expect(scratchFiles(ofSize: bytes.count).subtracting(before).isEmpty)
+
+        // The same for a folder with a locked file in it.
+        let copy = directory.appending(path: "Copy", directoryHint: .isDirectory)
+        try manager.copyItem(at: folder, to: copy)
+        ImportScratch.remove(copy)
+        #expect(!manager.fileExists(atPath: copy.path))
+        #expect(try manager.attributesOfItem(atPath: original.path)[.immutable] as? Bool == true)
+    }
+
+    @Test func onlyWhatAnImportLeftBehindIsCleared() throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appending(path: "leftovers-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? manager.removeItem(at: directory) }
+        for folder in ["DroppedImports/one", "DroppedImports/two", "intent-import-1", "Something else"] {
+            try manager.createDirectory(at: directory.appending(path: folder), withIntermediateDirectories: true)
+        }
+        try Data([1]).write(to: directory.appending(path: "ImportScratch-1"))
+        try Data([1]).write(to: directory.appending(path: "MultiScan Export 1"))
+
+        let found = ImportScratch.leftovers(in: directory)
+        #expect(Set(found.map(\.lastPathComponent)) == ["one", "two", "intent-import-1", "ImportScratch-1"])
     }
 
     @Test func aFileThatIsCutShortAfterwardsDoesNotReachTheImport() throws {

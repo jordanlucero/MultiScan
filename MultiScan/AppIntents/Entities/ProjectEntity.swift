@@ -85,9 +85,7 @@ struct ProjectEntity: IndexedEntity, SyncableEntity {
     }
 
     nonisolated var completionPercentage: Int {
-        let pageCount = _pageCount.wrappedValue
-        guard pageCount > 0 else { return 0 }
-        return Int(Double(_reviewedPageCount.wrappedValue) / Double(pageCount) * 100)
+        Document.percentReviewed(_reviewedPageCount.wrappedValue, of: _pageCount.wrappedValue)
     }
 
     nonisolated var displayRepresentation: DisplayRepresentation {
@@ -129,11 +127,11 @@ extension ProjectEntity: Transferable {
             let data = try await entity.exportedText().rtfDataOrThrow()
             // In an export folder, so it is swept up with the share sheet's files rather than staying in the container indefinitely.
             let url = try ExportFile.makeFolder()
-            let file = url.appendingPathComponent(entity.exportFileName).appendingPathExtension("rtf")
+            let file = url.appendingPathComponent(RichText.fileBaseName(for: entity._name.wrappedValue)).appendingPathExtension("rtf")
             try data.write(to: file)
             return SentTransferredFile(file)
         }
-        .suggestedFileName { "\($0.exportFileName).rtf" }
+        .suggestedFileName { "\(RichText.fileBaseName(for: $0._name.wrappedValue)).rtf" }
 
         DataRepresentation(exportedContentType: .rtf) { entity in
             try await entity.exportedText().rtfDataOrThrow()
@@ -144,14 +142,10 @@ extension ProjectEntity: Transferable {
         }
     }
 
-    private nonisolated var exportFileName: String {
-        let cleaned = _name.wrappedValue.replacingOccurrences(of: "/", with: "-").trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleaned.isEmpty ? "Project" : cleaned
-    }
-
-    /// Builds the combined text with the user's current export separators.
+    /// Builds the combined text with the user's current export separators, and a note in place of each illustration, whatever the settings say: neither RTF nor plain text can hold the picture, and both would leave it out without a trace.
     private nonisolated func exportedText() async throws -> ProjectTextExport {
-        let options = await ExportSettings.currentOptions
+        var options = await ExportSettings.currentOptions
+        options.includeCaptures = false
         return try await ProjectStore.shared.projectText(uuid: id, options: options)
     }
 }

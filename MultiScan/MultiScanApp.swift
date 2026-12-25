@@ -11,7 +11,7 @@ import AppIntents
 
 // MARK: - Focused Values
 
-/// Scene-scoped values the menu bar commands (`MultiScanCommands`) read from whichever review view has focus. `@Entry` synthesizes the key type and the `get`/`set` accessors — don't use `FocusedValueKey` conformances here.
+/// Scene-scoped values the menu bar commands (`MultiScanCommands`) read from whichever review view has focus. `@Entry` synthesizes the key type and the `get`/`set` accessors — don't use `FocusedValueKey` conformances here. (`focusSearch`, a closure, has one, in `MultiScanCommands.swift`.)
 ///
 /// A `FocusedValues` entry always defaults to `nil`, so every one of these must be declared with an `Optional` type and no initializer.
 extension FocusedValues {
@@ -125,6 +125,10 @@ struct MultiScanApp: App {
             }
         }
         .modelContainer(AppModelContainer.shared)
+        #if os(macOS)
+        // Without this a new window is 900 × 450, SwiftUI's own default: nothing in `ContentView` asks for a size. This is the whole window, title bar included, and fits a 14-inch MacBook Pro with the Dock showing. On a smaller screen macOS shrinks it to the space there is (measured on macOS 27.4), so it needs no check of the display. A window that is restored keeps the size it had.
+        .defaultSize(width: 1130, height: 846)
+        #endif
         .commands {
             MultiScanCommands()
         }

@@ -522,15 +522,23 @@ nonisolated enum VisionDocumentRecognizer {
     }
 
     /// The user's preferred languages that Vision can recognize, in preference order, followed by English.
+    ///
+    /// A language written in two scripts is two languages to Vision (zh-Hans and zh-Hant), so the script has to match as well; where Vision has the language only in the other script, that one is better than none. "zh-TW" doesn't name its script, `maximalIdentifier` always does.
     static func preferredRecognitionLanguages(supported: [Locale.Language], preferredIdentifiers: [String] = Locale.preferredLanguages) -> [Locale.Language] {
         var result: [Locale.Language] = []
-        func add(_ code: Locale.LanguageCode?) {
-            guard let code, let match = supported.first(where: { $0.languageCode == code }),
-                  !result.contains(where: { $0.languageCode == code }) else { return }
+        func script(of language: Locale.Language) -> Locale.Script? {
+            Locale.Language(identifier: language.maximalIdentifier).script
+        }
+        func add(_ language: Locale.Language) {
+            guard let code = language.languageCode else { return }
+            let candidates = supported.filter { $0.languageCode == code }
+            let wanted = script(of: language)
+            guard let match = candidates.first(where: { script(of: $0) == wanted }) ?? candidates.first,
+                  !result.contains(match) else { return }
             result.append(match)
         }
-        for identifier in preferredIdentifiers { add(Locale.Language(identifier: identifier).languageCode) }
-        add(.english)
+        for identifier in preferredIdentifiers { add(Locale.Language(identifier: identifier)) }
+        add(Locale.Language(identifier: "en"))
         return result
     }
 

@@ -112,6 +112,26 @@ struct ChapterSectionTests {
         #expect(outline(document) == "a b | One: c d e | Two: g f h")
     }
 
+    /// The menus ask whether a move can be made without making it. For every selection there can be, the answer is what the move would do.
+    @Test func canStepSaysWhatTheStepDoes() {
+        for chapterStarts in [[], [2], [2, 4], [0, 3]] {
+            let document = Fixtures.makeProject(texts: ["a", "b", "c", "d", "e", "f"], in: container.mainContext)
+            let pages = Fixtures.sortedPages(of: document)
+            for start in chapterStarts { pages[start].sectionTitle = "Chapter" }
+            let sections = ChapterSections.sections(for: pages)
+            // A page of another project, as one that was deleted while it was selected.
+            let stranger = Page(pageNumber: 1, text: "", imageData: nil).persistentModelID
+            for selection in 0..<(1 << pages.count) {
+                let ids = pages.indices.filter { selection & (1 << $0) != 0 }.map { pages[$0].persistentModelID }
+                for offset in [-1, 1] {
+                    let moves = ChapterSections.applyingStep(of: ids, by: offset, in: sections) != nil
+                    #expect(ChapterSections.canStep(ids, by: offset, in: sections) == moves, "\(chapterStarts) \(selection) \(offset)")
+                    #expect(ChapterSections.canStep(ids + [stranger], by: offset, in: sections) == moves)
+                }
+            }
+        }
+    }
+
     @Test func undoRestoresOrderAndMarks() {
         let (state, document, undo) = makeState()
         undo.beginUndoGrouping()

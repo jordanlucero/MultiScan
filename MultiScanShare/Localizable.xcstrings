@@ -11,6 +11,26 @@
         }
       }
     },
+    "Close" : {
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Cerrar"
+          }
+        }
+      }
+    },
+    "Done" : {
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Hecho"
+          }
+        }
+      }
+    },
     "File" : {
       "comment" : "Stands for the name of a shared file that has none",
       "localizations" : {

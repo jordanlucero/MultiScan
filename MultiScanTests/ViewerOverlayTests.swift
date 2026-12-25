@@ -665,5 +665,51 @@ struct ViewerOverlayTests {
         stage.viewport.reveal(far, animated: false)
         #expect(stage.viewport.pictureFrame == fitted)
     }
+
+    /// The keys are given to the scroll view itself. Whether Tab gets there depends on the system's Keyboard Navigation setting.
+    @Test func aZoomedPictureIsMovedWithTheKeyboard() throws {
+        let stage = try Stage()
+        defer { stage.close() }
+        // Fitted, there is nothing to move, and nothing takes the keyboard.
+        #expect(!stage.scrollView.acceptsFirstResponder)
+
+        // 3200 × 1600 in a viewer of 800 × 600, from the page's upper left corner.
+        stage.scrollView.magnification = stage.scrollView.magnification * 4
+        stage.scrollView.layoutSubtreeIfNeeded()
+        stage.viewport.reveal(CGRect(x: 0, y: 0, width: 0.05, height: 0.05), animated: false)
+        // What a click goes by: it leaves the keyboard with the text.
+        #expect(!stage.scrollView.needsPanelToBecomeKey)
+
+        func press(_ key: NSEvent.SpecialKey) throws {
+            let characters = String(key.unicodeScalar)
+            stage.scrollView.keyDown(with: try #require(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [.function], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: stage.window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: 0
+            )))
+        }
+        var frame: CGRect { stage.viewport.pictureFrame }
+
+        try press(.home)
+        #expect(abs(frame.minY) < 1, "\(frame)")
+        try press(.downArrow)
+        #expect(frame.minY < -10 && frame.minY > -200, "\(frame)")
+        try press(.upArrow)
+        #expect(abs(frame.minY) < 1, "\(frame)")
+        // Most of what was in view, and not all of it.
+        try press(.pageDown)
+        #expect(frame.minY < -400 && frame.minY > -600, "\(frame)")
+        try press(.end)
+        #expect(abs(frame.maxY - 600) < 1, "\(frame)")
+
+        let left = frame.minX
+        try press(.rightArrow)
+        #expect(frame.minX < left - 10, "\(frame)")
+        // An assistive technology's page to the side.
+        let before = frame.minX
+        stage.scrollView.scrollByPage(toward: .trailing)
+        #expect(frame.minX < before - 500 && frame.minX > before - 800, "\(frame)")
+        stage.scrollView.scrollByPage(toward: .leading)
+        #expect(abs(frame.minX - before) < 1, "\(frame)")
+    }
 }
 #endif

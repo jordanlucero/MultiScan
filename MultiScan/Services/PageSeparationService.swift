@@ -32,7 +32,7 @@ import CoreGraphics
 nonisolated struct SeparationCandidate: Sendable, Identifiable {
     let pageID: PersistentIdentifier
     let pageNumber: Int
-    /// The two regions, first (left) page first — normalized, upper-left origin, in the image **as displayed** (after the page's rotation).
+    /// The two regions, in the order the pages are read (the right one first in a book read from right to left, see `PageSplitter`) — normalized, upper-left origin, in the image **as displayed** (after the page's rotation).
     let first: NormalizedBox
     let second: NormalizedBox
     /// The page's text was edited, or the page was marked reviewed: separating replaces that work.
@@ -100,18 +100,26 @@ enum PageSeparationService {
         guard page.existsInStore, canSeparate(page) else { return nil }
         let rotation = page.rotation
 
+        /// Nothing may be read off the page after a wait before this was asked: it can have been deleted (here, or by another device), separated by hand, or turned.
+        func isAsItWas() -> Bool { page.existsInStore && canSeparate(page) && page.rotation == rotation }
+
+        var stored: PageSplitter.Decision?
+        if let layoutData = page.visionLayoutData {
+            // The wait is needed as much as the work done during it: without one, a project whose layouts are all stored was looked through in a single turn of the main actor, with neither progress nor Cancel.
+            stored = await decide(layoutData: layoutData, rotation: rotation)
+            guard isAsItWas() else { return nil }
+        }
+
         let decision: PageSplitter.Decision
-        if let layout = page.visionLayout, (layout.recognizedAtRotation ?? 0) == rotation {
-            // The stored layout describes the image the way it is displayed: no need to read it again.
-            decision = PageSplitter.decide(layout: layout)
+        if let stored {
+            decision = stored
         } else {
             guard let source = await page.loadImageSource() else {
                 guard page.existsInStore else { return nil }
                 throw PageSeparationError.imageUnavailable
             }
             decision = try await decide(source: source, rotation: rotation)
-            // Deleted (here, or by another device), separated by hand, or turned, while it was being read.
-            guard page.existsInStore, canSeparate(page), page.rotation == rotation else { return nil }
+            guard isAsItWas() else { return nil }
         }
 
         guard case .split(let first, let second, _) = decision else { return nil }
@@ -124,16 +132,25 @@ enum PageSeparationService {
         )
     }
 
-    /// A plain left/right split down the middle, for when the user knows a scan is a spread but the text geometry doesn't show a gutter (a page of illustrations, text running into the fold).
+    /// A plain split down the middle, for when the user knows a scan is a spread but the text geometry doesn't show a gutter (a page of illustrations, text running into the fold).
     static func middleSplit(for page: Page) -> SeparationCandidate? {
         guard canSeparate(page) else { return nil }
+        let left = NormalizedBox(x: 0, y: 0, width: 0.5, height: 1), right = NormalizedBox(x: 0.5, y: 0, width: 0.5, height: 1)
+        let startsOnTheRight = PageSplitter.readsRightToLeft([page.plainText])
         return SeparationCandidate(
             pageID: page.persistentModelID,
             pageNumber: page.pageNumber,
-            first: NormalizedBox(x: 0, y: 0, width: 0.5, height: 1),
-            second: NormalizedBox(x: 0.5, y: 0, width: 0.5, height: 1),
+            first: startsOnTheRight ? right : left,
+            second: startsOnTheRight ? left : right,
             wasEditedOrReviewed: page.hasBeenEditedOrReviewed
         )
+    }
+
+    /// What the layout stored with a page says; `nil` when it doesn't describe the image the way it is displayed (or can't be read), and the image has to be.
+    @concurrent
+    private nonisolated static func decide(layoutData: Data, rotation: Int) async -> PageSplitter.Decision? {
+        guard let layout = VisionDocumentLayout.decode(layoutData), (layout.recognizedAtRotation ?? 0) == rotation else { return nil }
+        return PageSplitter.decide(layout: layout)
     }
 
     @concurrent
@@ -211,6 +228,7 @@ enum PageSeparationService {
         document.sharedScans?.append(scan)
         page.imageData = nil
 
+        let pageNumbers = PageNumberKeeper(document)
         // Make room right after the page, then create its facing page.
         let firstNumber = page.pageNumber
         for other in document.unwrappedPages where other.pageNumber > firstNumber {
@@ -222,6 +240,7 @@ enum PageSeparationService {
         document.totalPages += 1
 
         divide(page, with: second, displayRegions: halves.map(\.displayRegion))
+        pageNumbers?.settle(except: [page, second])
 
         for (index, target) in [page, second].enumerated() {
             let half = halves[index]
@@ -379,6 +398,24 @@ enum PageSeparationService {
         }
 
         // What the removed pages carried moves to the survivor where it has room: a chapter mark, a printed-numbering anchor.
+        // The page shows both halves' numbers again, those included that their neighbors gave them.
+        if document.usesDetectedPageNumbers, survivor.printedNumberOrigin != .unnumbered {
+            let labels = document.pageLabels()
+            if survivor.printedNumberOrigin == .isNot {
+                survivor.printedNumber = nil
+                survivor.printedNumberOrigin = .detected
+            }
+            let numbers = halves.compactMap { labels[$0.pageNumber].printedLabel.flatMap { PrintedNumber($0) } }
+            if let first = numbers.first, let last = numbers.last {
+                let isPair = first.series == last.series && last.first == first.first + 1
+                if halves.contains(where: { $0.printedNumberOrigin == .byHand }) {
+                    survivor.printedNumberOrigin = .byHand
+                } else {
+                    survivor.printedNumberOrigin = halves.contains { $0.printedNumberOrigin == .detected && !$0.isNumberWorkedOut } ? .detected : .settled
+                }
+                survivor.printedNumber = (isPair ? PrintedNumber(series: first.series, first: first.first, last: last.first) : first).label
+            }
+        }
         for other in others {
             if survivor.chapterMark == nil { survivor.chapterMark = other.chapterMark }
             // Moved or dropped, never both: `deletePage` hands a mark still on the page it removes to the page after it, which gave the rejoined page and its successor the same chapter.

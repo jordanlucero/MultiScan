@@ -11,7 +11,6 @@
 
 import Foundation
 import Observation
-import SwiftUI
 import notify
 
 @Observable
@@ -21,7 +20,7 @@ final class SharedImportCoordinator {
     /// A shared batch's files are being read, before its project card exists. (Home's placeholder card for it comes from the pipeline's queue, where the batch waits its turn.)
     private(set) var isPreparing = false
 
-    /// Message of the most recent failed import; cleared by the alert that shows it.
+    /// What to say about batches the last run of the app never finished (`start`); cleared by the alert that shows it. An import that fails while the app runs is told about like Home's own, among `ProjectImportPipeline.notices`: this holds one message, and a second failure would replace one nobody has read yet.
     var errorMessage: String?
 
     /// The batches handed to the pipeline that haven't finished, by `Batch.id`. A batch stays in the inbox — unclaimed, so a quit loses nothing — until its turn in the import queue comes, and every pass in between finds it there again.
@@ -106,7 +105,6 @@ final class SharedImportCoordinator {
 
     private func importBatch(_ pending: SharedImportInbox.Batch, engine: EngineChoice) async {
         let pipeline = ProjectImportPipeline.shared
-        var pageCount = 0
 
         do {
             // The batch is claimed and read when the project's turn in the import queue comes, not before. Claimed and read up front, a batch that then waited behind a long import was already gone from the inbox, had no project yet and no journal entry — quitting the app in that time lost what was shared without a word. Waiting, it is simply still in the inbox at the next launch (and is asked about again then: an answer isn't kept across a quit).
@@ -119,17 +117,12 @@ final class SharedImportCoordinator {
                 self.isPreparing = true
                 defer { self.isPreparing = false }
                 // One file that can't be read doesn't cost the rest of what was shared: it is left out and said so, as on Home.
-                let prepared = try await pipeline.prepare(urls: batch.fileURLs, toleratingFailures: true) { estimatedPageCount in
-                    if estimatedPageCount > 0 {
-                        AccessibilityNotification.Announcement(String(localized: "Processing \(estimatedPageCount) pages. This will take a few moments.")).post()
-                    }
-                }
+                let prepared = try await pipeline.prepare(urls: batch.fileURLs, toleratingFailures: true, onEstimate: ProjectImportPipeline.announceEstimate)
                 let failures = Self.failures(for: batch.omissions) + prepared.failures
                 pipeline.report(failures)
                 // Nothing usable, and the reason has been given above.
                 if prepared.images.isEmpty, !failures.isEmpty { return nil }
 
-                pageCount = prepared.images.count
                 let chosenName = batch.name ?? prepared.suggestedName
                 return ProjectImportPipeline.QueuedInput(
                     name: chosenName ?? ProjectImportPipeline.defaultProjectName(),
@@ -137,13 +130,17 @@ final class SharedImportCoordinator {
                     allowsAutomaticTitle: chosenName == nil
                 )
             }
-            if pageCount > 0 {
-                AccessibilityNotification.Announcement(String(localized: "Scan complete. \(pageCount) pages ready for review.")).post()
-            }
         } catch is CancellationError {
             // The project was deleted while it was being read: that is the user stopping the import, not a failure to report.
+        } catch ProjectImportPipeline.ImportError.notSaved(let project, let reason) {
+            // The items were imported: the alert is about the project.
+            pipeline.report(ProjectImportPipeline.ImportError.notSaved(project: project, reason: reason))
         } catch {
-            errorMessage = error.localizedDescription
+            if let name = pending.name {
+                pipeline.report([ProjectImportPipeline.ImportFailure(fileName: name, message: error.localizedDescription)])
+            } else {
+                pipeline.report(error)
+            }
         }
     }
 }

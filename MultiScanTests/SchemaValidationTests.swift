@@ -31,6 +31,29 @@ struct SchemaValidationTests {
         #expect(SchemaValidationService.validateDocument(document).isEmpty)
     }
 
+    /// Without this every later export of the project read all its pages one by one.
+    @Test func theExportCacheIsStillGoodAfterPagesWereRenumbered() throws {
+        let document = Fixtures.makeProject(texts: ["A", "B", "C"], in: container.mainContext)
+        Fixtures.sortedPages(of: document)[1].pageNumber = 5
+        Fixtures.sortedPages(of: document)[1].pageNumber = 4 // A, C, B as 1, 4, 5
+        TextExportCacheService.rebuildCache(for: document)
+
+        _ = SchemaValidationService.attemptSelfHeal(issues: SchemaValidationService.validateDocument(document), context: container.mainContext)
+        #expect(Fixtures.sortedPages(of: document).map(\.pageNumber) == [1, 2, 3])
+        let cache = try #require(TextExportCacheService.loadFreshCache(from: document))
+        #expect(cache.pages.map(\.plainText) == Fixtures.sortedPages(of: document).map(\.plainText))
+    }
+
+    /// Their entries can't be told apart, so the cache must not be taken for current.
+    @Test func theExportCacheIsNotUsedAfterTwoPagesHadOneNumber() {
+        let document = Fixtures.makeProject(texts: ["A", "B", "C"], in: container.mainContext)
+        Fixtures.sortedPages(of: document)[2].pageNumber = 2
+        TextExportCacheService.rebuildCache(for: document)
+        _ = SchemaValidationService.attemptSelfHeal(issues: SchemaValidationService.validateDocument(document), context: container.mainContext)
+        #expect(Fixtures.sortedPages(of: document).map(\.pageNumber) == [1, 2, 3])
+        #expect(TextExportCacheService.loadFreshCache(from: document) == nil)
+    }
+
     @Test func newerSchemaVersionIsCriticalAndNotHealed() {
         let issue = IntegrityIssue.newerSchemaVersion(stored: 99, current: SchemaVersioning.currentVersion)
         #expect(issue.isCritical)

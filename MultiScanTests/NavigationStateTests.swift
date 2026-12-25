@@ -52,6 +52,83 @@ struct NavigationStateTests {
         #expect(state.donePageCount == 0)
     }
 
+    // MARK: Going on after a page is marked reviewed
+
+    @Test func markingReviewedStaysOnThePageByDefault() {
+        let (state, _) = makeState(["A", "B"])
+        state.toggleReviewed(state.actionPages)
+        #expect(state.currentPageNumber == 1)
+    }
+
+    @Test func markingReviewedGoesToTheNextPageInOrder() {
+        let (state, document) = makeState(["A", "B", "C"])
+        state.navigationSettings.advancesAfterReview = true
+        let pages = Fixtures.sortedPages(of: document)
+
+        state.toggleReviewed(state.actionPages)
+        #expect(pages.map(\.isDone) == [true, false, false])
+        #expect(state.currentPageNumber == 2)
+
+        // Taking the mark off stays.
+        state.goToPage(pageNumber: 1)
+        state.toggleReviewed(state.actionPages)
+        #expect(!pages[0].isDone)
+        #expect(state.currentPageNumber == 1)
+
+        // So does marking the last page.
+        state.goToPage(pageNumber: 3)
+        state.toggleReviewed(state.actionPages)
+        #expect(pages[2].isDone)
+        #expect(state.currentPageNumber == 3)
+    }
+
+    @Test func markingReviewedInShuffledOrderVisitsEveryPageOnce() {
+        let (state, document) = makeState(["A", "B", "C", "D", "E"])
+        state.navigationSettings.advancesAfterReview = true
+        state.toggleRandomization()
+
+        var visited: [Int?] = []
+        for _ in 1...5 {
+            visited.append(state.currentPageNumber)
+            state.toggleReviewed(state.actionPages)
+        }
+        #expect(Set(visited) == [1, 2, 3, 4, 5])
+        #expect(document.unwrappedPages.allSatisfy { $0.isDone })
+        // Nothing left to go to: the last one stays, and Previous leads back.
+        #expect(state.currentPageNumber == visited.last)
+        state.previousPage()
+        #expect(state.currentPageNumber == visited[3])
+    }
+
+    /// The page just marked no longer matches the filter it was found by.
+    @Test func markingReviewedFollowsTheFilter() {
+        let (state, document) = makeState(["A", "B", "C"])
+        state.navigationSettings.advancesAfterReview = true
+        Fixtures.sortedPages(of: document)[1].isDone = true
+        state.activeStatusFilter = .notDone
+
+        state.toggleReviewed(state.actionPages)
+        #expect(state.currentPageNumber == 3)
+    }
+
+    @Test func markingOtherOrSeveralPagesReviewedStaysOnThePage() {
+        let (state, document) = makeState(["A", "B", "C", "D"])
+        state.navigationSettings.advancesAfterReview = true
+        let pages = Fixtures.sortedPages(of: document)
+
+        state.toggleReviewed([pages[3]])
+        #expect(state.currentPageNumber == 1)
+        state.toggleReviewed([pages[0], pages[1]])
+        #expect(pages.map(\.isDone) == [true, true, false, true])
+        #expect(state.currentPageNumber == 1)
+
+        state.goToPage(pageNumber: 3)
+        state.selection.begin()
+        state.toggleReviewed([pages[2]])
+        #expect(pages[2].isDone)
+        #expect(state.currentPageNumber == 3)
+    }
+
     @Test func filteredSequentialNavigationSkipsNonMatchingPages() {
         let (state, document) = makeState(["A", "B", "C", "D", "E"])
         let pages = Fixtures.sortedPages(of: document)

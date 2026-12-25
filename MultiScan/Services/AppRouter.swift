@@ -139,7 +139,7 @@ final class AppRouter {
 
     // MARK: Dialogs that belong to the app
 
-    /// The window that shows what the app has to ask or say and that no window asked for: "which model?", the warning about other devices, a shared file that couldn't be imported. All windows know of these, and each used to show them.
+    /// The window that shows what the app has to ask or say and that no window asked for: "which model?", the warning about other devices, shared items whose import was cut off when the app last closed. All windows know of these, and each used to show them.
     ///
     /// It is the window the user is in. While a dialog is up it stays where it is, also when the user goes to another window, unless its own window is no longer on screen.
     private(set) var dialogWindow: UUID?
@@ -157,6 +157,12 @@ final class AppRouter {
     /// `true` without a window: a view that isn't in one of the app's windows (a preview, a test) answers for itself.
     func showsDialogs(in window: UUID?) -> Bool {
         window == nil || window == dialogWindow
+    }
+
+    /// Whether Home in `window` may take the next import notice: in the window the user is in, or in any other while that one shows a project. (Not `showsDialogs`: a project's window shows no notices, and a Home beside it would then never show one.)
+    func showsNotices(in window: UUID?) -> Bool {
+        guard let window, let dialogWindow, window != dialogWindow else { return true }
+        return shownProjects[dialogWindow] != nil
     }
 
     /// Chooses `dialogWindow` anew where it may change. Called when windows come and go, and when a dialog has been answered: the user may have gone to another window while it was up.

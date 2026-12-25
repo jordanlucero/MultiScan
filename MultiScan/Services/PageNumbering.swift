@@ -4,6 +4,8 @@
 //
 //  Printed (physical) page numbers, as opposed to MultiScan's own 1…N project page numbers.
 //
+//  **A project gets them in one of two ways** (`Document.usesDetectedPageNumbers`): from the numbers that were detected on its pages, one by one — see PageNumberDetector.swift — or from the ranges described here. What a page is called on screen, and the quick edits, are the same for both.
+//
 //  A scanned book rarely starts counting at its first scanned page: front matter is numbered in Roman numerals (or not at all), a partial scan might begin at printed page 41, and an appendix may restart at 1. The model is a **plan of ranges**: each range says "from this page onward, print in style X starting at value V" and applies until the next range starts. Most books need two ranges — Roman front matter from the first page, Arabic from the first body page — and the settings sheet shows exactly that; additional ranges live behind a disclosure so the common case stays simple.
 //
 //  ## Two forms of the same plan
@@ -25,6 +27,8 @@
 //
 //  ## Quick edits
 //  `PageNumbering.startNumbering(at:…)`, `setPrintedLabel(_:for:…)`, and `setUnnumbered(_:page:…)` back the page-number submenu of the page context menu: "this page is printed 1", "this page is printed 41", "this page has no number" — without opening the numbering sheet.
+//
+//  Where numbers are detected, the last two are about that page alone. Its number counts as read there, so that the pages without one beside it are worked out from it, and the numbers found on other pages stay. There is no `startNumbering` then: counting on from a page is what ranges are for, and the menu leaves it out.
 //
 //  Labels show up in the thumbnail sidebar, the page grid, the Digest, context-menu headers, and in draft-capture reminders ("revisit printed page 7"), where the physical number is the one the user actually needs.
 //
@@ -344,7 +348,7 @@ nonisolated enum PageDisplayLabel: Equatable, Sendable {
     var short: String {
         switch self {
         case .plain, .printed:
-            String(localized: "Page \(bare)", comment: "What a page is called, under its thumbnail and elsewhere: its number in the project, or the number printed on the physical page, e.g. Page 7, Page vii")
+            Self.shortName.name(bare)
         case .unnumbered:
             importOrder
         }
@@ -360,15 +364,96 @@ nonisolated enum PageDisplayLabel: Equatable, Sendable {
         }
     }
 
+    /// Each number of a scan of facing pages as if the page had only that one; empty for any other page.
+    private var numbersOfSpread: [PageDisplayLabel] {
+        guard case .printed(let label, let number, let total) = self, label.contains(PrintedNumber.spreadSeparator),
+              let printed = PrintedNumber(label), printed.isSpread else { return [] }
+        return printed.parts.map { .printed($0, number: number, total: total) }
+    }
+
     /// The page's place in the project, always: "Import Page 7 of 180".
     var importOrder: String {
-        String(localized: "Import Page \(Self.numeral(number)) of \(Self.numeral(total))", comment: "A page's position in the project, as opposed to the number printed on it")
+        Self.importName.name(Self.numeral(number), Self.numeral(total))
+    }
+
+    // MARK: The words around the number
+
+    // The lists, the rotors and the search make the names of all pages at once. Looking the words up in the string catalog took longer than anything else about them, so it is done once. The app is started again when its language changes.
+    private static let shortName = NameFormat { number, _ in
+        String(localized: "Page \(number)", comment: "What a page is called, under its thumbnail and elsewhere: its number in the project, or the number printed on the physical page, e.g. Page 7, Page vii")
+    }
+    private static let importName = NameFormat { number, total in
+        String(localized: "Import Page \(number) of \(total)", comment: "A page's position in the project, as opposed to the number printed on it")
+    }
+
+    /// A localized name with its numbers left open.
+    private struct NameFormat: Sendable {
+        private enum Piece: Sendable { case text(String), number, total }
+        private let pieces: [Piece]
+
+        /// `localized` is asked once, with a private character in place of each number, and what it answers is cut at those. (A language may have the two the other way round.)
+        init(_ localized: (_ number: String, _ total: String) -> String) {
+            let number: Character = "\u{E000}", total: Character = "\u{E001}"
+            var pieces: [Piece] = []
+            var text = ""
+            for character in localized(String(number), String(total)) {
+                guard character == number || character == total else {
+                    text.append(character)
+                    continue
+                }
+                if !text.isEmpty { pieces.append(.text(text)) }
+                text = ""
+                pieces.append(character == number ? .number : .total)
+            }
+            if !text.isEmpty { pieces.append(.text(text)) }
+            self.pieces = pieces
+        }
+
+        func name(_ number: String, _ total: String = "") -> String {
+            var name = ""
+            for piece in pieces {
+                switch piece {
+                case .text(let text): name += text
+                case .number: name += number
+                case .total: name += total
+                }
+            }
+            return name
+        }
+
+        /// What stands in front of the number, and after it.
+        var surroundings: (before: String, after: String) {
+            let parts = name("\u{E000}").split(separator: "\u{E000}", maxSplits: 1, omittingEmptySubsequences: false)
+            return (String(parts[0]), parts.count > 1 ? String(parts[1]) : "")
+        }
+    }
+
+    /// "Page ", in the app's language.
+    static let wordBeforeNumber = shortName.surroundings.before
+
+    private static let lowercasedSurroundings = (before: shortName.surroundings.before.lowercased(), after: shortName.surroundings.after.lowercased())
+
+    /// Whether `query` (already lowercased) can be what any page is called, or a part of it that `matches(lowercasedQuery:)` accepts. For nearly every word someone searches for it can't, and then the names of the pages needn't be worked out at all.
+    ///
+    /// Without a digit a query has to be a whole printed number, and of those only Roman numerals have none ("xii", "xii–xiii", and "page xii"). What looks like one ("mild") goes on to be compared.
+    static func canBeSearched(byLowercasedQuery query: String) -> Bool {
+        if query.contains(where: \.isNumber) { return true }
+        var name = Substring(query)
+        let (before, after) = lowercasedSurroundings
+        if name.hasPrefix(before) { name = name.dropFirst(before.count) }
+        if name.hasSuffix(after) { name = name.dropLast(after.count) }
+        return !name.isEmpty && PrintedNumber.normalized(String(name)).allSatisfy { "ivxlcdm-".contains($0) }
     }
 
     /// Whether a search for `query` (already lowercased) is a search for this page by what it is called.
     ///
     /// Only what the lists show counts: in a project with printed numbering "page 12" is the page printed 12, not the twelfth one. A query with a digit in it may be the beginning of a number (1 finds 1, 10 and 21); one without has to be the whole name ("vii", "page vii"), because the letters of "Page" are in every page's label — a search for "age" used to list the whole project.
+    ///
+    /// A scan of facing pages ("42–43") is found by either of its numbers, and with a hyphen, which is what a keyboard has.
     func matches(lowercasedQuery query: String) -> Bool {
+        let parts = numbersOfSpread
+        if parts.contains(where: { $0.matches(lowercasedQuery: query) }) { return true }
+        let query = parts.isEmpty ? query : PrintedNumber.normalized(query).replacing("-", with: String(PrintedNumber.spreadSeparator))
         guard query.contains(where: \.isNumber) else {
             return printedLabel != nil && (query == bare.lowercased() || query == short.lowercased())
         }
@@ -404,31 +489,40 @@ nonisolated extension PageLabels {
     /// - Parameter pageNumbers: project page numbers, in any order.
     func rangeDescription(ofPages pageNumbers: [Int], maximumRuns: Int = 4) -> String {
         /// What keeps two neighboring pages in one run: the same kind of name…
-        enum Kind: Equatable { case plain, printedDigits, printedRoman, unnumbered }
-        struct Run { var kind: Kind; var first: Int; var last: Int; var lastValue: Int? }
+        enum Kind: Equatable { case plain, printed(PrintedNumber.Series?), unnumbered }
+        /// `firstName` and `lastName` are what the range is written with. A scan of facing pages has two numbers: "42–43" and "44–45" are "42–45".
+        struct Run { var kind: Kind; var first: Int; var last: Int; var firstName: String; var lastName: String; var lastValue: Int? }
 
         /// …and a number that is one more than the last page's.
-        func place(of number: Int) -> (kind: Kind, value: Int?) {
-            switch self[number] {
-            case .plain: (.plain, number)
-            case .printed(let label, _, _): Int(label).map { (.printedDigits, $0) } ?? (.printedRoman, PageNumbering.value(ofRomanNumeral: label))
-            case .unnumbered: (.unnumbered, number)
+        func run(of number: Int) -> (run: Run, firstValue: Int?) {
+            let label = self[number]
+            func run(_ kind: Kind, _ value: Int?) -> Run { Run(kind: kind, first: number, last: number, firstName: label.bare, lastName: label.bare, lastValue: value) }
+            switch label {
+            case .plain: return (run(.plain, number), number)
+            case .unnumbered: return (run(.unnumbered, number), number)
+            case .printed(let text, _, _):
+                guard let printed = PrintedNumber(text) else { return (run(.printed(nil), nil), nil) }
+                var run = run(.printed(printed.series), printed.last)
+                run.firstName = printed.parts.first ?? text
+                run.lastName = printed.parts.last ?? text
+                return (run, printed.first)
             }
         }
 
         var runs: [Run] = []
         for number in Set(pageNumbers).sorted() {
-            let (kind, value) = place(of: number)
-            if let last = runs.last, last.kind == kind, last.last == number - 1, let value, last.lastValue == value - 1 {
+            let (page, value) = run(of: number)
+            if let last = runs.last, last.kind == page.kind, last.last == number - 1, let value, last.lastValue == value - 1 {
                 runs[runs.count - 1].last = number
-                runs[runs.count - 1].lastValue = value
+                runs[runs.count - 1].lastName = page.lastName
+                runs[runs.count - 1].lastValue = page.lastValue
             } else {
-                runs.append(Run(kind: kind, first: number, last: number, lastValue: value))
+                runs.append(page)
             }
         }
 
         func text(of run: Run) -> String {
-            let range = run.first == run.last ? self[run.first].bare : "\(self[run.first].bare)–\(self[run.last].bare)"
+            let range = run.first == run.last ? self[run.first].bare : "\(run.firstName)–\(run.lastName)"
             return run.kind == .unnumbered
                 ? String(localized: "import \(range)", comment: "Names pages by their place in the import rather than a printed number, inside a list of pages: “pages vii–ix and import 12”")
                 : range
@@ -442,6 +536,27 @@ nonisolated extension PageLabels {
             parts.append(String(localized: "\(remaining) more", comment: "Closes a list of page numbers that is too long to give in full: “pages 1, 3, 5, and 37 more”"))
         }
         return parts.formatted(.list(type: .and))
+    }
+}
+
+nonisolated extension PageLabels {
+    /// A few pages that show how the numbers run, for a preview: the first and the last, and those where the numbering changes its kind, begins, or leaves off.
+    func turningPoints(maximum: Int = 10) -> [Int] {
+        guard total > 1 else { return total == 1 ? [1] : [] }
+        func number(_ page: Int) -> PrintedNumber? { printed[page].flatMap { PrintedNumber($0) } }
+        var points = [1]
+        var previous = number(1)
+        for page in 2...total {
+            let next = number(page)
+            let goesOn = if let previous, let next { previous.series == next.series && next.first == previous.last + 1 } else { previous == nil && next == nil }
+            if !goesOn {
+                if points.last != page - 1 { points.append(page - 1) }
+                points.append(page)
+            }
+            previous = next
+        }
+        points = Array(points.prefix(maximum - 1))
+        return points.last == total ? points : points + [total]
     }
 }
 
@@ -460,10 +575,47 @@ nonisolated enum PageNumbering {
     /// Example — plan `ResolvedPrintedNumbering.simple(startPage: 9, startValue: 1, frontMatter: .roman)`:
     /// page 1 → "i", page 8 → "viii", page 9 → "1", page 20 → "12".
     static func printedLabel(forProjectPage projectPage: Int, in document: Document) -> String? {
-        resolvedPlan(for: document)?.label(forProjectPage: projectPage)
+        if document.usesDetectedPageNumbers { return document.pageLabels().printed[projectPage] }
+        return resolvedPlan(for: document)?.label(forProjectPage: projectPage)
     }
 
-    /// The document's plan placed against its current page order, or `nil` when printed numbering is off.
+    /// What the pages of a project that goes by detected numbers are called, by project page number: the numbers on the pages, and those that they give to the pages between them (PrintedNumber.swift). Pages without one are absent.
+    /// - Parameters:
+    ///   - pages: in page order.
+    ///   - changes: numbers that aren't on the pages yet, by `Page.uuid`: what the Page Numbering sheet shows before it saves.
+    static func detectedLabels(of pages: [Page], with changes: [UUID: String] = [:]) -> [Int: String] {
+        var marks: [PrintedNumber.Mark] = []
+        marks.reserveCapacity(pages.count)
+        /// The place in the project of each of `marks`.
+        var places: [Int] = []
+        places.reserveCapacity(pages.count)
+        for page in pages {
+            // Each property is read once, and the identity only when it is needed: reading a model's property is slow, and this runs for every page turned.
+            let place = page.pageNumber
+            // Pages that haven't arrived from iCloud yet are pages without a number, not pages that aren't there: 100 and 103 with two of them in between is no reason to doubt either.
+            if let last = places.last, place - last > 1, place - last < 5000 {
+                for missing in (last + 1)..<place {
+                    marks.append(.unknown)
+                    places.append(missing)
+                }
+            }
+            places.append(place)
+            let change = changes.isEmpty ? nil : page.uuid.flatMap { changes[$0] }
+            let number = (change ?? page.printedNumber).flatMap { PrintedNumber($0) }
+            switch page.printedNumberOrigin {
+            case .unnumbered: marks.append(.uncounted)
+            case .isNot where change == nil: marks.append(.isNot(number))
+            case .detected, .byHand, .settled, .isNot: marks.append(number.map { .printed($0) } ?? .unknown)
+            }
+        }
+        var labels: [Int: String] = [:]
+        for (place, number) in zip(places, PrintedNumber.completing(marks)) {
+            if let number { labels[place] = number.label }
+        }
+        return labels
+    }
+
+    /// The document's plan placed against its current page order, or `nil` when it has none. Also in a project that goes by detected numbers at the moment (`Document.usesDetectedPageNumbers`).
     static func resolvedPlan(for document: Document) -> ResolvedPrintedNumbering? {
         let pages = document.sortedPages
         guard let plan = PrintedNumberingPlan.decode(document.printedNumberingData, pages: pages) else { return nil }
@@ -507,11 +659,23 @@ nonisolated enum PageNumbering {
         store(plan, in: document)
     }
 
-    /// Says what is printed on `page`, from what the user typed — for getting the count back on track after a page the scan skipped. Digits ("41") start an Arabic range at that value, a Roman numeral ("xii") a Roman one.
+    /// Says what is printed on `page`, from what the user typed — for getting the count back on track after a page the scan skipped. Digits ("41") start an Arabic range at that value, a Roman numeral ("xii") a Roman one. Where numbers are detected it is that page's number and no range, and can be of any form `PrintedNumber` knows ("A-3").
     /// - Returns: `false`, with nothing changed, for anything else ("A-3", "12a", nothing at all): there is no telling what comes after it. The caller has to say so.
     @MainActor
     @discardableResult
     static func setPrintedLabel(_ text: String, for page: Page, in document: Document) -> Bool {
+        if document.usesDetectedPageNumbers {
+            let isCountedByChapter = document.unwrappedPages.contains { page in
+                if case .prefixed? = page.printedNumber.flatMap({ PrintedNumber($0) })?.series { true } else { false }
+            }
+            guard let number = PrintedNumber(typed: text, isCountedByChapter: isCountedByChapter) else { return false }
+            page.refetch()
+            page.printedNumber = number.label
+            page.printedNumberOrigin = .byHand
+            document.lastModified = Date()
+            document.modelContext?.saveOrReport()
+            return true
+        }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if let value = Int(trimmed), value >= 1 {
             startNumbering(at: page, style: .arabic, startValue: value, in: document)
@@ -526,6 +690,15 @@ nonisolated enum PageNumbering {
     /// Marks `page` as carrying no printed number (left out of the count) or takes the mark off. Marking a page in a project without numbering turns numbering on, counting from the first page — the count is what the mark is an exception to.
     @MainActor
     static func setUnnumbered(_ isUnnumbered: Bool, page: Page, in document: Document) {
+        if document.usesDetectedPageNumbers {
+            page.refetch()
+            if page.printedNumberOrigin == .isNot { page.printedNumber = nil }
+            // Taking the mark off a page that had a number is saying that it has it.
+            page.printedNumberOrigin = isUnnumbered ? .unnumbered : (page.printedNumber == nil ? .detected : .byHand)
+            document.lastModified = Date()
+            document.modelContext?.saveOrReport()
+            return
+        }
         guard let pageID = page.uuid else { return }
         var plan = document.printedNumbering ?? PrintedNumberingPlan(ranges: [])
         if isUnnumbered {
@@ -541,6 +714,7 @@ nonisolated enum PageNumbering {
 
     /// Whether `page` is individually marked as unnumbered (as opposed to sitting in an unnumbered range).
     static func isMarkedUnnumbered(_ page: Page, in document: Document) -> Bool {
+        if document.usesDetectedPageNumbers { return page.printedNumberOrigin == .unnumbered }
         guard let pageID = page.uuid, let plan = document.printedNumbering else { return false }
         return plan.unnumberedPageIDs.contains(pageID)
     }
@@ -571,9 +745,11 @@ nonisolated enum PageNumbering {
         return result
     }
 
+    private static let romanValues: [Character: Int] = ["I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000]
+
     /// Parses a Roman numeral (either case); `nil` for anything that isn't one.
     static func value(ofRomanNumeral text: String) -> Int? {
-        let values: [Character: Int] = ["I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000]
+        let values = romanValues
         let upper = text.uppercased()
         guard !upper.isEmpty, upper.allSatisfy({ values[$0] != nil }) else { return nil }
         var total = 0

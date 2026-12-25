@@ -185,23 +185,44 @@ struct ReviewView: View {
     }
 
     /// Menu bar commands (MultiScanCommands) act on the focused window through these.
+    ///
+    /// While a sheet or a dialog of this view is up, the commands that would put another one over it have nothing to act on, and are unavailable. The second can't come up over the first, and its flag, still set, could bring it up unasked once that has closed. Turning pages goes on.
     private func focusedValues(_ content: some View) -> some View {
-        content
+        let mayPresent = !isPresentingBesidesPickers
+        // (Written out in each line, the type checker gives up on the chain.)
+        func available(_ isPresented: Binding<Bool>) -> Binding<Bool>? { mayPresent ? isPresented : nil }
+        let availableActions = mayPresent ? pageActions : nil
+        let availableSearch = mayPresent ? focusSearch : nil
+        return content
             .focusedSceneValue(\.navigationState, navigationState)
-            .focusedSceneValue(\.showExportPanel, $showExportPanel)
-            .focusedSceneValue(\.showAddFromPhotos, $showAddFromPhotos)
-            .focusedSceneValue(\.showAddFromFiles, $showAddFromFiles)
-            .focusedSceneValue(\.showDeletePageConfirmation, $showDeletePageConfirmation)
-            .focusedSceneValue(\.showArtworkCapture, $showArtworkCapture)
-            .focusedSceneValue(\.showDigest, $showDigest)
-            .focusedSceneValue(\.showPageNumbering, $showPageNumbering)
+            .focusedSceneValue(\.showExportPanel, available($showExportPanel))
+            .focusedSceneValue(\.showAddFromPhotos, available($showAddFromPhotos))
+            .focusedSceneValue(\.showAddFromFiles, available($showAddFromFiles))
+            .focusedSceneValue(\.showDeletePageConfirmation, available($showDeletePageConfirmation))
+            .focusedSceneValue(\.showArtworkCapture, available($showArtworkCapture))
+            .focusedSceneValue(\.showDigest, available($showDigest))
+            .focusedSceneValue(\.showPageNumbering, available($showPageNumbering))
             #if DEBUG
-            .focusedSceneValue(\.showFootnotes, $showFootnotes)
+            .focusedSceneValue(\.showFootnotes, available($showFootnotes))
             #endif
-            .focusedSceneValue(\.pageActions, pageActions)
+            .focusedSceneValue(\.pageActions, availableActions)
+            .focusedSceneValue(\.focusSearch, availableSearch)
             #if os(iOS)
-            .focusedSceneValue(\.showProgress, $showProgress)
+            .focusedSceneValue(\.showProgress, available($showProgress))
             #endif
+    }
+
+    /// Edit ▸ Search: the field is the page list's, so the list has to be on screen, as for a chapter's title (`lifecycle`). It takes the insertion point when it is there.
+    private var focusSearch: () -> Void {
+        // Only what it needs, and not this view: a closure that something keeps would keep the closed project with it.
+        { [weak navigationState, isCompact, showPageGrid = $showPageGrid, showThumbnails = $showThumbnails] in
+            if isCompact {
+                showPageGrid.wrappedValue = true
+            } else {
+                showThumbnails.wrappedValue = true
+            }
+            navigationState?.isSearchFieldRequested = true
+        }
     }
 
     /// Sheets, dialogs, alerts, and the progress badge.
@@ -212,6 +233,10 @@ struct ReviewView: View {
             .overlay(alignment: .top) { statusBar }
             #endif
             .animation(.default, value: operationProgress)
+            // The bar comes up at the top of the window, away from whatever VoiceOver is on. (Not its second line, which changes with every page. The end is told by `completionAnnouncement`.)
+            .onChange(of: operationProgress?.title) { _, title in
+                if let title { AccessibilityNotification.Announcement(title).post() }
+            }
             .sheet(isPresented: Bindable(smartSeparate).isPresented, onDismiss: {
                 smartSeparate.sheetDidClose()
                 restoreTextSheet()
@@ -339,10 +364,12 @@ struct ReviewView: View {
                 // Pages being separated are otherwise finished without this view. Not when "Update Required" has taken its place: there is nothing to finish then, only pages to read for nothing.
                 if !AppModelContainer.isStoreUsable { smartSeparate.cancel() }
             }
-            .onChange(of: navigationState.currentPage) { _, page in
+            .onChange(of: navigationState.currentPage) { previous, page in
                 // An overlay is about one page: it goes when another comes on screen.
                 if let overlay, overlay.page !== page { endOverlay() }
                 loadTextController(for: page)
+                // With no page before it, the project has just been opened, which has an announcement of its own, or the page was picked while Import Status was up. (⚠️ Nothing may be read from `previous`: it may just have been deleted.)
+                if previous != nil, let page { announce(page) }
             }
 
             .onChange(of: showSmartCleanup) {
@@ -358,6 +385,8 @@ struct ReviewView: View {
                 navigationState.undoManager = newValue
             }
             .onChange(of: showExportPanel) { _, showing in
+                // The menu command saves too, but only knows the editor while the text panel has the focus. The panel reads the pages once, when it appears: what was typed in the last second would be missing from the file, with nothing to show for it.
+                if showing { textController?.saveNow() }
                 // Opened from the menu bar, which only flips the flag: with pages selected, the panel offers them too.
                 if showing, !exportStartsWithSelection, exportSelection.isEmpty {
                     exportSelection = navigationState.selectedPages.map(\.persistentModelID)
@@ -437,6 +466,8 @@ struct ReviewView: View {
                 // Smart Cleanup's suggestions name pages by number ("remove from pages 10–25"). A reorder, a deletion, or an insertion that leaves the page on screen where it is doesn't come through `loadTextController`, and applying a suggestion made for the old numbering would edit whichever pages hold those numbers now. Dropped and worked out again.
                 cleanup.forgetAnalysis()
                 scheduleCleanupAnalysis()
+                // The page whose original scan is open may be the one that went. (Not `isLive`: that stays true for a page deleted on another device.)
+                if let page = originalScanPage, !page.existsInStore { originalScanPage = nil }
             }
             .onChange(of: activity == nil) { _, isFinished in
                 guard isFinished else { return }
@@ -534,6 +565,10 @@ struct ReviewView: View {
             }
             if let shownOverlay {
                 OverlayStatusBar(overlay: shownOverlay) { cancelOverlay() }
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                        // With the padding above it.
+                        (overlay as? ArtworkCaptureSession)?.statusBarHeight = height + 12
+                    }
                     .transition(.opacity)
             }
         }
@@ -586,7 +621,7 @@ struct ReviewView: View {
     private var detailContent: some View {
         let viewer = Group {
             if navigationState.showsImportStatus, let activity {
-                ImportStatusView(document: document, activity: activity)
+                ImportStatusView(activity: activity)
             } else {
                 ImageViewer(navigationState: navigationState, overlay: shownOverlay, onCaptureArtwork: { point in
                     if let page = navigationState.currentPage { beginCapture(on: page, at: point) }
@@ -601,9 +636,7 @@ struct ReviewView: View {
             .appEntityIdentifier(currentPageEntityIdentifier)
             .toolbarRole(.editor)
             .toolbar(id: ReviewToolbarID.toolbar) { reviewToolbar }
-            .modifier(PageRotors(document: document) { pageNumber in
-                navigationState.goToPage(pageNumber: pageNumber)
-            })
+            .modifier(PageRotors(document: document, navigationState: navigationState))
 
         #if os(iOS)
         // No title on iPhone or iPad: the bar is toolbar items only, and the image gets the space.
@@ -617,6 +650,18 @@ struct ReviewView: View {
             .navigationTitle(navigationTitle)
             .modifier(PageCountSubtitle(document: document, navigationState: navigationState))
         #endif
+    }
+
+    /// Tells VoiceOver which page has come on screen: the picture and the text are replaced where they are, under controls that are called the same on every page.
+    ///
+    /// **The one announcement for it**, whichever way the page was turned — a button, a command, the editor's actions, a rotor, a page marked as reviewed or deleted. A second one would cut this one off. It has the default priority, so that the next page cuts it off when pages are turned quickly.
+    private func announce(_ page: Page) {
+        guard page.existsInStore else { return }
+        let label = page.displayLabel
+        // As the text panel's header has it: an import may not know the page's number yet.
+        let name = ImportActivity.name(of: page, otherwise: label, in: activity)?.full ?? label.importOrder
+        let state = page.spokenState(hasDraftCaptures: false, reading: ImportActivity.status(of: page, in: activity))
+        AccessibilityNotification.Announcement([name, state].formatted(.list(type: .and, width: .narrow))).post()
     }
 
     private func textPanel(hideBottomPanels: Bool) -> some View {
@@ -909,19 +954,11 @@ struct ReviewView: View {
     // MARK: Toolbar buttons
 
     private var previousPageButton: some View {
-        Button { navigationState.previousPage() } label: {
-            Label("Previous Page", systemImage: "chevron.left")
-        }
-        .disabled(!navigationState.hasPrevious)
-        .help("Previous Page")
+        PreviousPageButton(navigationState: navigationState)
     }
 
     private var nextPageButton: some View {
-        Button { navigationState.nextPage() } label: {
-            Label("Next Page", systemImage: "chevron.right")
-        }
-        .disabled(!navigationState.hasNext)
-        .help("Next Page")
+        NextPageButton(navigationState: navigationState)
     }
 
     private var pageOrderButton: some View {
@@ -932,10 +969,7 @@ struct ReviewView: View {
     }
 
     private var reviewStatusButton: some View {
-        PageReviewStatusButton(navigationState: navigationState)
-            .accessibilityLabel("Review Status")
-            .accessibilityValue(navigationState.currentPage?.isDone == true ? "Reviewed" : "Not reviewed")
-            .help(navigationState.currentPage?.isDone == true ? "Mark Page as Not Reviewed" : "Mark Page as Reviewed")
+        ActionPagesReviewButton(navigationState: navigationState)
     }
 
     /// The popover hangs from the button itself, so it follows the button wherever customization puts it.
@@ -952,7 +986,7 @@ struct ReviewView: View {
             Label("View Progress", systemImage: "flag.pattern.checkered")
         }
         .background(DetachablePopoverAnchor(presenter: progressPopover))
-        .accessibilityValue("\(navigationState.donePageCount) of \(navigationState.totalPageCount) reviewed")
+        .modifier(ReviewedCountValue(navigationState: navigationState))
         .help("View Progress")
         #else
         Button { showProgress.toggle() } label: {
@@ -963,7 +997,7 @@ struct ReviewView: View {
         }
         .onAppear { progressToolIsAvailable = true }
         .onDisappear { progressToolIsAvailable = false }
-        .accessibilityValue("\(navigationState.donePageCount) of \(navigationState.totalPageCount) reviewed")
+        .modifier(ReviewedCountValue(navigationState: navigationState))
         .help("View Progress")
         #endif
     }
@@ -1156,7 +1190,8 @@ struct ReviewView: View {
         let announcement = String(localized: "\(document.name) opened. \(document.totalPages) pages.")
         Task {
             try? await Task.sleep(for: .milliseconds(300))
-            AccessibilityNotification.Announcement(announcement).post()
+            guard !session.isClosed else { return }
+            announceUninterrupted(announcement)
         }
     }
 
@@ -1395,7 +1430,7 @@ struct ReviewView: View {
 
     /// Runs a page operation on its pages, one after another, showing which pages and how far along, and keeping the editor in step with the rewritten text. Whatever it replaced can be undone as one action.
     private func perform(_ operation: PageOperation) {
-        // One at a time: a second reading of the same page started while the first is still out would write over it. (The menu bar can be used while the Smart Separate sheet is up.)
+        // One at a time: a second reading of the same page started while the first is still out would write over it. (The Smart Separate sheet may have come up since the command was chosen.)
         guard !smartSeparate.isPresented, !operation.pages.isEmpty else { return }
         // The menu items wait for it, but this one can have been confirmed after the other began.
         guard !isPerformingOperation else { return sayOperationIsRunning() }
@@ -1450,6 +1485,7 @@ struct ReviewView: View {
         cleanup.isCacheBehind = isBatch
 
         var replaced: [(page: Page, previous: PageReading)] = []
+        var readCount = 0
         var cacheEntries: [PersistentIdentifier: PageCacheEntry] = [:]
         var failures: [String] = []
         // Pages the model couldn't read: those that kept their text, and those without any, which have Apple Vision's now.
@@ -1472,6 +1508,7 @@ struct ReviewView: View {
             }
             do {
                 let previous = try await read(page, isBatch)
+                readCount += 1
                 if isBatch {
                     cacheEntries[page.persistentModelID] = PageCacheEntry(from: page)
                     modelContext.saveOrReport()
@@ -1494,6 +1531,8 @@ struct ReviewView: View {
             }
         }
         navigationState.finishBatch(cacheEntries)
+        // A new reading can show the number of a page that had none. (Nothing happens in a project that doesn't go by detected numbers.)
+        if readCount > 0 { Task { await PageNumberDetector.refresh(document) } }
         // The project was closed meanwhile: there is no editor and no undo any more, and nobody to tell.
         guard !session.isClosed else { return }
         if isBatch {
@@ -1511,8 +1550,8 @@ struct ReviewView: View {
             reloadTextController()
         }
 
-        if !replaced.isEmpty, isBatch || fallbacks.isEmpty {
-            AccessibilityNotification.Announcement(operation.completionAnnouncement(count: replaced.count)).post()
+        if readCount > 0, isBatch || fallbacks.isEmpty {
+            AccessibilityNotification.Announcement(operation.completionAnnouncement(count: readCount, isFirstReading: replaced.count < readCount)).post()
         }
         var messages: [String] = []
         if let first = failures.first {
@@ -1569,7 +1608,8 @@ struct ReviewView: View {
         guard !session.isClosed else { return }
         navigationState.registerStructureChanges(changes, actionName: operation.undoActionName)
         if !changes.isEmpty {
-            AccessibilityNotification.Announcement(operation.completionAnnouncement(count: changes.count)).post()
+            // To the end: when the page on screen was the half that went, the name of the page in its place is announced right after this (`announce(_:)`), and would cut it off.
+            announceUninterrupted(operation.completionAnnouncement(count: changes.count))
         }
         // Done, but not on disk yet: the next save that works takes care of it.
         if failure == nil, !changes.isEmpty, let reason = StoreSaveStatus.shared.failure {
@@ -1658,11 +1698,11 @@ struct ReviewView: View {
         } else {
             CaptureImageStore.shared.refresh(capture)
         }
-        AccessibilityNotification.Announcement(
+        announceUninterrupted(
             isNew
                 ? String(localized: "Illustration captured and placed in the page text.")
                 : String(localized: "Illustration recaptured.")
-        ).post()
+        )
     }
 
     // MARK: - Smart Cleanup
@@ -1686,10 +1726,24 @@ struct ReviewView: View {
             _ = await cleanup.structure()
             // The project was closed (nothing may be registered for undo any more), or another page is on screen: "this page" was the other one.
             guard !Task.isCancelled, page.isLive, navigationState.currentPage === page else { return }
-            guard let change = cleanup.apply(option, currentPageNumber: page.pageNumber, liveController: textController) else { return }
+            let lengthBefore = textController?.attributedTextForExport.length
+            guard let change = cleanup.apply(option, currentPageNumber: page.pageNumber, liveController: textController) else {
+                // Either this page alone was edited, in the editor, or nothing was: the suggestion was out of date. The text tells which.
+                if textController?.attributedTextForExport.length != lengthBefore { announceCleanup(ofPages: 1) }
+                return
+            }
             navigationState.registerCleanup(change)
             if change.covers(page) { reloadTextController(orAfter: change) }
+            announceCleanup(ofPages: change.pages.count)
         }
+    }
+
+    private func announceCleanup(ofPages count: Int) {
+        AccessibilityNotification.Announcement(
+            count == 1
+                ? String(localized: "Page text cleaned up.", comment: "VoiceOver announcement when a Smart Cleanup suggestion has been applied to one page")
+                : String(localized: "Text of \(count) pages cleaned up.", comment: "VoiceOver announcement when a Smart Cleanup suggestion has been applied to several pages; the count is two or more")
+        ).post()
     }
 
     // MARK: - Adding Pages
@@ -1737,7 +1791,7 @@ struct ReviewView: View {
             defer { for url in accessed { url.stopAccessingSecurityScopedResource() } }
             await addPages(at: insertion, engine: engine, session: session, projectName: projectName) {
                 // A PDF that can't be opened is reported; the rest of the selection is still added.
-                let prepared = try await pipeline.prepare(urls: urls, toleratingFailures: true)
+                let prepared = try await pipeline.prepare(urls: urls, toleratingFailures: true, onEstimate: ProjectImportPipeline.announceEstimate)
                 await reportImportFailures(prepared.failures, session: session, projectName: projectName)
                 // A folder without a scan in it, say. Nothing would be added and nothing said.
                 if prepared.images.isEmpty, prepared.failures.isEmpty { throw ProjectImportPipeline.ImportError.noImages }
@@ -1753,6 +1807,7 @@ struct ReviewView: View {
         enqueueAddition {
             await addPages(at: insertion, engine: engine, session: session, projectName: projectName) {
                 let prepared = await pipeline.loadPhotos(items)
+                ProjectImportPipeline.announceEstimate(prepared.images.count)
                 await reportImportFailures(prepared.failures, session: session, projectName: projectName)
                 if prepared.images.isEmpty, prepared.failures.isEmpty { throw ProjectImportPipeline.ImportError.noImages }
                 return prepared.images
@@ -1814,6 +1869,15 @@ struct ReviewView: View {
         }
         operationError = message
     }
+}
+
+/// Says `text` to the end. For what is announced just before the text panel appears, which moves VoiceOver to its header half a second later (`RichTextSidebar`): the header's name would be read over it.
+///
+/// ⚠️ Not for anything that happens again and again, like turning pages. Nothing cuts such an announcement off, not even the next one.
+private func announceUninterrupted(_ text: String) {
+    var announcement = AttributedString(text)
+    announcement.accessibilitySpeechAnnouncementPriority = .high
+    AccessibilityNotification.Announcement(announcement).post()
 }
 
 /// Whether the project a `ReviewView` was made for is still open in it. An object, so that work which outlives the view can ask.
@@ -1890,6 +1954,9 @@ nonisolated struct StoredPage: Hashable, Sendable {
     let pageNumber: Int
     let isDone: Bool
     let chapterTitle: String?
+    /// The device that imported the project finds them last, when the pages are here already (`PageNumberDetector`).
+    let printedNumber: String?
+    let printedNumberOrigin: Int
     /// Moves with the page's text.
     let lastModified: Date
 
@@ -1898,10 +1965,13 @@ nonisolated struct StoredPage: Hashable, Sendable {
     static func all(ofProject id: PersistentIdentifier, in container: ModelContainer) async -> Set<StoredPage>? {
         let context = ModelContext(container)
         var descriptor = FetchDescriptor<Page>(predicate: #Predicate { $0.document?.persistentModelID == id })
-        descriptor.propertiesToFetch = [\.pageNumber, \.isDone, \.sectionTitle, \.lastModified]
+        descriptor.propertiesToFetch = [\.pageNumber, \.isDone, \.sectionTitle, \.printedNumber, \.printedNumberOriginRaw, \.lastModified]
         guard let pages = try? context.fetch(descriptor) else { return nil }
         return Set(pages.map {
-            StoredPage(id: $0.persistentModelID, pageNumber: $0.pageNumber, isDone: $0.isDone, chapterTitle: $0.sectionTitle, lastModified: $0.lastModified)
+            StoredPage(
+                id: $0.persistentModelID, pageNumber: $0.pageNumber, isDone: $0.isDone, chapterTitle: $0.sectionTitle,
+                printedNumber: $0.printedNumber, printedNumberOrigin: $0.printedNumberOriginRaw, lastModified: $0.lastModified
+            )
         })
     }
 }
@@ -2065,9 +2135,14 @@ private enum PageOperation {
         }
     }
 
-    func completionAnnouncement(count: Int) -> String {
+    /// - Parameter isFirstReading: some of the pages had never been read, so that nothing was done to them "again".
+    func completionAnnouncement(count: Int, isFirstReading: Bool = false) -> String {
         switch self {
         case .rejoin: String(localized: "Pages rejoined.")
+        case .recognizeAgain where isFirstReading:
+            count == 1
+                ? String(localized: "Page text recognized.", comment: "VoiceOver announcement when a page that had no text yet has been read")
+                : String(localized: "Text of \(count) pages recognized.", comment: "VoiceOver announcement when several pages have been read, some of them for the first time; the count is two or more")
         case .recognizeAgain: count == 1 ? String(localized: "Page text recognized again.") : String(localized: "Text of \(count) pages recognized again.")
         case .restoreVisionText: count == 1 ? String(localized: "Apple Vision text restored.") : String(localized: "Apple Vision text restored on \(count) pages.")
         }
@@ -2131,12 +2206,44 @@ private struct OverlayStatusBar: View {
             }
         }
         .animation(.default, value: status)
+        // On the stack, which is there with and without a bar, and stays when one overlay takes another's place.
+        .onChange(of: spokenStatus, initial: true) { _, spoken in
+            if let spoken { AccessibilityNotification.Announcement(spoken).post() }
+        }
+    }
+
+    /// What VoiceOver is told when it changes: that the viewer is in such a mode at all, and what came of the search for artwork (`ReviewStatus.spoken`). Nothing from an overlay that stays from page to page (the Line Guide). It looks for the page's lines after every turn, and would talk over the name of the page.
+    private var spokenStatus: String? {
+        overlay.staysAcrossPages ? nil : overlay.status?.spoken
     }
 }
 
 // MARK: - Controls for the pages a command acts on
 
 // The toolbar's page tools and the Delete Page… confirmation act on `NavigationState.actionPages`: the selected pages, or the page on screen. Each is a view of its own so that it — and not the whole review view — is what a change of selection re-evaluates.
+
+/// The review status of the pages the button changes, which with several selected needn't be that of the page on screen.
+private struct ActionPagesReviewButton: View {
+    let navigationState: NavigationState
+
+    var body: some View {
+        let pages = navigationState.actionPages
+        let isDone = !pages.isEmpty && pages.allSatisfy(\.isDone)
+        PageReviewStatusButton(navigationState: navigationState)
+            .accessibilityLabel("Review Status")
+            .accessibilityValue(isDone ? "Reviewed" : "Not reviewed")
+            .help(help(isDone: isDone, isSeveral: pages.count > 1))
+    }
+
+    private func help(isDone: Bool, isSeveral: Bool) -> LocalizedStringKey {
+        switch (isDone, isSeveral) {
+        case (true, false): "Mark Page as Not Reviewed"
+        case (false, false): "Mark Page as Reviewed"
+        case (true, true): "Mark Pages as Not Reviewed"
+        case (false, true): "Mark Pages as Reviewed"
+        }
+    }
+}
 
 private struct ActionPagesRotationButton: View {
     let navigationState: NavigationState
@@ -2193,6 +2300,43 @@ struct DeleteActionPagesDialog: ViewModifier {
                 if isPresented { pages = navigationState.actionPages }
                 isAsking = isPresented
             }
+    }
+}
+
+// MARK: - Buttons that read every page
+
+// Whether there is a page to go to is a matter of the filters and the search, and the progress is one of all pages. Read in the review view, each letter typed in the search field and each page marked as reviewed made the whole view anew, with its toolbar and the menu bar's values. So each of these reads for itself.
+
+private struct PreviousPageButton: View {
+    let navigationState: NavigationState
+
+    var body: some View {
+        Button { navigationState.previousPage() } label: {
+            Label("Previous Page", systemImage: "chevron.left")
+        }
+        .disabled(!navigationState.hasPrevious)
+        .help("Previous Page")
+    }
+}
+
+private struct NextPageButton: View {
+    let navigationState: NavigationState
+
+    var body: some View {
+        Button { navigationState.nextPage() } label: {
+            Label("Next Page", systemImage: "chevron.right")
+        }
+        .disabled(!navigationState.hasNext)
+        .help("Next Page")
+    }
+}
+
+/// What VoiceOver says of the Progress tool. Only the value: the button's popover and its anchor belong to the review view.
+private struct ReviewedCountValue: ViewModifier {
+    let navigationState: NavigationState
+
+    func body(content: Content) -> some View {
+        content.accessibilityValue("\(navigationState.donePageCount) of \(navigationState.totalPageCount) reviewed")
     }
 }
 
@@ -2261,35 +2405,65 @@ private struct DigestPresentation<Digest: View>: ViewModifier {
 
 // MARK: - Accessibility Rotors
 
+extension EnvironmentValues {
+    /// Where the review view's rotors look for the page they went to (`PageRotors`, `PageRotorTarget`).
+    @Entry fileprivate var pageRotorNamespace: Namespace.ID?
+}
+
+/// Goes on what stands for the page on screen in the viewer — its picture, or what is shown in place of one — and makes it the element that VoiceOver's cursor lands on when a page is chosen in a rotor.
+///
+/// The number is that of the page navigation is on. The picture may still be the one before it for a moment, but it is the same element and stays there.
+struct PageRotorTarget: ViewModifier {
+    let navigationState: NavigationState
+    @Environment(\.pageRotorNamespace) private var namespace
+
+    func body(content: Content) -> some View {
+        // There are no rotors outside the review view.
+        if let namespace {
+            // No page has the number 0.
+            content.accessibilityRotorEntry(id: navigationState.currentPageNumber ?? 0, in: namespace)
+        } else {
+            content
+        }
+    }
+}
+
 /// The rotors derive from one sorted array, and call a page what its thumbnail and the text panel do.
+///
+/// The viewer shows one page at a time, so there is no element for each entry. Choosing one turns to its page first, and the viewer's one element then has that page's number (`PageRotorTarget`).
+///
+/// It takes the navigation and no closure: SwiftUI can't tell that a closure is still the same, so the entries for every page of the project were made again at each page turn (7 ms with 489 pages). Nothing of `navigationState` may be read in `body`, for the same reason.
 private struct PageRotors: ViewModifier {
     let document: Document
-    let onSelect: (Int) -> Void
+    let navigationState: NavigationState
+
+    @Namespace private var namespace
 
     func body(content: Content) -> some View {
         let pages = document.sortedPages
-        let labels = document.pageLabels()
+        let labels = document.pageLabels(of: pages)
 
         content
+            .environment(\.pageRotorNamespace, namespace)
             .accessibilityRotor("Pages") {
                 ForEach(pages) { page in
-                    AccessibilityRotorEntry(labels[page.pageNumber].short, id: page.pageNumber) {
-                        onSelect(page.pageNumber)
+                    AccessibilityRotorEntry(Text(verbatim: labels[page.pageNumber].short), id: page.pageNumber, in: namespace) {
+                        navigationState.goToPage(pageNumber: page.pageNumber)
                     }
                 }
             }
             .accessibilityRotor("Unreviewed") {
                 // `pages` is already sorted, so filtering preserves page order.
                 ForEach(pages.filter { !$0.isDone }) { page in
-                    AccessibilityRotorEntry(labels[page.pageNumber].short, id: page.pageNumber) {
-                        onSelect(page.pageNumber)
+                    AccessibilityRotorEntry(Text(verbatim: labels[page.pageNumber].short), id: page.pageNumber, in: namespace) {
+                        navigationState.goToPage(pageNumber: page.pageNumber)
                     }
                 }
             }
             .accessibilityRotor("Chapters") {
                 ForEach(pages.filter { $0.sectionTitle != nil }) { page in
-                    AccessibilityRotorEntry(page.sectionTitle ?? labels[page.pageNumber].short, id: page.pageNumber) {
-                        onSelect(page.pageNumber)
+                    AccessibilityRotorEntry(Text(verbatim: page.sectionTitle ?? labels[page.pageNumber].short), id: page.pageNumber, in: namespace) {
+                        navigationState.goToPage(pageNumber: page.pageNumber)
                     }
                 }
             }

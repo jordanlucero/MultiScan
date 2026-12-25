@@ -53,6 +53,8 @@ protocol ImageZoomTarget: AnyObject {
     func zoomIn()
     func zoomOut()
     func zoomToFit()
+    /// Moves on by most of what is in view, for an assistive technology that asks for it. `.leading` is left and `.trailing` right, whatever the language: the picture is the same in all of them.
+    func scrollByPage(toward edge: Edge)
 }
 
 /// Command/state bridge between SwiftUI (buttons, menu commands, accessibility)
@@ -68,6 +70,7 @@ final class ImageZoomController {
     func zoomIn() { target?.zoomIn() }
     func zoomOut() { target?.zoomOut() }
     func zoomToFit() { target?.zoomToFit() }
+    func scrollByPage(toward edge: Edge) { target?.scrollByPage(toward: edge) }
 
     /// Called by the scroll view as it zooms. The level goes to this controller and never through a SwiftUI `Binding`: writing a binding from inside the scroll view re-entered `updateNSView` and reset the zoom.
     func reportZoomLevel(_ level: CGFloat) {
@@ -778,6 +781,11 @@ final class MacZoomableScrollView: NSScrollView, ImageZoomTarget, ViewerScrollin
 
     private func animateMagnification(to target: CGFloat, centeredAt point: NSPoint) {
         let clamped = min(max(target, minMagnification), maxMagnification)
+        // With Reduce Motion the zoom is just there. `isAnimatingZoom` stays off, or what is drawn over the picture would travel to where the picture already is.
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            setMagnification(clamped, centeredAt: point)
+            return
+        }
         // Overlay: the geometry reported from inside this group is where the picture is going, not where it is.
         isAnimatingZoom = true
         defer { isAnimatingZoom = false }
@@ -802,6 +810,72 @@ final class MacZoomableScrollView: NSScrollView, ImageZoomTarget, ViewerScrollin
             x: b.minX + left + (b.width - left - right) / 2,
             y: b.minY + bottom + (b.height - top - bottom) / 2
         )
+    }
+
+    // MARK: The keyboard
+
+    /// How much of what is in view an arrow key moves the picture by, and a page (Page Up, Page Down, an assistive technology). A page leaves a strip of what was in view, to go on reading from.
+    private static let arrowStep: CGFloat = 0.12
+    private static let pageStep: CGFloat = 0.85
+
+    private var isZoomedIn: Bool {
+        lastFitScale > 0 && magnification > lastFitScale * 1.01
+    }
+
+    /// Zoomed in, the picture can be reached with Tab, where the system has the keyboard move between all controls, and moved with the keys below: a scroll view takes the keyboard for nothing by itself.
+    ///
+    /// It never takes the keyboard from the text because someone clicked or dragged on the page: AppKit gives it to a view that is clicked only if the view says `needsPanelToBecomeKey`, and this one doesn't. (Tried on macOS 27.4.)
+    override var acceptsFirstResponder: Bool {
+        isZoomedIn && NSApp.isFullKeyboardAccessEnabled
+    }
+
+    /// ⚠️ Not `super`: a scroll view answers `false`, and the window then has the keyboard instead (macOS 27.4).
+    override func becomeFirstResponder() -> Bool { true }
+
+    /// Inside the bars and panels that float over the viewer, with room for the ring, which is drawn around it.
+    override var focusRingMaskBounds: NSRect {
+        let bounds = visibleBounds.insetBy(dx: 4, dy: 4)
+        return bounds.width > 0 && bounds.height > 0 ? bounds : .zero
+    }
+
+    override func drawFocusRingMask() {
+        focusRingMaskBounds.fill()
+    }
+
+    /// The arrows, Page Up and Page Down, Home and End. Everything else goes on as it would have, and so do these with a modifier key: that is a command.
+    override func keyDown(with event: NSEvent) {
+        guard isZoomedIn, event.modifierFlags.isDisjoint(with: [.command, .option, .control, .shift]) else { return super.keyDown(with: event) }
+        switch event.specialKey {
+        case .leftArrow: scrollPicture(right: -Self.arrowStep)
+        case .rightArrow: scrollPicture(right: Self.arrowStep)
+        case .upArrow: scrollPicture(down: -Self.arrowStep)
+        case .downArrow: scrollPicture(down: Self.arrowStep)
+        case .pageUp: scrollPicture(down: -Self.pageStep)
+        case .pageDown: scrollPicture(down: Self.pageStep)
+        // As far as it goes.
+        case .home: scrollPicture(down: -1000)
+        case .end: scrollPicture(down: 1000)
+        default: super.keyDown(with: event)
+        }
+    }
+
+    func scrollByPage(toward edge: Edge) {
+        switch edge {
+        case .top: scrollPicture(down: -Self.pageStep)
+        case .bottom: scrollPicture(down: Self.pageStep)
+        case .leading: scrollPicture(right: -Self.pageStep)
+        case .trailing: scrollPicture(right: Self.pageStep)
+        }
+    }
+
+    /// Moves what is in view over the picture, by parts of its own width and height.
+    private func scrollPicture(right: CGFloat = 0, down: CGFloat = 0) {
+        let visible = visibleClipBounds
+        var origin = contentView.bounds.origin
+        origin.x += right * visible.width
+        // Not flipped: down the page is toward lower values.
+        origin.y -= down * visible.height
+        scrollClip(to: origin, animated: false)
     }
 
     // MARK: Gestures
@@ -940,21 +1014,31 @@ final class MacZoomableScrollView: NSScrollView, ImageZoomTarget, ViewerScrollin
             height: normalized.height * size.height
         )
         let target = contentView.convert(inImage, from: imageView)
-        // The part of the clip view the bars and panels leave free, in the same coordinates: insets are points, bounds are document units.
+        let visible = visibleClipBounds
+        guard visible.width > 0, visible.height > 0 else { return }
+
+        var origin = contentView.bounds.origin
+        origin.x += ViewerReveal.shift(of: target.minX...target.maxX, into: visible.minX...visible.maxX, resting: 0.5)
+        // Not flipped: the top of the page is at the high end, so "a little above the middle" is past it.
+        origin.y += ViewerReveal.shift(of: target.minY...target.maxY, into: visible.minY...visible.maxY, resting: 1 - ViewerReveal.restingHeight)
+        scrollClip(to: origin, animated: animated)
+    }
+
+    /// The part of the clip view the bars and panels leave free, in its own coordinates, which are the document's: insets are points, bounds are document units.
+    private var visibleClipBounds: NSRect {
         let bounds = contentView.bounds
-        let scale = magnification
-        let visible = NSRect(
+        let scale = max(magnification, 0.0001)
+        return NSRect(
             x: bounds.minX + baseInsets.left / scale,
             y: bounds.minY + baseInsets.bottom / scale,
             width: bounds.width - (baseInsets.left + baseInsets.right) / scale,
             height: bounds.height - (baseInsets.top + baseInsets.bottom) / scale
         )
-        guard visible.width > 0, visible.height > 0 else { return }
+    }
 
-        var origin = bounds.origin
-        origin.x += ViewerReveal.shift(of: target.minX...target.maxX, into: visible.minX...visible.maxX, resting: 0.5)
-        // Not flipped: the top of the page is at the high end, so "a little above the middle" is past it.
-        origin.y += ViewerReveal.shift(of: target.minY...target.maxY, into: visible.minY...visible.maxY, resting: 1 - ViewerReveal.restingHeight)
+    /// Scrolls the clip view to `origin`, or as near to it as the picture can be moved.
+    private func scrollClip(to origin: NSPoint, animated: Bool) {
+        let bounds = contentView.bounds
         let constrained = contentView.constrainBoundsRect(NSRect(origin: origin, size: bounds.size)).origin
         guard abs(constrained.x - bounds.origin.x) > 0.5 || abs(constrained.y - bounds.origin.y) > 0.5 else { return }
 
@@ -1258,7 +1342,7 @@ final class IOSZoomableScrollView: UIScrollView, UIScrollViewDelegate, UIContext
         guard !isDragging, !isDecelerating, !isZooming else { return }
         let maxY = max(-contentInset.top, contentSize.height + contentInset.bottom - bounds.height)
         if contentOffset.y > maxY + 0.5 {
-            setContentOffset(CGPoint(x: contentOffset.x, y: maxY), animated: window != nil)
+            setContentOffset(CGPoint(x: contentOffset.x, y: maxY), animated: window != nil && !UIAccessibility.isReduceMotionEnabled)
         }
     }
 
@@ -1497,6 +1581,11 @@ final class IOSZoomableScrollView: UIScrollView, UIScrollViewDelegate, UIContext
 
     private func animateZoom(to scale: CGFloat) {
         guard abs(scale - zoomScale) > 0.0001 else { return }
+        // With Reduce Motion the zoom is just there. `isAnimatingZoom` stays off, or what is drawn over the picture would travel to where the picture already is.
+        guard !UIAccessibility.isReduceMotionEnabled else {
+            setZoomScale(scale, animated: false)
+            return
+        }
         animatingZoom { setZoomScale(scale, animated: true) }
     }
 
@@ -1528,7 +1617,11 @@ final class IOSZoomableScrollView: UIScrollView, UIScrollViewDelegate, UIContext
                 width: size.width,
                 height: size.height
             )
-            animatingZoom { zoom(to: rect, animated: true) }
+            if UIAccessibility.isReduceMotionEnabled {
+                zoom(to: rect, animated: false)
+            } else {
+                animatingZoom { zoom(to: rect, animated: true) }
+            }
         }
     }
 
@@ -1583,11 +1676,7 @@ final class IOSZoomableScrollView: UIScrollView, UIScrollViewDelegate, UIContext
         var offset = contentOffset
         offset.x += ViewerReveal.shift(of: target.minX...target.maxX, into: visible.minX...visible.maxX, resting: 0.5)
         offset.y += ViewerReveal.shift(of: target.minY...target.maxY, into: visible.minY...visible.maxY, resting: ViewerReveal.restingHeight)
-        // No further than the picture can be scrolled.
-        let minX = -contentInset.left, maxX = max(minX, contentSize.width + contentInset.right - bounds.width)
-        let minY = -contentInset.top, maxY = max(minY, contentSize.height + contentInset.bottom - bounds.height)
-        offset.x = min(max(offset.x, minX), maxX)
-        offset.y = min(max(offset.y, minY), maxY)
+        offset = constrained(offset)
         guard abs(offset.x - contentOffset.x) > 0.5 || abs(offset.y - contentOffset.y) > 0.5 else { return }
 
         guard animated, window != nil else {
@@ -1602,6 +1691,30 @@ final class IOSZoomableScrollView: UIScrollView, UIScrollViewDelegate, UIContext
         } completion: { _ in
             self.isAnimatingZoom = false
         }
+    }
+
+    /// No further than the picture can be scrolled.
+    private func constrained(_ offset: CGPoint) -> CGPoint {
+        let minX = -contentInset.left, maxX = max(minX, contentSize.width + contentInset.right - bounds.width)
+        let minY = -contentInset.top, maxY = max(minY, contentSize.height + contentInset.bottom - bounds.height)
+        return CGPoint(x: min(max(offset.x, minX), maxX), y: min(max(offset.y, minY), maxY))
+    }
+
+    // MARK: Scrolling by a page (assistive technologies)
+
+    func scrollByPage(toward edge: Edge) {
+        let visible = bounds.inset(by: freeInsets)
+        guard visible.width > 0, visible.height > 0 else { return }
+        // A strip of what was in view stays there, to go on reading from.
+        let step = CGSize(width: visible.width * 0.85, height: visible.height * 0.85)
+        var offset = contentOffset
+        switch edge {
+        case .top: offset.y -= step.height
+        case .bottom: offset.y += step.height
+        case .leading: offset.x -= step.width
+        case .trailing: offset.x += step.width
+        }
+        contentOffset = constrained(offset)
     }
 
     // MARK: Overlay: the pointer

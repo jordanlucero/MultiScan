@@ -10,15 +10,21 @@ struct HomeView: View {
 
     @Environment(\.modelContext) private var modelContext
     @Environment(AppRouter.self) private var router
+    @Environment(\.routerWindow) private var window
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     #endif
+    @Environment(\.scenePhase) private var scenePhase
     /// Sorted by the store, not per body evaluation. Result changes (create, delete, sync) arrive animated, so the grid's cards slide into place.
     @Query(sort: \Document.createdAt, order: .reverse, animation: .default) private var documents: [Document]
 
     /// Shared import → OCR → project pipeline (also driven by the "Start New Project" intent).
     private let pipeline = ProjectImportPipeline.shared
+
+    /// The search field has the keyboard.
+    @FocusState private var isSearchFieldFocused: Bool
 
     // Import state
     @State private var showingFilePicker = false
@@ -28,7 +34,7 @@ struct HomeView: View {
     @State private var modelQuestionKey = ModelQuestionKey()
 
     // UI state
-    /// The import notice on screen. Held here rather than read off the pipeline's queue: an alert bound straight to "the first waiting notice" showed the first and silently dropped the next (seen in the simulator with two unreadable PDFs) — the next one must not be presented until the previous alert has left the screen.
+    /// The import notice on screen. Taken out of the pipeline's queue, so that a second window on Home doesn't show it too, and held here: an alert bound straight to "the first waiting notice" showed the first and silently dropped the next (seen in the simulator with two unreadable PDFs) — the next one must not be presented until the previous alert has left the screen.
     @State private var presentedNotice: ProjectImportPipeline.ImportNotice?
     /// An alert was just dismissed and is still animating away.
     @State private var isDismissingNotice = false
@@ -41,6 +47,8 @@ struct HomeView: View {
     @State private var gridGeometry = ProjectGridGeometry()
     /// The projects the Combine sheet is up for.
     @State private var combineRequest: ProjectGroup?
+    /// What Combine was chosen for in that sheet, until the sheet has gone. Started while it was still closing, a combination that failed at once asked for its alert too early to be sure it would be shown.
+    @State private var confirmedCombination: (projects: [Document], name: String)?
     /// The projects the export panel is up for (several; one project's panel is its card's).
     @State private var exportRequest: ProjectGroup?
     /// The projects the delete confirmation asks about.
@@ -132,6 +140,22 @@ struct HomeView: View {
         )
     }
 
+    /// Edit ▸ Search. Presenting the search gives its field the keyboard only the first time; one that is presented already, with the keyboard somewhere in the results, has to be asked for it (macOS 27.4).
+    ///
+    /// `nil` while something Home has put up covers the field.
+    private var focusSearch: (() -> Void)? {
+        var isCovered = combineRequest != nil || exportRequest != nil || showingFilePicker || showingPhotosPicker || presentedNotice != nil || combineError != nil || deleteError != nil
+        #if os(iOS)
+        isCovered = isCovered || showingSettings
+        #endif
+        guard !isCovered, pipeline.engineRequest == nil else { return nil }
+        // Only what it needs, and not this view: the menu bar keeps it.
+        return { [search = $search, isSearchFieldFocused = $isSearchFieldFocused] in
+            search.wrappedValue.isPresented = true
+            isSearchFieldFocused.wrappedValue = true
+        }
+    }
+
     private var homeContent: some View {
         Group {
             if isShowingSearchResults {
@@ -146,7 +170,8 @@ struct HomeView: View {
                     home: selectionContext,
                     onSelect: onDocumentSelected,
                     onDelete: { document in deleteDocuments([document]) },
-                    onOptimize: { document in ImageOptimizer.shared.optimize([document]) }
+                    onOptimize: { document in ImageOptimizer.shared.optimize([document]) },
+                    onCancel: cancel
                 )
             }
         }
@@ -163,9 +188,10 @@ struct HomeView: View {
             if searching { selection.end() }
         }
         .focusedSceneValue(\.homeSelection, selectionCommands)
-        .sheet(item: $combineRequest) { group in
+        .focusedSceneValue(\.focusSearch, focusSearch)
+        .sheet(item: $combineRequest, onDismiss: combineAsConfirmed) { group in
             CombineProjectsSheet(projects: group.projects) { ordered, name in
-                combine(ordered, named: name)
+                confirmedCombination = (ordered, name)
             }
         }
         .sheet(item: $exportRequest) { group in
@@ -207,6 +233,28 @@ struct HomeView: View {
             // Arrivals only (and whatever was already waiting when Home appeared). After a dismissal the next notice is presented by `dismissPresentedNotice`, once the old alert is gone.
             if new >= old { presentNextNotice() }
         }
+        .onChange(of: scenePhase) {
+            // One that came while this window was in the background.
+            presentNextNotice()
+        }
+        .onChange(of: router.dialogWindow) {
+            // The user has come to this window, or left another that was to show it.
+            presentNextNotice()
+        }
+        // Ends with the view: a Home that is gone must not take a notice out of the queue.
+        .task(id: isDismissingNotice) {
+            guard isDismissingNotice else { return }
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled else { return }
+            isDismissingNotice = false
+            presentNextNotice()
+        }
+        .onDisappear {
+            // Home was replaced while the notice was up, or before it could come up.
+            guard let notice = presentedNotice else { return }
+            presentedNotice = nil
+            pipeline.putBack(notice)
+        }
         .onChange(of: showingFilePicker) { _, showing in
             if showing { modelQuestionKey.commandChosen() }
         }
@@ -220,8 +268,6 @@ struct HomeView: View {
             let asksForModel = modelQuestionKey.take()
             Task { await pipeline.importProject(fromPhotos: items, asksForModel: asksForModel) }
         }
-        // `pipeline.progress` is read only for the announcement, so it lives in a modifier
-        .modifier(OCRProgressAnnouncer())
         // "Which model should read this?" — when Settings says to ask.
         .engineChoicePrompt()
         // App-wide search: projects by name, pages by recognized text. The system `searchInApp` intent lands here with the field presented and populated.
@@ -230,14 +276,19 @@ struct HomeView: View {
             isPresented: $search.isPresented,
             prompt: Text("Search")
         )
+        .searchFocused($isSearchFieldFocused)
         .toolbar { toolbarContent }
     }
 
-    /// Grid columns: fixed 2 on portrait compact size classes, adaptive everywhere else
+    /// Grid columns: fixed 2 on portrait compact size classes, adaptive everywhere else. Half as many at the accessibility text sizes, where a card needs the width for its name.
     private var gridColumns: [GridItem] {
         #if os(iOS)
+        let isLargeText = dynamicTypeSize.isAccessibilitySize
         if horizontalSizeClass == .compact && verticalSizeClass == .regular {
-            return Array(repeating: GridItem(.flexible(), spacing: 24, alignment: .top), count: 2)
+            return Array(repeating: GridItem(.flexible(), spacing: 24, alignment: .top), count: isLargeText ? 1 : 2)
+        }
+        if isLargeText {
+            return [GridItem(.adaptive(minimum: 320, maximum: 420), spacing: 24, alignment: .top)]
         }
         #endif
         return [GridItem(.adaptive(minimum: 200, maximum: 260), spacing: 24, alignment: .top)]
@@ -372,6 +423,13 @@ struct HomeView: View {
         }
     }
 
+    /// The Combine sheet has gone: does what was chosen in it, if anything was.
+    private func combineAsConfirmed() {
+        guard let confirmed = confirmedCombination else { return }
+        confirmedCombination = nil
+        combine(confirmed.projects, named: confirmed.name)
+    }
+
     /// Combines the projects, in this order, into the first of them (`ProjectCombiner`).
     private func combine(_ ordered: [Document], named name: String) {
         Task {
@@ -404,22 +462,25 @@ struct HomeView: View {
         }
     }
 
-    /// Shows the oldest waiting notice, if the alert is free.
+    /// Cancel on a placeholder card. Without a question: nothing has been made yet, and the files are where they were.
+    private func cancel(_ pending: ProjectImportPipeline.PendingProject) {
+        guard pipeline.cancelPending(pending.id) else { return }
+        // The card is gone, and VoiceOver with it is somewhere else.
+        AccessibilityNotification.Announcement(String(localized: "Import canceled", comment: "VoiceOver announcement after Cancel on a project that was waiting to be imported")).post()
+    }
+
+    /// Shows the oldest waiting notice, if the alert is free, and takes it out of the queue: with two windows on Home, one of them shows it. Not a window in the background, where nobody would see it.
     private func presentNextNotice() {
-        guard presentedNotice == nil, !isDismissingNotice else { return }
-        presentedNotice = pipeline.notices.first
+        guard presentedNotice == nil, !isDismissingNotice, scenePhase != .background, router.showsNotices(in: window), let notice = pipeline.notices.first else { return }
+        pipeline.acknowledge(notice)
+        presentedNotice = notice
     }
 
     private func dismissPresentedNotice() {
-        guard let notice = presentedNotice else { return }
+        guard presentedNotice != nil else { return }
         presentedNotice = nil
-        pipeline.acknowledge(notice)
+        // The next one is shown by the task in `homeContent`, once this alert has left the screen.
         isDismissingNotice = true
-        Task {
-            try? await Task.sleep(for: .milliseconds(400))
-            isDismissingNotice = false
-            presentNextNotice()
-        }
     }
 
     /// Every dropped item, not just the first: several PDFs become several projects.
@@ -461,6 +522,12 @@ struct DocumentsGrid: View {
     let onSelect: (Document) -> Void
     let onDelete: (Document) -> Void
     let onOptimize: (Document) -> Void
+    let onCancel: (ProjectImportPipeline.PendingProject) -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// The card that has the keyboard, for the arrow keys.
+    @State private var gridFocus = ProjectGridFocus()
 
     #if os(iOS)
     /// ⚠️ RENAME TAP-AWAY (iOS only) — which card is being renamed, shared with every card through the environment. See `HomeRenameTracker` in DocumentCard.swift.
@@ -472,25 +539,41 @@ struct DocumentsGrid: View {
     @State private var visibleHeight: CGFloat = 0
     #endif
 
+    /// How a card comes and goes. With Reduce Motion it only fades.
+    private var cardTransition: AnyTransition {
+        reduceMotion ? .opacity : .scale(scale: 0.9).combined(with: .opacity)
+    }
+
     var body: some View {
+        ScrollViewReader { proxy in
+            grid
+                .modifier(ProjectGridArrowKeys(focus: gridFocus, home: home, placeholders: placeholders.count, spacing: columns.first?.spacing ?? 0, scroll: proxy))
+        }
+        // The names suggested while a card is being renamed, drawn above the grid — see RenameSuggestions.swift.
+        .renameSuggestionsOverlay()
+    }
+
+    private var grid: some View {
         ScrollView {
             LazyVGrid(columns: columns, alignment: .leading, spacing: 16) {
                 // Newest first, like the projects themselves: the next project to be created sits right before the existing cards, so its real card appears where its placeholder was.
                 ForEach(placeholders.reversed()) { placeholder in
-                    NewProjectPlaceholderCard(name: placeholder.name)
-                        .transition(.scale(scale: 0.9).combined(with: .opacity))
+                    NewProjectPlaceholderCard(name: placeholder.name, onCancel: placeholder.canBeCancelled ? { onCancel(placeholder) } : nil)
+                        .transition(cardTransition)
                 }
                 ForEach(documents) { document in
                     DocumentGridItem(
                         document: document,
                         home: home,
+                        gridFocus: gridFocus,
                         onSelect: onSelect,
                         onDelete: onDelete,
                         onOptimize: onOptimize
                     )
-                    .transition(.scale(scale: 0.9).combined(with: .opacity))
+                    .transition(cardTransition)
                 }
             }
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { home.geometry.gridWidth = $0 }
             .padding()
             // The placeholders are view state, not a query result, so they need their own animation.
             .animation(.default, value: placeholders)
@@ -528,14 +611,13 @@ struct DocumentsGrid: View {
         .onTapGesture { renameTracker.endRename() }
         .environment(renameTracker)
         #endif
-        // The names suggested while a card is being renamed, drawn above the grid — see RenameSuggestions.swift.
-        .renameSuggestionsOverlay()
     }
 }
 
 struct DocumentGridItem: View {
     let document: Document
     let home: HomeSelectionContext
+    let gridFocus: ProjectGridFocus
     let onSelect: (Document) -> Void
     let onDelete: (Document) -> Void
     let onOptimize: (Document) -> Void
@@ -557,6 +639,7 @@ struct DocumentGridItem: View {
             onDelete: { onDelete(document) },
             onOptimize: { onOptimize(document) },
             home: home,
+            gridFocus: gridFocus,
             isSelected: isSelected,
             isSelecting: isSelecting
         )
@@ -568,46 +651,6 @@ struct DocumentGridItem: View {
         }
         .onAppear { geometry.cardAppeared(id) }
         .onDisappear { geometry.cardDisappeared(id) }
-        .accessibilityElement(children: .combine)
-        .modifier(DocumentCardAccessibilityLabel(document: document))
-        .accessibilityHint(accessibilityHint(isImporting: activity != nil, isSelecting: isSelecting))
-        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
-        .accessibilityAction(.default) {
-            if isSelecting {
-                home.choose(document, modifiers: [])
-            } else {
-                onSelect(document)
-            }
-        }
-    }
-
-    private func accessibilityHint(isImporting: Bool, isSelecting: Bool) -> Text {
-        if isSelecting { return Text("Selects this project") }
-        return isImporting ? Text("Importing. Activate to open the pages that are ready.") : Text("Activate to open project")
-    }
-}
-
-/// What VoiceOver says for a project card. Apart from `DocumentGridItem`, and given nothing but the project, because it looks at every page: that view is evaluated for every card on screen each time the selection changes, and a selection rectangle stalled for a tenth of a second at each card it reached.
-private struct DocumentCardAccessibilityLabel: ViewModifier {
-    let document: Document
-
-    func body(content: Content) -> some View {
-        content.accessibilityLabel(label)
-    }
-
-    private var label: String {
-        let emoji = document.emoji ?? ""
-        let emojiPrefix = emoji.isEmpty ? "" : "\(emoji), "
-        let pageCount = document.totalPages == 1
-            ? String(localized: "1 page")
-            : String(localized: "\(document.totalPages) pages")
-        // One read of the pages' small columns for both figures.
-        let pages = document.lightweightPages()
-        let modified = [pages.lazy.map(\.lastModified).max(), document.lastModified, document.createdAt].compactMap { $0 }.max() ?? document.createdAt
-        let dateString = modified.formatted(date: .abbreviated, time: .shortened)
-        let percentage = Document.percentReviewed(pages.count(where: \.isDone), of: document.totalPages)
-
-        return String(localized: "\(emojiPrefix)\(document.name), \(pageCount), \(percentage.formatted(.percent)) reviewed, last modified \(dateString)", comment: "VoiceOver label for a project card: emoji, name, page count, percent reviewed, last-modified date")
     }
 }
 
@@ -633,18 +676,40 @@ struct HomeSelectionCommands {
     let delete: () -> Void
 }
 
+/// A project that is on its way: waiting for its turn, or having its files read.
 struct NewProjectPlaceholderCard: View {
     /// The project's name when it is already known (a PDF waiting for its turn); otherwise "New Project".
     var name: String?
+    /// Calls the import off. `nil` where that can't be done here (`PendingProject.canBeCancelled`).
+    var onCancel: (() -> Void)?
+
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             ZStack {
                 RoundedRectangle(cornerRadius: 8)
                     .fill(Color.gray.opacity(0.1))
+                    .accessibilityHidden(true)
 
-                ProgressView()
-                    .controlSize(.large)
+                VStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.large)
+                        .accessibilityHidden(true)
+
+                    if let onCancel {
+                        Button(action: onCancel) {
+                            Text("Cancel")
+                                .font(.callout)
+                            #if os(iOS)
+                                // Large enough for a finger; it looks no larger.
+                                .frame(minWidth: 64, minHeight: 44)
+                                .contentShape(Rectangle())
+                            #endif
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
             }
             .aspectRatio(8.5/11, contentMode: .fit)
             .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -658,11 +723,22 @@ struct NewProjectPlaceholderCard: View {
             }
             .font(.headline)
             .foregroundStyle(.primary)
-            .lineLimit(1)
+            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+            .accessibilityLabel(name.map { Text("Preparing \($0)", comment: "VoiceOver label for a project that is waiting to be imported; placeholder is the project name") } ?? Text("Preparing new project"))
+            .accessibilityActions {
+                if let onCancel { Button("Cancel", action: onCancel) }
+            }
+            // Before the button, which is above it.
+            .accessibilitySortPriority(1)
         }
         .frame(maxHeight: .infinity, alignment: .top)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(name.map { Text("Preparing \($0)", comment: "VoiceOver label for a project that is waiting to be imported; placeholder is the project name") } ?? Text("Preparing new project"))
+        .contextMenu {
+            if let onCancel {
+                Button("Cancel", systemImage: "xmark", action: onCancel)
+            }
+        }
+        // Not merged into one element: the button would become what activating the card does.
+        .accessibilityElement(children: .contain)
     }
 }
 
@@ -690,29 +766,6 @@ struct AddProjectMenu: View {
         .help(isPreparingImport ? "Preparing import" : "Start a new project")
         .accessibilityLabel(isPreparingImport ? "Preparing import" : "Start Project")
         .accessibilityHint(isPreparingImport ? "Import in progress" : "Start a project using imported images from your photos or files")
-    }
-}
-
-// MARK: - Accessibility Side Effects
-
-/// Isolates the read of `pipeline.progress`
-private struct OCRProgressAnnouncer: ViewModifier {
-    private let pipeline = ProjectImportPipeline.shared
-    @State private var hasAnnouncedHalfway = false
-
-    func body(content: Content) -> some View {
-        content
-            .onChange(of: pipeline.progress) { oldValue, newValue in
-                // Progress dropping means a new import started — re-arm.
-                if newValue < oldValue {
-                    hasAnnouncedHalfway = false
-                }
-                // Announce when progress crosses 50%
-                if !hasAnnouncedHalfway && oldValue < 0.5 && newValue >= 0.5 {
-                    hasAnnouncedHalfway = true
-                    AccessibilityNotification.Announcement(String(localized: "Processing is \(50.formatted(.percent)) done.", comment: "VoiceOver announcement when OCR progress passes the halfway point")).post()
-                }
-            }
     }
 }
 

@@ -65,7 +65,8 @@ struct RichTextSidebar: View {
                 // Header with page info and formatting "toolbar"
                 VStack(alignment: .leading, spacing: 6) {
                     PageTextHeader(
-                        title: page.displayLabel.full,
+                        page: page,
+                        activity: activity,
                         canCopy: showsEditor,
                         isHeaderFocused: $isHeaderFocused,
                         onCopy: { copyCurrentPageText(page) }
@@ -97,21 +98,8 @@ struct RichTextSidebar: View {
                     }
                 case .recognized:
                     if let textController {
-                        // ⚠️ VoiceOver — not yet verified on device since the TextKit 2 migration: these SwiftUI accessibility labels/actions are attached to a representable, and custom actions don't always surface on the wrapped text view's accessibility element the way they did on TextEditor. If they're missing from the VoiceOver rotor/actions menu, reattach them as `accessibilityCustomActions` on PageTextView itself.
-                        PageTextEditor(controller: textController)
+                        editor(for: textController)
                             .background { OutsideChangeFollower(controller: textController) }
-                            .accessibilityLabel("Page text editor")
-                            .accessibilityHint("Use Actions menu to exit editor")
-                            .accessibilityAction(named: "Exit text editor") {
-                                // Move focus back to the header
-                                isHeaderFocused = true
-                            }
-                            .accessibilityAction(named: "Go to next page") {
-                                navigationState.nextPage()
-                            }
-                            .accessibilityAction(named: "Go to previous page") {
-                                navigationState.previousPage()
-                            }
                     } else {
                         Color.clear
                     }
@@ -161,6 +149,43 @@ struct RichTextSidebar: View {
         }
     }
 
+    private func editor(for controller: PageTextController) -> PageTextEditor {
+        #if os(macOS)
+        PageTextEditor(controller: controller, actions: editorActions, textScale: PageTextZoom.shared.scale)
+        #else
+        PageTextEditor(controller: controller, actions: editorActions)
+        #endif
+    }
+
+    /// What VoiceOver can do in the editor besides editing. ⚠️ The text view keeps these (see `PageTextEditorActions`): they get the binding and, weakly, the navigation, not this view.
+    private var editorActions: PageTextEditorActions {
+        let headerFocus = $isHeaderFocused
+        return PageTextEditorActions(
+            exit: { headerFocus.wrappedValue = true },
+            nextPage: { [weak navigationState] in Self.turnPage(in: navigationState, isForwards: true) },
+            previousPage: { [weak navigationState] in Self.turnPage(in: navigationState, isForwards: false) }
+        )
+    }
+
+    /// Turns the page, or says that there is none to turn to. The menu commands are disabled then; an action that did nothing would be silent.
+    private static func turnPage(in navigationState: NavigationState?, isForwards: Bool) {
+        guard let navigationState else { return }
+        guard isForwards ? navigationState.hasNext : navigationState.hasPrevious else {
+            // Going back in shuffled order follows the pages that were visited, whatever the filter says.
+            let isFiltered = navigationState.navigationSettings.usesFilteredNavigation && navigationState.isFilterActive && (isForwards || !navigationState.isRandomized)
+            let message = if !isFiltered {
+                String(localized: "No more pages", comment: "VoiceOver announcement: Go to next page or Go to previous page was chosen in the text editor on the last or first page")
+            } else if isForwards {
+                String(localized: "No more matching pages ahead")
+            } else {
+                String(localized: "No more matching pages behind")
+            }
+            AccessibilityNotification.Announcement(message).post()
+            return
+        }
+        if isForwards { navigationState.nextPage() } else { navigationState.previousPage() }
+    }
+
     /// Copies the current page's text (RTFD/RTF + plain text) to the pasteboard.
     /// Uses the live editor content so unsaved edits are included. Capture references are swapped for real images first so a paste into Notes/Pages shows the illustration.
     private func copyCurrentPageText(_ page: Page) {
@@ -199,11 +224,11 @@ private struct OutsideChangeFollower: View {
 
 // MARK: - Page Header
 
-/// The page's name at the top of the panel — "Page 2 of 10", or its printed number ("Page vii") — which copies the page's text when clicked.
-/// Owns the hover / focus / copy-confirmation state. Keeping it out of RichTextSidebar means pointing at the header doesn't re-run the editor.
+/// The page's name at the top of the panel — "Page 2 of 10", or its printed number ("Page vii") — which copies the page's text when clicked. While an import is still looking for the page's number, a spinner stands in its place, as in the page list.
+/// Owns the hover / focus / copy-confirmation state, and looks up the name. Keeping both out of RichTextSidebar means that pointing at the header, or an import that goes on to the next page, doesn't re-run the editor.
 struct PageTextHeader: View {
-    /// What the page is called (`PageDisplayLabel.full`).
-    let title: String
+    let page: Page
+    var activity: ImportActivity?
     /// Whether there is text to copy. A page that is waiting to be read, or was found empty, shows its name only.
     var canCopy = true
     @AccessibilityFocusState.Binding var isHeaderFocused: Bool
@@ -212,6 +237,7 @@ struct PageTextHeader: View {
     @State private var isHovered = false
     @State private var showCopyConfirmation = false
     @FocusState private var isFocused: Bool
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     /// Whether the share button should be visible (hovered or focused)
     private var isShareButtonVisible: Bool {
@@ -219,17 +245,22 @@ struct PageTextHeader: View {
     }
 
     var body: some View {
+        let label = page.displayLabel
+        let name = ImportActivity.name(of: page, otherwise: label, in: activity)
+        // Said in full, also where the number isn't known yet.
+        let title = name?.full ?? label.importOrder
         if canCopy {
             Button {
                 onCopy()
                 showCopyConfirmation = true
+                AccessibilityNotification.Announcement(String(localized: "Copied", comment: "VoiceOver announcement after the page's text was copied")).post()
                 Task {
                     try? await Task.sleep(for: .seconds(3))
                     showCopyConfirmation = false
                 }
             } label: {
                 HStack(spacing: 6) {
-                    titleText
+                    titleText(name)
 
                     Image(systemName: showCopyConfirmation ? "checkmark" : "doc.on.doc")
                         .font(.subheadline)
@@ -246,21 +277,32 @@ struct PageTextHeader: View {
                 isHovered = hovering
             }
             .accessibilityAddTraits(.isHeader)
-            .accessibilityLabel("Text Editor, \(title). Select to copy the page text.")
+            .accessibilityLabel(title)
             .accessibilityFocused($isHeaderFocused)
+            // VoiceOver's hint, too.
             .help("Copy the Current Page’s Text")
         } else {
-            titleText
+            titleText(name)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(title)
                 .accessibilityAddTraits(.isHeader)
                 .accessibilityFocused($isHeaderFocused)
         }
     }
 
-    private var titleText: some View {
-        Text(title)
-            .font(.headline)
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
+    private func titleText(_ name: PageDisplayLabel?) -> some View {
+        HStack(spacing: 6) {
+            if let name {
+                Text(name.full)
+            } else {
+                Text("Page")
+                ProgressView()
+                    .controlSize(.small)
+            }
+        }
+        .font(.headline)
+        .foregroundStyle(.secondary)
+        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
     }
 }
 
@@ -305,8 +347,6 @@ struct TextFormattingToolbar: View {
                 .accessibilityLabel("Strikethrough")
                 .help("Strikethrough (⌘⇧X)")
             }
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("Text formatting: Bold, Italic, Underline, Strikethrough")
 
             Spacer()
 
@@ -405,6 +445,8 @@ struct SmartCleanupPane: View {
             .disabled(isAnalyzing || options.isEmpty)
             .menuStyle(.borderlessButton)
             .accessibilityLabel("Smart Cleanup suggestions")
+            // The label takes the place of what is shown, which is where this is said.
+            .accessibilityValue(isAnalyzing ? Text("Checking\u{2026}") : options.isEmpty ? Text("No suggestions") : Text("\(options.count) suggestions"))
         }
         .padding()
     }
@@ -488,6 +530,7 @@ struct SmartCleanupPane: View {
         currentPageID: reading.persistentModelID,
         totalCount: 3
     )
+    activity.seenPageNumbers = [:]
 
     // One panel per state: pages 1–3, then the Import Status selection.
     return HStack(spacing: 0) {

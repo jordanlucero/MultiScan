@@ -140,6 +140,7 @@ struct AppleIntelligenceRequestControls: View {
                 TextField("", value: $options.topK, format: .number)
                     .frame(width: 90)
                     .multilineTextAlignment(.trailing)
+                    .accessibilityLabel("Top K")
                 Text("tokens")
             }
         }
@@ -148,17 +149,20 @@ struct AppleIntelligenceRequestControls: View {
                 TextField("", value: $options.probabilityThreshold, format: .number)
                     .frame(width: 90)
                     .multilineTextAlignment(.trailing)
+                    .accessibilityLabel("Probability threshold")
             }
         }
         LabeledContent("Temperature") {
             TextField("", value: $options.temperature, format: .number, prompt: Text("Default"))
                 .frame(width: 90)
                 .multilineTextAlignment(.trailing)
+                .accessibilityLabel("Temperature")
         }
         LabeledContent("Output limit") {
             TextField("", value: $options.maximumResponseTokens, format: .number, prompt: Text("None"))
                 .frame(width: 90)
                 .multilineTextAlignment(.trailing)
+                .accessibilityLabel("Output limit")
             Text("tokens")
         }
         Picker("Guardrails", selection: $options.guardrails) {
@@ -218,6 +222,7 @@ struct ModelServerOptionsSection: View {
                     ), format: .number, prompt: Text("Default"))
                     .frame(width: 90)
                     .multilineTextAlignment(.trailing)
+                    .accessibilityLabel("Context length")
                     Text("tokens")
                 }
                 HStack {
@@ -238,6 +243,7 @@ struct ModelServerOptionsSection: View {
                 ), format: .number, prompt: Text("None"))
                 .frame(width: 90)
                 .multilineTextAlignment(.trailing)
+                .accessibilityLabel("Output limit")
                 Text("tokens")
             }
             Picker("Page image size", selection: $settings.serverImageMaxPixelSize) {
@@ -303,12 +309,21 @@ struct ModelServerOptionsSection: View {
         return warnings
     }
 
-    /// Asks the server what it has now (after a load or unload).
-    private func refreshCatalog() async {
+    /// Asks the server what it has now (after a load or unload). Returns whether it answered.
+    private func refreshCatalog() async -> Bool {
         let base = settings.serverBaseURL
         guard let fetched = try? await ModelServerAPI.catalog(baseURL: base, apiKey: settings.serverAPIKey, timeout: 3),
-              base == settings.serverBaseURL else { return }
+              base == settings.serverBaseURL else { return false }
         catalog = fetched
+        return true
+    }
+
+    /// A load or unload on the server at `base` is over, one way or the other. VoiceOver says how it ended, which the section shows away from the button; not before the server has been asked, because `modelStatus` goes by the catalog, and not about another server chosen meanwhile.
+    private func finishOperation(on base: URL) async {
+        modelOperation = nil
+        let isCatalogCurrent = await refreshCatalog()
+        guard base == settings.serverBaseURL, let outcome = operationError ?? (isCatalogCurrent ? modelStatus : nil) else { return }
+        AccessibilityNotification.Announcement(outcome).post()
     }
 
     /// Loads the model with the context length set here. `reloads`: it is in memory already, and those copies are unloaded first, so there are never two.
@@ -336,8 +351,7 @@ struct ModelServerOptionsSection: View {
             } catch {
                 operationError = error.localizedDescription
             }
-            modelOperation = nil
-            await refreshCatalog()
+            await finishOperation(on: base)
         }
     }
 
@@ -355,8 +369,7 @@ struct ModelServerOptionsSection: View {
             } catch {
                 operationError = error.localizedDescription
             }
-            modelOperation = nil
-            await refreshCatalog()
+            await finishOperation(on: base)
         }
     }
 }
@@ -375,6 +388,7 @@ struct TranscriptionPromptSection: View {
             TextEditor(text: $settings.transcriptionPrompt)
                 .font(.caption.monospaced())
                 .frame(minHeight: 120)
+                .accessibilityLabel("Prompt")
             HStack {
                 Button("Reset to Default") { settings.resetPrompt() }
                 Spacer()
@@ -382,6 +396,7 @@ struct TranscriptionPromptSection: View {
                     TextField("", value: $settings.transformerTimeout, format: .number)
                         .frame(width: 60)
                         .multilineTextAlignment(.trailing)
+                        .accessibilityLabel("Timeout per page")
                     Text("s")
                 }
             }

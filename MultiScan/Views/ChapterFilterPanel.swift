@@ -136,10 +136,10 @@ struct ChapterFilterPanel: View {
         #if os(macOS)
         .help(option.displayTitle)
         #endif
-        .accessibilityElement(children: .ignore)
+        // ⚠️ Not `accessibilityElement(children: .ignore)`: that makes a new element, which doesn't have the button's action.
         .accessibilityLabel(option.displayTitle)
         .accessibilityValue(option.pageCount == 1 ? "1 page" : "\(option.pageCount) pages")
-        .accessibilityAddTraits(isShown ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAddTraits(isShown ? .isSelected : [])
     }
 
     #if os(macOS)
@@ -184,7 +184,7 @@ struct ChapterFilterPanel: View {
         }
         .overlay {
             if listed.isEmpty {
-                Text("No Matches", comment: "Chapter filter panel: the search lists no chapter")
+                Text("No Matches", comment: "Shown in place of a list when a search or a filter leaves nothing of it: no chapter in the chapter filter panel, no page in the page lists")
                     .foregroundStyle(.secondary)
             }
         }

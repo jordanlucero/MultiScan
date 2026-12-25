@@ -10,6 +10,11 @@
 //  3. The pointer over a found area highlights it and puts the button in its middle. A click on a highlighted area — or anywhere else on the page — makes a selection there instead: a rectangle with handles, for when what was found isn't quite the picture. On the Mac a drag draws one.
 //  4. The button crops that area out of the picture on screen (`CaptureService.crop`, off the main actor), stores it as a `PageCapture` (or updates the one being recaptured), and tells the review view, which puts the reference into the page's text and takes the overlay down. Cancel or Escape while that is under way calls it off (`cancel()`): nothing is stored, and an illustration being recaptured keeps the picture it had. Turning to another page or closing the project does not — the area was asked for, and is stored all the same.
 //
+//  ## Without a pointer
+//  - **Keyboard** (with the system's Keyboard Navigation on): Tab goes to the button of every found area, which shows itself and highlights its area while it has the keyboard, to the handles of the selection, which answer the arrow keys, and to the selection's button.
+//  - **VoiceOver, Switch Control**: every found area is an element that adds it, or takes it up as the selection (Adjust); so are the selection and its handles. The status is announced (`ReviewStatus.announcement`), with the number of pictures found.
+//  - **"Select Area"** in the status bar is what a click on bare page is: a rectangle, in the middle of what is in view. It is there when nothing was found, and otherwise only for someone who got here in one of these two ways.
+//
 //  Everything is in **normalized, upper-left-origin coordinates of the page as displayed** — the space `PageCapture.normalizedRect` is stored in, so a recapture starts exactly where the old one was.
 //
 //  ## Perspective
@@ -21,7 +26,7 @@
 //
 //  There is no draft checkbox here: an illustration is marked as a draft from its own menu in the editor.
 //
-//  ⚠️ Not yet tried by a person: the button, handles and rulers with a Mac's pointer (and Escape), an iPad with a pointer, and VoiceOver on the rulers. (`ViewerOverlayTests` covers the pointer's path; iPhone and iPad were tried in the simulator.)
+//  ⚠️ Not yet tried by a person: the button, handles and rulers with a Mac's pointer (and Escape), an iPad with a pointer, and all of it with VoiceOver and with the keyboard. (`ViewerOverlayTests` covers the pointer's path; iPhone and iPad were tried in the simulator.)
 //
 
 import SwiftUI
@@ -85,6 +90,10 @@ final class ArtworkCaptureSession: ReviewOverlay, ViewerPointerResponder {
     private(set) var pointerEdges: Edge.Set = []
     /// The pointer is on the rulers: what is under them on the page is not what it points at.
     private(set) var isPointerOnControls = false
+    /// Someone is here with the keyboard, VoiceOver or Switch Control: "Select Area" is offered beside what was found, too. A pointer needs no button for that.
+    private(set) var isUsedWithoutPointer = false
+    /// Counts the times a selection was made otherwise than with the pointer: the view moves VoiceOver, or the keyboard, to it.
+    private(set) var selectionRequest = 0
 
     /// Called with the stored capture — new, or the updated one — once it exists.
     @ObservationIgnored var onCapture: ((PageCapture, _ isNew: Bool) -> Void)?
@@ -93,6 +102,10 @@ final class ArtworkCaptureSession: ReviewOverlay, ViewerPointerResponder {
     /// The picture on screen: what is looked at, and what a capture is cut from.
     @ObservationIgnored private var picture: CGImage?
     @ObservationIgnored private var pictureID: ProcessedPageImage.ContentID?
+    /// Where the picture is on screen, for a rectangle opened in the middle of what is in view. Set by the view.
+    @ObservationIgnored weak var viewport: ViewerViewport?
+    /// How far down the status bar reaches, which is a good part of an iPhone's page at the largest text sizes. A new selection opens below it.
+    @ObservationIgnored var statusBarHeight: CGFloat = 0
     /// Where the pointer was last, for when what is under it changes without it moving.
     @ObservationIgnored private var lastPointer: CGPoint?
     @ObservationIgnored private var drag: Drag?
@@ -180,32 +193,51 @@ final class ArtworkCaptureSession: ReviewOverlay, ViewerPointerResponder {
 
     // MARK: ReviewOverlay
 
+    /// The titles say what the pointer does; what is announced instead says what there is.
     var status: ReviewStatus? {
         if selection != nil {
-            return ReviewStatus(title: String(localized: "Drag the handles to adjust", comment: "Status while capturing artwork, with a selection rectangle on the page"), action: ReviewStatus.cancel)
+            return ReviewStatus(
+                title: String(localized: "Drag the handles to adjust", comment: "Status while capturing artwork, with a selection rectangle on the page"),
+                action: ReviewStatus.cancel,
+                // Made without the pointer, VoiceOver is moved to it and says what it is.
+                announcement: selectionRequest > 0 ? "" : String(localized: "Area selected", comment: "VoiceOver announcement while capturing artwork: a selection rectangle has appeared on the page")
+            )
         }
         if isLooking {
             return ReviewStatus(title: String(localized: "Looking for artwork…", comment: "Status while the page is searched for pictures"), showsActivity: true, action: ReviewStatus.cancel)
         }
+        if regions.isEmpty {
+            #if os(macOS)
+            let detail = String(localized: "Click the page to select an area.")
+            #else
+            let detail = String(localized: "Tap the page to select an area.")
+            #endif
+            return ReviewStatus(
+                title: String(localized: "No artwork found", comment: "Status while capturing artwork: nothing on the page was recognized as a picture"),
+                detail: detail,
+                action: ReviewStatus.cancel,
+                secondaryAction: selectAreaAction,
+                announcement: String(localized: "No artwork found. You can select an area instead.", comment: "VoiceOver announcement while capturing artwork: nothing on the page was recognized as a picture. “Select Area” is the button for it")
+            )
+        }
         #if os(macOS)
-        if regions.isEmpty {
-            return ReviewStatus(
-                title: String(localized: "No artwork found", comment: "Status while capturing artwork: nothing on the page was recognized as a picture"),
-                detail: String(localized: "Click the page to select an area."),
-                action: ReviewStatus.cancel
-            )
-        }
-        return ReviewStatus(title: String(localized: "Hover over artwork", comment: "Status while capturing artwork on a Mac: the pictures found on the page react to the pointer"), action: ReviewStatus.cancel)
+        let title = String(localized: "Hover over artwork", comment: "Status while capturing artwork on a Mac: the pictures found on the page react to the pointer")
         #else
-        if regions.isEmpty {
-            return ReviewStatus(
-                title: String(localized: "No artwork found", comment: "Status while capturing artwork: nothing on the page was recognized as a picture"),
-                detail: String(localized: "Tap the page to select an area."),
-                action: ReviewStatus.cancel
-            )
-        }
-        return ReviewStatus(title: String(localized: "Tap artwork", comment: "Status while capturing artwork on a touch screen: the pictures found on the page react to a tap"), action: ReviewStatus.cancel)
+        let title = String(localized: "Tap artwork", comment: "Status while capturing artwork on a touch screen: the pictures found on the page react to a tap")
         #endif
+        return ReviewStatus(
+            title: title,
+            action: ReviewStatus.cancel,
+            secondaryAction: isUsedWithoutPointer ? selectAreaAction : nil,
+            announcement: String(localized: "\(regions.count) pictures found", comment: "VoiceOver announcement while capturing artwork: how many pictures were found on the page")
+        )
+    }
+
+    private var selectAreaAction: ReviewStatus.Action {
+        ReviewStatus.Action(
+            title: String(localized: "Select Area", comment: "Button in the status bar while capturing artwork: puts a selection rectangle on the page, to be adjusted"),
+            perform: { [weak self] in self?.selectArea() }
+        )
     }
 
     func content(over picture: ProcessedPageImage, in viewport: ViewerViewport) -> AnyView {
@@ -344,10 +376,14 @@ final class ArtworkCaptureSession: ReviewOverlay, ViewerPointerResponder {
                 highlight(region.id)
             }
         } else if location.isOnPicture {
-            withAnimation(.smooth(duration: 0.3)) {
-                highlightedRegionID = nil
-                selection = Selection(rect: Self.seedRect(around: location.point), source: .seed(location.point))
-            }
+            openSelection(around: location.point)
+        }
+    }
+
+    private func openSelection(around point: CGPoint) {
+        withAnimation(.smooth(duration: 0.3)) {
+            highlightedRegionID = nil
+            selection = Selection(rect: Self.seedRect(around: point), source: .seed(point))
         }
     }
 
@@ -402,6 +438,27 @@ final class ArtworkCaptureSession: ReviewOverlay, ViewerPointerResponder {
         }
     }
 
+    // MARK: Without a pointer
+
+    /// Someone is here with the keyboard, VoiceOver or Switch Control.
+    func useWithoutPointer() {
+        if !isUsedWithoutPointer { isUsedWithoutPointer = true }
+    }
+
+    /// Takes a found area up as the selection, to be adjusted: a click on a highlighted one.
+    func adjust(_ region: Region) {
+        guard !isCapturing else { return }
+        selectionRequest += 1
+        select(region)
+    }
+
+    /// Opens a rectangle in the middle of what is in view: a click on bare page.
+    func selectArea() {
+        guard !isCapturing else { return }
+        selectionRequest += 1
+        openSelection(around: viewport?.visibleCenter(below: statusBarHeight) ?? CGPoint(x: 0.5, y: 0.5))
+    }
+
     /// A handle was dragged: `change` is made to the selection as it is now, which another finger may have changed since it was last drawn (`SelectionHandles.onResize`).
     func resizeSelection(_ change: (CGRect) -> CGRect) {
         guard let rect = selection?.rect else { return }
@@ -410,6 +467,13 @@ final class ArtworkCaptureSession: ReviewOverlay, ViewerPointerResponder {
     }
 
     // MARK: Capturing
+
+    /// A found area is added as it is. It stays highlighted meanwhile: its button loses the keyboard as soon as it is busy, and would go.
+    func capture(_ region: Region) {
+        guard !isCapturing else { return }
+        highlight(region.id)
+        capture(region.rect)
+    }
 
     /// Cuts `rect` out of the picture on screen — as it is shown, turned or not — and stores it: `CaptureService.crop`, then `store`; the review view puts it into the text.
     func capture(_ rect: CGRect) {
@@ -514,7 +578,7 @@ nonisolated enum CaptureService {
         let updated = NSAttributedString(attributedString: text)
         page.attributedText = updated
         if let document = page.document {
-            TextExportCacheService.updateEntry(pageNumber: page.pageNumber, attributedText: updated, pageLastModified: page.lastModified, in: document)
+            TextExportCacheService.updateEntry(pageNumber: page.pageNumber, attributedText: updated, encoded: page.richTextData, pageLastModified: page.lastModified, in: document)
         }
         page.modelContext?.saveOrReport()
     }
@@ -528,6 +592,18 @@ struct ArtworkCaptureOverlay: View {
     let picture: ProcessedPageImage
     let viewport: ViewerViewport
 
+    /// What has the keyboard, of the buttons on the page.
+    private enum KeyboardFocus: Hashable {
+        case region(ArtworkCaptureSession.Region.ID)
+        case selection
+    }
+
+    @FocusState private var keyboardFocus: KeyboardFocus?
+    @AccessibilityFocusState private var isSelectionFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
+    @Environment(\.accessibilitySwitchControlEnabled) private var switchControlEnabled
+
     var body: some View {
         ZStack {
             if viewport.hasPicture {
@@ -540,7 +616,29 @@ struct ArtworkCaptureOverlay: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: picture.contentID) {
+            session.viewport = viewport
             await session.look(at: picture)
+        }
+        .onChange(of: voiceOverEnabled || switchControlEnabled, initial: true) { _, isAssisted in
+            if isAssisted { session.useWithoutPointer() }
+        }
+        .onChange(of: keyboardFocus) { _, focus in
+            guard case .region(let id) = focus else { return }
+            session.useWithoutPointer()
+            // The page may be zoomed in somewhere else.
+            if let region = session.offeredRegions.first(where: { $0.id == id }) { viewport.reveal(region.rect, animated: !reduceMotion) }
+        }
+        .task(id: session.selectionRequest) {
+            // Made without the pointer: what was used for it, an area or a button of the status bar, is gone.
+            guard session.selectionRequest > 0 else { return }
+            // The selection has only just been put there.
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled else { return }
+            if voiceOverEnabled || switchControlEnabled {
+                isSelectionFocused = true
+            } else {
+                keyboardFocus = .selection
+            }
         }
         .onChange(of: ObjectIdentifier(picture.cgImage)) {
             session.use(picture)
@@ -558,10 +656,15 @@ struct ArtworkCaptureOverlay: View {
         return result
     }
 
+    /// The area in question: under the pointer, or with the keyboard on its button.
+    private func isHighlighted(_ region: ArtworkCaptureSession.Region) -> Bool {
+        session.highlightedRegionID == region.id || keyboardFocus == .region(region.id)
+    }
+
     private var outlines: some View {
         ZStack {
             ForEach(session.offeredRegions) { region in
-                PictureAreaOutline(isHighlighted: session.highlightedRegionID == region.id)
+                PictureAreaOutline(isHighlighted: isHighlighted(region))
                     .placed(over: region.rect, in: viewport)
                     .transition(.opacity)
             }
@@ -579,22 +682,27 @@ struct ArtworkCaptureOverlay: View {
     /// What VoiceOver finds on the page: every found area and the selection, each of which it can add. Views of their own, with nothing to see, so that what is drawn can change without what is found changing with it.
     private var accessibilityAreas: some View {
         let regions = session.offeredRegions
+        let hint = session.existingCapture == nil ? Text("Adds this area to the page text as an illustration.") : Text("Replaces the illustration with this area.")
         return ZStack {
             ForEach(Array(regions.enumerated()), id: \.element.id) { index, region in
                 Color.clear
                     .accessibilityElement()
                     .accessibilityLabel(String(localized: "Artwork \(index + 1) of \(regions.count)", comment: "VoiceOver: one of the pictures found on the page while capturing artwork"))
-                    .accessibilityHint(session.existingCapture == nil ? Text("Adds this area to the page text as an illustration.") : Text("Replaces the illustration with this area."))
+                    .accessibilityHint(hint)
                     .accessibilityAddTraits(.isButton)
-                    .accessibilityAction { session.capture(region.rect) }
+                    .accessibilityAction { session.capture(region) }
+                    .accessibilityAction(named: Text("Adjust")) { session.adjust(region) }
                     .placed(over: region.rect, in: viewport)
             }
             if let selection = session.selection {
                 Color.clear
                     .accessibilityElement()
                     .accessibilityLabel("Selection")
+                    .accessibilityValue(sizeText(of: selection.rect))
+                    .accessibilityHint(hint)
                     .accessibilityAddTraits(.isButton)
                     .accessibilityAction { session.capture(selection.rect) }
+                    .accessibilityFocused($isSelectionFocused)
                     .placed(over: selection.rect, in: viewport)
             }
         }
@@ -602,24 +710,39 @@ struct ArtworkCaptureOverlay: View {
         .allowsHitTesting(false)
     }
 
+    private func sizeText(of rect: CGRect) -> String {
+        let percent = FloatingPointFormatStyle<Double>.Percent.percent.precision(.fractionLength(0))
+        return String(localized: "\(Double(rect.width).formatted(percent)) wide, \(Double(rect.height).formatted(percent)) high", comment: "VoiceOver, on the selection rectangle while capturing artwork: its size. The placeholders are percentages of the page’s width and height")
+    }
+
     private var controls: some View {
         ZStack {
-            if let region = session.highlightedRegion {
+            // Every area has its button, all the time, and only the one in question shows it: the keyboard can go to one that can't be seen, but not to one that isn't there. (Tried on macOS 27.4: neither the opacity nor `allowsHitTesting` keeps it away.)
+            ForEach(session.offeredRegions) { region in
+                let isShown = isHighlighted(region)
                 PictureAreaButton(title: session.actionTitle, isBusy: session.isCapturing) {
-                    session.capture(region.rect)
+                    session.capture(region)
                 }
-                .position(PictureAreaButton.center(for: viewport.frame(of: region.rect), in: viewport.visibleFrame))
-                .transition(.scale(scale: 0.85).combined(with: .opacity))
-                .id(region.id)
+                .focused($keyboardFocus, equals: .region(region.id))
+                .scaleEffect(isShown || reduceMotion ? 1 : 0.85)
+                .opacity(isShown ? 1 : 0)
+                .animation(.snappy(duration: 0.25), value: isShown)
+                .allowsHitTesting(isShown)
+                // Unseen, it would be a second element for an area that has one (`accessibilityAreas`).
+                .accessibilityHidden(!isShown)
+                .placedAsButton(for: viewport.frame(of: region.rect), in: viewport.visibleFrame)
+                .transition(.opacity)
             }
             if let selection = session.selection {
-                SelectionHandles(rect: selection.rect, viewport: viewport) { session.resizeSelection($0) }
+                // Weakly: the handles take the arrow keys, and SwiftUI keeps what does after it has gone (`PageListKeys`).
+                SelectionHandles(rect: selection.rect, viewport: viewport) { [weak session] in session?.resizeSelection($0) }
                     .transition(.opacity)
                 PictureAreaButton(title: session.actionTitle, isBusy: session.isCapturing) {
                     session.capture(selection.rect)
                 }
-                .position(PictureAreaButton.center(for: viewport.frame(of: selection.rect), in: viewport.visibleFrame))
-                .transition(.scale(scale: 0.85).combined(with: .opacity))
+                .focused($keyboardFocus, equals: .selection)
+                .placedAsButton(for: viewport.frame(of: selection.rect), in: viewport.visibleFrame)
+                .transition(reduceMotion ? AnyTransition.opacity : .scale(scale: 0.85).combined(with: .opacity))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

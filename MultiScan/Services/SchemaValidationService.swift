@@ -371,9 +371,15 @@ enum SchemaValidationService {
     }
 
     private static func renumberPages(in document: Document) {
-        for (index, page) in document.sortedPages.enumerated() where page.pageNumber != index + 1 {
+        let pages = document.sortedPages
+        let numbersDiffer = Set(pages.map(\.pageNumber)).count == pages.count
+        var newNumbers: [Int: Int] = [:]
+        for (index, page) in pages.enumerated() where page.pageNumber != index + 1 {
+            newNumbers[page.pageNumber] = index + 1
             page.pageNumber = index + 1
         }
+        // The export cache knows its entries by the number, and one that doesn't fit is read past by every export from then on. Two pages that had one number can't be told apart in it, so then it stays as it is, and is never taken for current.
+        if numbersDiffer, !newNumbers.isEmpty { TextExportCacheService.renumberEntries(newNumbers, in: document) }
     }
 
     // MARK: - Orphan Page Quarantine

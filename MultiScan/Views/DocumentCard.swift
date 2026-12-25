@@ -8,7 +8,9 @@
 //
 //  While the name is being edited, the on-device model's suggestions for it appear beside the field, one after another (`DocumentCardName`, `RenameSuggestions.swift`); choosing one renames the project.
 //
-//  **Selecting.** Home hands every card the selection (`HomeSelectionContext`, see `ProjectSelection.swift`): on the Mac a click selects the card — ⌘ and ⇧ build a selection, a double-click still opens — and on iOS a tap selects while Select mode is on. A selected card is tinted and its thumbnail outlined; in Select mode every card carries a selection circle. The context menu of a card that is part of a selection is the selection's menu.
+//  **Selecting.** Home hands every card the selection (`HomeSelectionContext`, see `ProjectSelection.swift`): on the Mac a click selects the card — ⌘ and ⇧ build a selection, a double-click still opens; from the keyboard the arrow keys go from card to card (`ProjectGridFocus`), Space selects and Return opens — and on iOS a tap selects while Select mode is on. A selected card is tinted and its thumbnail outlined; in Select mode every card carries a selection circle. The context menu of a card that is part of a selection is the selection's menu.
+//
+//  **For VoiceOver** a card is one element: the name and the figures as its label, what is happening to the project as its value, the menu's commands as its actions. While the name is being edited it is a group instead, because a text field merged into one element can't be moved to or read.
 //
 //  The card is split into small views on purpose: each owns the state that changes it (hover, the rename field, import progress, the iCloud spinner), so a progress tick or a keystroke re-evaluates one small body rather than the card.
 //
@@ -28,6 +30,8 @@ struct DocumentCard: View {
     let onOptimize: () -> Void
     /// Home's selection, where the card can be selected; `nil` where it stands alone (previews).
     var home: HomeSelectionContext? = nil
+    /// Which card has the keyboard and which is to have it, for the arrow keys; `nil` where the card stands alone.
+    var gridFocus: ProjectGridFocus? = nil
     /// One of the selected projects.
     var isSelected = false
     /// Select mode (iOS): the card carries a selection circle and a tap selects it.
@@ -46,6 +50,8 @@ struct DocumentCard: View {
 
     // Keyboard focus state
     @FocusState private var isCardFocused: Bool
+    /// The card got the keyboard from a click or a tap and no key has been pressed on it since (see `focusEffectDisabled` in `body`).
+    @State private var focusCameFromClick = false
 
     // Export panel state
     @State private var showingExportPanel = false
@@ -126,6 +132,7 @@ struct DocumentCard: View {
         // Taps inside the name field itself don't arrive here: the field's own text interaction takes them (checked in the simulator), so placing the cursor doesn't end the rename. If a future SwiftUI changes that, this is the line that would start ending renames on every tap in the field.
         // In Select mode the tap selects the card or deselects it. So does a tap with ⌘ or ⇧ held on a hardware keyboard, which turns the mode on (the keys are noted as the touch goes down — `ProjectGridTouchInteractions`).
         .onTapGesture {
+            focusCameFromClick = true
             if let renameTracker, renameTracker.renamingProject != nil {
                 renameTracker.endRename()
             } else if let home, isSelecting || !home.geometry.touchModifiers.isEmpty {
@@ -142,6 +149,7 @@ struct DocumentCard: View {
             openProject()
         }
         .simultaneousGesture(TapGesture().onEnded {
+            focusCameFromClick = true
             home?.choose(document, modifiers: .current)
         })
         #endif
@@ -158,11 +166,28 @@ struct DocumentCard: View {
         }
         .focusable()
         .focused($isCardFocused)
-        // A click gives the card the keyboard as well as selecting it; the selected look says both, and a focus ring around a tinted, outlined card was a third outline. (A card reached with Tab that isn't selected still shows its ring.)
-        .focusEffectDisabled(isSelected)
-        .onKeyPress(keys: [.return, .space], phases: .down) { _ in
+        // A click gives the card the keyboard as well as selecting it; the selected look says both, and a focus ring around a tinted, outlined card was a third outline. Only after a click, though: someone going through the cards with Tab or the arrow keys, several of them selected, has nothing but the ring to say which one the next key is for.
+        .focusEffectDisabled(isSelected && focusCameFromClick)
+        .onChange(of: isCardFocused) { _, isFocused in
+            if !isFocused { focusCameFromClick = false }
+        }
+        .modifier(ProjectGridFocusLanding(
+            id: document.persistentModelID,
+            focus: gridFocus,
+            isFocused: $isCardFocused,
+            isFocusInside: isNameFieldFocused || isMenuButtonFocused || isEmojiFieldFocused
+        ))
+        .onKeyPress(keys: [.return, .space], phases: .down) { press in
             // Let focused child elements handle their own activation
             guard !isMenuButtonFocused && !isNameFieldFocused && !isEmojiFieldFocused else { return .ignored }
+            focusCameFromClick = false
+            #if os(macOS)
+            // Space adds the project to the selection or takes it out, as a ⌘-click does; without it several projects could be chosen only with a pointer. Return opens.
+            if press.key == .space, let home {
+                home.choose(document, modifiers: .command)
+                return .handled
+            }
+            #endif
             // In Select mode (iOS) a key does what a tap does.
             if isSelecting, let home {
                 home.choose(document, modifiers: [])
@@ -188,6 +213,38 @@ struct DocumentCard: View {
         .optimizeImagesConfirmation(isPresented: $showingOptimizeConfirmation, optimize: onOptimize)
         // Onscreen awareness: lets Siri/Apple Intelligence refer to a visible project.
         .appEntityIdentifier(document.uuid.map { EntityIdentifier(for: ProjectEntity.self, identifier: $0) })
+        // One element — except while the name is being edited: merged into the card, the text field was no element of its own, and activating the card opened the project in the middle of the rename. One modifier with another value, and `isEnabled:` for the rest, because an `if` around the card would make a new text field, which ends the rename.
+        .accessibilityElement(children: isEditingName ? .contain : .combine)
+        .modifier(DocumentCardAccessibilityLabel(document: document, isEnabled: !isEditingName))
+        .modifier(DocumentCardAccessibilityValue(document: document, activity: activity, isEnabled: !isEditingName))
+        .accessibilityHint(accessibilityHint, isEnabled: !isEditingName)
+        .accessibilityAddTraits(isEditingName ? [] : isSelected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction(.default) {
+            guard !isEditingName else { return }
+            if isSelecting, let home {
+                home.choose(document, modifiers: [])
+            } else {
+                openProject()
+            }
+        }
+        .accessibilityActions {
+            if !isEditingName {
+                DocumentCardAccessibilityActions(
+                    document: document,
+                    isProcessing: isProcessing,
+                    home: home,
+                    onRename: startEditing,
+                    onExport: { showingExportPanel = true },
+                    onOptimize: { showingOptimizeConfirmation = true },
+                    onDelete: { showingDeleteConfirmation = true }
+                )
+            }
+        }
+    }
+
+    private var accessibilityHint: Text {
+        if isSelecting { return Text("Selects this project") }
+        return isProcessing ? Text("Importing. Activate to open the pages that are ready.") : Text("Activate to open project")
     }
 
     private func startEditing() {
@@ -297,8 +354,114 @@ struct DocumentCardContextMenu: View {
                     }
                 }
             }
+            #else
+            // What Space and a ⌘-click do, where it can be found.
+            if let home {
+                Section {
+                    DocumentCardSelectButton(document: document, home: home)
+                }
+            }
             #endif
         }
+    }
+}
+
+/// "Select" or "Deselect": adds the project to the selection or takes it out. (On iOS that turns Select mode on.)
+struct DocumentCardSelectButton: View {
+    let document: Document
+    let home: HomeSelectionContext
+
+    var body: some View {
+        let isSelected = home.selection.contains(document.persistentModelID)
+        Button {
+            withAnimation { home.choose(document, modifiers: .command) }
+        } label: {
+            if isSelected {
+                Label("Deselect", systemImage: "circle")
+            } else {
+                Label("Select", systemImage: "checkmark.circle")
+            }
+        }
+    }
+}
+
+// MARK: - Accessibility
+
+/// The card's commands as VoiceOver and Switch Control list them: what the context menu offers, without what isn't a command (a menu's dividers and "Using 3 MB"). What can't be done now is left out.
+///
+/// A view of its own for the same reason as `DocumentCardContextMenu`: the card doesn't read the selection.
+struct DocumentCardAccessibilityActions: View {
+    let document: Document
+    let isProcessing: Bool
+    let home: HomeSelectionContext?
+    let onRename: () -> Void
+    let onExport: () -> Void
+    let onOptimize: () -> Void
+    let onDelete: () -> Void
+
+    var body: some View {
+        if let home, home.showsSelectionMenu(for: document) {
+            ProjectSelectionAccessibilityActions(documents: home.selectedDocuments, actions: home.actions)
+        } else {
+            Button("Rename…", action: onRename)
+            if !isProcessing {
+                Button("Export Project Text…", action: onExport)
+                if !ImageOptimizer.shared.isOptimizing(document) {
+                    Button("Optimize Images…", action: onOptimize)
+                }
+            }
+            Button("Delete…", action: onDelete)
+        }
+        // In Select mode (iOS) activating the card does this.
+        if let home, !home.selection.isSelecting {
+            DocumentCardSelectButton(document: document, home: home)
+        }
+    }
+}
+
+/// What VoiceOver says for a project card. Apart from `DocumentCard`, and given nothing but the project and whether to say it, because it looks at every page: the card is evaluated each time the selection changes, and a selection rectangle stalled for a tenth of a second at each card it reached.
+private struct DocumentCardAccessibilityLabel: ViewModifier {
+    let document: Document
+    let isEnabled: Bool
+
+    func body(content: Content) -> some View {
+        content.accessibilityLabel(label, isEnabled: isEnabled)
+    }
+
+    private var label: String {
+        let emoji = document.emoji ?? ""
+        let emojiPrefix = emoji.isEmpty ? "" : "\(emoji), "
+        let pageCount = document.totalPages == 1
+            ? String(localized: "1 page")
+            : String(localized: "\(document.totalPages) pages")
+        // One read of the pages' small columns for both figures.
+        let pages = document.lightweightPages()
+        let modified = [pages.lazy.map(\.lastModified).max(), document.lastModified, document.createdAt].compactMap { $0 }.max() ?? document.createdAt
+        let dateString = modified.formatted(date: .abbreviated, time: .shortened)
+        let percentage = Document.percentReviewed(pages.count(where: \.isDone), of: document.totalPages)
+
+        return String(localized: "\(emojiPrefix)\(document.name), \(pageCount), \(percentage.formatted(.percent)) reviewed, last modified \(dateString)", comment: "VoiceOver label for a project card: emoji, name, page count, percent reviewed, last-modified date")
+    }
+}
+
+/// What is happening to the project — an import, a download, its images being optimized — as the card's value: what the fill and the spinner show. Apart from the label, which looks at every page and must not do so again at each step of an import.
+///
+/// Set also when there is nothing to say. Merged into one element, the card otherwise takes the value of a button inside it, and every card's was "Default document icon".
+private struct DocumentCardAccessibilityValue: ViewModifier {
+    let document: Document
+    let activity: ImportActivity?
+    let isEnabled: Bool
+
+    func body(content: Content) -> some View {
+        content.accessibilityValue(value, isEnabled: isEnabled)
+    }
+
+    private var value: Text {
+        if let activity {
+            let progress = Int(activity.fraction * 100).formatted(.percent)
+            return Text("Importing, \(progress)", comment: "VoiceOver value of a project card while the project is being imported; the placeholder is the share of pages read, e.g. 45%")
+        }
+        return DocumentCardWork.current(for: document, isImporting: false)?.label ?? Text(verbatim: "")
     }
 }
 
@@ -426,7 +589,8 @@ struct DocumentCardMenuButton: View {
         } label: {
             Image(systemName: "ellipsis.circle.fill")
                 .font(.title3)
-                .frame(width: 28, height: 28)
+                // As large as the symbol where that is larger, or it lies over the name beside it.
+                .frame(minWidth: 28, minHeight: 28)
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
@@ -464,12 +628,17 @@ struct DocumentCardName: View {
     /// The model's names for this project, in the order they arrived. Only while the field is open.
     @State private var suggestions: [String] = []
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     var body: some View {
         if isEditing {
             TextField("Project Name", text: $editedName)
                 .textFieldStyle(.plain)
                 .font(.headline)
                 .focused($isFieldFocused)
+                .accessibilityLabel("Project Name")
+                // Without a pointer: the arrow keys and VoiceOver's actions. (Tab ends the rename, below.)
+                .renameSuggestionKeys(suggestions, text: $editedName, choose: rename(to:))
                 .onSubmit { commitRename() }
                 // Focus leaving the field ends the rename and keeps what was typed, as in Finder and Files: clicking another card or the search field, Tab, the iPad keyboard's dismiss key, scrolling the grid on iOS. Escape (which ends editing first) is the one way out that discards the name — hence the `isEditing` check.
                 .onChange(of: isFieldFocused) { _, isFocused in
@@ -516,7 +685,8 @@ struct DocumentCardName: View {
         } else {
             Text(document.name)
                 .font(.headline)
-                .lineLimit(2)
+                // At the accessibility sizes two lines hold a few letters, and projects couldn't be told apart.
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
@@ -545,6 +715,7 @@ struct DocumentCardName: View {
             // The model tends to hand over its names in one burst (measured on a Mac: all within 50 ms); a beat between them lets each arrive on its own.
             try? await Task.sleep(for: .milliseconds(140))
         }
+        RenameSuggestions.announce(suggestions)
     }
 
     /// A suggestion was chosen: it is the name, as if it had been typed and confirmed.
@@ -576,7 +747,7 @@ struct DocumentCardName: View {
 /// 2. `DocumentCard`'s tap ends a rename in progress *instead of* opening its project.
 /// 3. `DocumentsGrid` ends the rename on a tap anywhere else in the grid — the empty space around and below the cards, under the bars, past the last row.
 ///
-/// What is deliberately *not* covered: the buttons in the navigation bar and the toolbar (they keep working — and focusing the search field moves focus, which ends the rename on its own), and the suggestion capsules (choosing one is how a rename *ends* with that name). VoiceOver's activate action on a card still opens it.
+/// What is deliberately *not* covered: the buttons in the navigation bar and the toolbar (they keep working — and focusing the search field moves focus, which ends the rename on its own), and the suggestion capsules (choosing one is how a rename *ends* with that name). VoiceOver's activate action on another card still opens it.
 ///
 /// Only the card being renamed observes `renamingProject` in a view body; the cards' and the grid's tap actions read it when they run. Keep it that way: every card on Home re-evaluating whenever a rename starts or ends would be wasted work.
 ///
@@ -601,6 +772,8 @@ struct DocumentCardEmojiButton: View {
     @FocusState.Binding var isFieldFocused: Bool
 
     @State private var showingPopover = false
+    /// Grows with the text size, so that the emoji doesn't run into the name; never smaller than the 28 points it has at the usual sizes.
+    @ScaledMetric(relativeTo: .title2) private var scaledSide: CGFloat = 28
 
     private var emoji: String? {
         document.emoji.flatMap { $0.isEmpty ? nil : $0 }
@@ -618,7 +791,7 @@ struct DocumentCardEmojiButton: View {
                         .foregroundStyle(Color.accentColor)
                 }
             }
-            .frame(width: 28, height: 28)
+            .frame(width: max(28, scaledSide), height: max(28, scaledSide))
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Project icon")
@@ -702,9 +875,12 @@ struct DocumentCardEmojiPicker: View {
     }
 
     private func setEmoji(_ emoji: String?) {
-        document.emoji = emoji
-        document.lastModified = Date()
-        modelContext.saveOrReport()
+        // Clear on a project without an emoji, or the emoji it has already, is no change: like an unchanged name (`commitRename`), it must not bump `lastModified`.
+        if (document.emoji ?? "") != (emoji ?? "") {
+            document.emoji = emoji
+            document.lastModified = Date()
+            modelContext.saveOrReport()
+        }
         emojiInput = ""
         isPresented = false
     }
@@ -743,33 +919,44 @@ struct DocumentCardMetadata: View {
     }
 }
 
+/// What is being done to a project's pages besides an import. The spinner shows it and VoiceOver says it (`DocumentCardAccessibilityValue`).
+enum DocumentCardWork {
+    case optimizing
+    case downloading
+
+    static func current(for document: Document, isImporting: Bool) -> Self? {
+        if ImageOptimizer.shared.isOptimizing(document) { return .optimizing }
+        // iCloud is downloading *and* this project's own records show it isn't all here yet — see `CloudSyncMonitor`. Either alone says nothing: iCloud is contacted all the time, and a project can sit incomplete with nothing on its way.
+        if !isImporting, CloudSyncMonitor.shared.isDownloading, document.isAwaitingCloudData { return .downloading }
+        return nil
+    }
+
+    var label: Text {
+        switch self {
+        case .optimizing: Text("Optimizing images")
+        case .downloading: Text("Downloading from iCloud")
+        }
+    }
+}
+
 /// Spins while the project is coming down from iCloud or its images are being optimized. A view of its own, so that a change in either doesn't make every card count its pages again.
 struct DocumentCardSpinner: View {
     let document: Document
     var isImporting = false
 
-    private let syncMonitor = CloudSyncMonitor.shared
-
-    /// iCloud is downloading *and* this project's own records show it isn't all here yet — see `CloudSyncMonitor`. Either alone says nothing: iCloud is contacted all the time, and a project can sit incomplete with nothing on its way.
-    private var isDownloading: Bool {
-        !isImporting && syncMonitor.isDownloading && document.isAwaitingCloudData
-    }
-
     var body: some View {
-        let isOptimizing = ImageOptimizer.shared.isOptimizing(document)
-        let isShown = isOptimizing || isDownloading
+        let work = DocumentCardWork.current(for: document, isImporting: isImporting)
 
         Group {
-            if isShown {
-                let label = isOptimizing ? Text("Optimizing images") : Text("Downloading from iCloud")
+            if let work {
                 ProgressView()
                     .controlSize(.mini)
-                    .accessibilityLabel(label)
-                    .help(label)
+                    .accessibilityLabel(work.label)
+                    .help(work.label)
                     .transition(.opacity)
             }
         }
-        .animation(.default, value: isShown)
+        .animation(.default, value: work != nil)
     }
 }
 

@@ -14,7 +14,7 @@
 //  ## Data flow
 //  Views never touch SwiftData. `CaptureImageStore` (main actor) holds a decoded thumbnail + metadata per capture uuid; `PageTextController` puts a page's captures there for as long as it has the page (`hold`), and updates the store when a draft flag flips. A view that can't find its uuid in the store (a capture synced from another device whose asset hasn't arrived yet) shows a placeholder.
 //
-//  Interaction: clicking (macOS) / tapping (iOS) a capture opens a native menu — Mark as Draft, Recapture…, Remove — which acts through the controller of the text view the illustration is in (`PageTextView.controller`). There can be several, one per window. A menu rather than a SwiftUI popover because the view lives inside AppKit/UIKit text layout; anchoring a SwiftUI popover to a TextKit fragment is fragile.
+//  Interaction: clicking (macOS) / tapping (iOS) a capture opens a native menu — Mark as Draft, Recapture…, Remove — which acts through the controller of the text view the illustration is in (`PageTextView.controller`). There can be several, one per window. On the Mac VoiceOver opens the same menu, and the text's own menu has its items too, which is how the keyboard gets to them (`PageTextView.menu(for:)`). On iOS they are among VoiceOver's actions for the text. A menu rather than a SwiftUI popover because the view lives inside AppKit/UIKit text layout; anchoring a SwiftUI popover to a TextKit fragment is fragile.
 //
 //  ⚠️ Written without a compiler. `NSTextAttachmentViewProvider` API per the UIKit/AppKit docs: `init(textAttachment:parentView:textLayoutManager:location:)`, `loadView()`, `view`, `tracksTextAttachmentViewBounds`, `attachmentBounds(for:location:textContainer:proposedLineFragment:position:)`.
 //
@@ -186,7 +186,11 @@ nonisolated final class CaptureAttachmentViewProvider: NSTextAttachmentViewProvi
         let captureID = captureID
         nonisolated(unsafe) let provider = self
         MainActor.assumeIsolated {
-            provider.view = CaptureAttachmentView(captureID: captureID)
+            let view = CaptureAttachmentView(captureID: captureID)
+            #if os(iOS)
+            view.attachment = provider.textAttachment
+            #endif
+            provider.view = view
         }
     }
 
@@ -216,18 +220,23 @@ final class CaptureAttachmentView: NSView {
         wantsLayer = true
         layer?.cornerRadius = 6
         layer?.masksToBounds = true
-        layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor
         imageLayer.contentsGravity = .resizeAspect
         layer?.addSublayer(imageLayer)
 
         badge.font = .systemFont(ofSize: 11, weight: .semibold)
-        badge.textColor = .white
+        // Plain black: the orange is bright in Dark Mode as well, and white on it is hard to read.
+        badge.textColor = .black
         badge.wantsLayer = true
-        badge.layer?.backgroundColor = NSColor.systemOrange.cgColor
         badge.layer?.cornerRadius = 4
         badge.isHidden = true
+        // The value says it.
+        badge.setAccessibilityElement(false)
+        badge.cell?.setAccessibilityElement(false)
         addSubview(badge)
+        updateLayerColors()
 
+        // A plain view isn't one by itself, and VoiceOver would pass over it.
+        setAccessibilityElement(true)
         setAccessibilityRole(.image)
         reload()
 
@@ -242,6 +251,19 @@ final class CaptureAttachmentView: NSView {
 
     isolated deinit {
         if let observer { NotificationCenter.default.removeObserver(observer) }
+    }
+
+    /// A layer's color is fixed when it is set; it doesn't follow the appearance.
+    private func updateLayerColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor
+            badge.layer?.backgroundColor = NSColor.systemOrange.cgColor
+        }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateLayerColors()
     }
 
     private func reload() {
@@ -271,49 +293,52 @@ final class CaptureAttachmentView: NSView {
         badge.frame.origin = NSPoint(x: 8, y: bounds.height - badge.frame.height - 8)
     }
 
-    /// The editor this sits in. The menu (Mark as Draft, Recapture…, Remove) acts on the page open there. A read-only text view (the Digest, which shows *every* page's illustrations) has none, and no menu.
-    private var controller: PageTextController? {
-        PageTextView.containing(self)?.controller
-    }
-
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         toolTip = PageTextView.containing(self)?.isEditable == true ? String(localized: "Click for illustration options", comment: "Tooltip on an inline artwork capture") : nil
     }
 
-    override func mouseDown(with event: NSEvent) {
-        guard controller != nil else { return super.mouseDown(with: event) }
-        showMenu(at: event)
+    // MARK: Menu
+
+    /// Mark as Draft, Recapture…, Remove. The items act on the page that is open in the editor this sits in. A read-only text view (the Digest, which shows *every* page's illustrations) has none, and no menu. A right click asks for it.
+    override func menu(for event: NSEvent) -> NSMenu? {
+        optionsMenu()
     }
 
-    override func rightMouseDown(with event: NSEvent) {
-        guard controller != nil else { return super.rightMouseDown(with: event) }
-        showMenu(at: event)
-    }
-
-    private func showMenu(at event: NSEvent) {
-        guard let captureID else { return }
-        let isDraft = CaptureImageStore.shared.info(for: captureID)?.isDraft ?? false
+    private func optionsMenu() -> NSMenu? {
+        guard let captureID, let items = PageTextView.containing(self)?.illustrationMenuItems(for: captureID), !items.isEmpty else { return nil }
         let menu = NSMenu()
-        let draftItem = NSMenuItem(
-            title: isDraft ? String(localized: "Clear Draft Flag") : String(localized: "Mark as Draft"),
-            action: #selector(toggleDraft), keyEquivalent: ""
-        )
-        draftItem.target = self
-        menu.addItem(draftItem)
-        let recapture = NSMenuItem(title: String(localized: "Recapture…"), action: #selector(recapture), keyEquivalent: "")
-        recapture.target = self
-        menu.addItem(recapture)
-        menu.addItem(.separator())
-        let remove = NSMenuItem(title: String(localized: "Remove Illustration"), action: #selector(removeCapture), keyEquivalent: "")
-        remove.target = self
-        menu.addItem(remove)
+        items.forEach(menu.addItem)
+        return menu
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let menu = optionsMenu() else { return super.mouseDown(with: event) }
         NSMenu.popUpContextMenu(menu, with: event, for: self)
     }
 
-    @objc private func toggleDraft() { captureID.map { controller?.toggleDraft(forCapture: $0) } }
-    @objc private func recapture() { captureID.map { controller?.recapture($0) } }
-    @objc private func removeCapture() { captureID.map { controller?.removeCapture($0) } }
+    override func accessibilityPerformPress() -> Bool { showMenuForAccessibility() }
+    override func accessibilityPerformShowMenu() -> Bool { showMenuForAccessibility() }
+
+    /// The two aren't offered where there is no menu.
+    override func isAccessibilitySelectorAllowed(_ selector: Selector) -> Bool {
+        if selector == #selector(accessibilityPerformPress) || selector == #selector(accessibilityPerformShowMenu) {
+            return PageTextView.containing(self)?.controller != nil
+        }
+        return super.isAccessibilitySelectorAllowed(selector)
+    }
+
+    private func showMenuForAccessibility() -> Bool {
+        guard optionsMenu() != nil else { return false }
+        // Later: showing a menu ends when it is closed, and VoiceOver would wait for the answer that long. Through the run loop and not in a `Task`, or nothing else on the main actor would run while the menu is open.
+        perform(#selector(showMenuInMiddle), with: nil, afterDelay: 0)
+        return true
+    }
+
+    @objc private func showMenuInMiddle() {
+        guard window != nil else { return }
+        optionsMenu()?.popUp(positioning: nil, at: NSPoint(x: bounds.midX, y: bounds.midY), in: self)
+    }
 }
 
 #else
@@ -326,6 +351,9 @@ final class CaptureAttachmentView: UIView {
     private let menuButton = UIButton(type: .custom)
     private var observer: NSObjectProtocol?
 
+    /// What this stands for in the text. VoiceOver goes by the attachment there and not by this view (see `PageTextView`), so it has to know when the draft flag changes.
+    weak var attachment: NSTextAttachment?
+
     init(captureID: UUID?) {
         self.captureID = captureID
         super.init(frame: .zero)
@@ -337,8 +365,10 @@ final class CaptureAttachmentView: UIView {
         imageView.isAccessibilityElement = false
         addSubview(imageView)
 
-        badge.font = .systemFont(ofSize: 11, weight: .semibold)
-        badge.textColor = .white
+        badge.font = UIFontMetrics(forTextStyle: .caption2).scaledFont(for: .systemFont(ofSize: 11, weight: .semibold))
+        badge.adjustsFontForContentSizeCategory = true
+        // Plain black: see the macOS view.
+        badge.textColor = .black
         badge.backgroundColor = .systemOrange
         badge.layer.cornerRadius = 4
         badge.clipsToBounds = true
@@ -354,6 +384,10 @@ final class CaptureAttachmentView: UIView {
         isAccessibilityElement = true
         accessibilityTraits = [.image, .button]
         reload()
+        // The badge has another size then.
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (view: CaptureAttachmentView, _: UITraitCollection) in
+            view.setNeedsLayout()
+        }
 
         observer = NotificationCenter.default.addObserver(forName: CaptureImageStore.didChangeNotification, object: nil, queue: .main) { [weak self] note in
             guard let self, let id = note.object as? UUID, id == self.captureID else { return }
@@ -379,7 +413,7 @@ final class CaptureAttachmentView: UIView {
         imageView.image = info.thumbnail.map { UIImage(cgImage: $0) }
         badge.isHidden = !info.isDraft
         badge.text = "  " + String(localized: "DRAFT", comment: "Badge on a draft illustration capture") + "  "
-        badge.sizeToFit()
+        if let attachment { PageTextView.setSpokenName(of: attachment) }
         accessibilityLabel = String(localized: "Illustration", comment: "Accessibility label for an inline capture")
         accessibilityValue = info.isDraft ? String(localized: "Draft") : nil
         menuButton.menu = makeMenu(isDraft: info.isDraft)
@@ -424,6 +458,8 @@ final class CaptureAttachmentView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         imageView.frame = bounds.insetBy(dx: 0, dy: InlineAttachmentViewProviders.verticalPadding / 2)
+        badge.sizeToFit()
+        badge.frame.size.width = min(badge.frame.width, max(bounds.width - 16, 0))
         badge.frame.origin = CGPoint(x: 8, y: 8 + InlineAttachmentViewProviders.verticalPadding / 2)
         menuButton.frame = bounds
     }

@@ -21,6 +21,8 @@ struct SlideGridView: View {
     let document: Document
     let navigationState: NavigationState
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// Pages are being added to the project: a spinner is pinned to the bottom of the grid.
     var isAddingPages = false
@@ -30,7 +32,7 @@ struct SlideGridView: View {
     let onAddFiles: (_ insertion: PageInsertion?, _ urls: [URL]) -> Void
     /// The file browser failed. The review view says so, once this sheet is gone.
     let onAddFailed: (any Error) -> Void
-    /// What the page menus can ask the review view to do. See `cellActions`.
+    /// What the page menus can ask the review view to do. See `menuActions`.
     var actions = PageActions()
 
     /// What the cells' context menus have asked for (delete confirmation, printed-number alert, share).
@@ -40,20 +42,21 @@ struct SlideGridView: View {
     @State private var showPhotoPicker = false
     @State private var showFileImporter = false
 
+    @FocusState private var isSearchFieldFocused: Bool
+
     /// Tracks where new pages should be inserted (nil = append to end)
     @State private var insertion: PageInsertion?
 
     /// Every draft illustration, in one query, as in `ThumbnailPageList`.
     @Query(filter: #Predicate<PageCapture> { $0.isDraft }) private var draftCaptures: [PageCapture]
 
-    private let columns = [
-        GridItem(.flexible(), spacing: 12),
-        GridItem(.flexible(), spacing: 12),
-        GridItem(.flexible(), spacing: 12)
-    ]
+    /// One less at the accessibility text sizes: in a third of an iPhone's width the pages' names were cut off.
+    private var columns: [GridItem] {
+        Array(repeating: GridItem(.flexible(), spacing: 12), count: dynamicTypeSize.isAccessibilitySize ? 2 : 3)
+    }
 
     /// The context-menu actions for a cell. The pickers are presented from inside this sheet, so inserting stays local and hands the result up. Everything else is for the review view, which can't present anything while this sheet is up (iOS presents one sheet per host): the grid dismisses itself and hands the action over when it is gone.
-    private var cellActions: PageActions {
+    private var menuActions: PageActions {
         PageActions(isPerformingOperation: actions.isPerformingOperation) { action in
             switch action {
             case .insertFromPhotos(let place):
@@ -73,14 +76,17 @@ struct SlideGridView: View {
     }
 
     var body: some View {
-        let sections = navigationState.listedSections(of: document)
+        // Sorted and named once per body evaluation, as in `ThumbnailSidebar`.
+        let sortedPages = document.sortedPages
+        let labels = document.pageLabels(of: sortedPages)
+        let sections = navigationState.listedSections(of: document, sortedPages: sortedPages, labels: labels)
         let pages = sections.flatMap(\.pages)
         let pagesWithDrafts = Set(draftCaptures.compactMap { $0.page?.persistentModelID })
         let collapsed = navigationState.collapsedChapters
-        let labels = document.pageLabels()
+        let cellActions = PageListActions(navigationState: navigationState, sortedPages: sortedPages)
         let activity = pipeline.activity(for: document)
         // Counted over the whole project: a filter must not make a chapter look reviewed.
-        let reviewProgress = ChapterSections.reviewProgress(for: document.sortedPages)
+        let reviewProgress = ChapterSections.reviewProgress(for: sortedPages)
         let selectedIDs = navigationState.selection.ids
         let isSelecting = navigationState.selection.isSelecting
         let isReorderEnabled = !navigationState.isFilterActive && activity == nil
@@ -111,7 +117,8 @@ struct SlideGridView: View {
                                         )
                                     }
                                     .buttonStyle(.plain)
-                                    .pageContextMenu(for: page, in: document, navigationState: navigationState, actions: cellActions, requests: menuRequests)
+                                    .modifier(cellActions.actions(for: page))
+                                    .pageContextMenu(for: page, in: document, navigationState: navigationState, actions: menuActions, requests: menuRequests)
                                 }
                                 .reorderable(collectionID: section.id)
                             }
@@ -127,8 +134,8 @@ struct SlideGridView: View {
                     }
                 }
                 .padding()
-                .animation(.easeInOut(duration: 0.3), value: navigationState.pageOrderVersion)
-                .animation(.snappy(duration: 0.25), value: collapsed)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: navigationState.pageOrderVersion)
+                .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: collapsed)
                 .reorderContainer(for: Page.self, in: PersistentIdentifier.self, isEnabled: isReorderEnabled) { difference in
                     let targetID: PersistentIdentifier?
                     switch difference.destination.position {
@@ -142,7 +149,7 @@ struct SlideGridView: View {
 
                 if pages.isEmpty {
                     if navigationState.isFilterActive {
-                        ContentUnavailableView.search(text: navigationState.activeSearchText)
+                        NoMatchingPagesView(navigationState: navigationState)
                             .padding(.top, 40)
                     } else if activity != nil {
                         // A project opened in the first moments of its import: the pages are on their way in. (Not "No Results" — nothing was searched for.)
@@ -162,7 +169,7 @@ struct SlideGridView: View {
                     return
                 }
                 if navigationState.revealsChapterBeingTitled {
-                    withAnimation { proxy.scrollTo(chapter, anchor: .center) }
+                    withAnimation(reduceMotion ? nil : .default) { proxy.scrollTo(chapter, anchor: .center) }
                 }
             }
             .onAppear {
@@ -176,15 +183,15 @@ struct SlideGridView: View {
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if isAddingPages {
                     AddingPagesIndicator()
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                        .transition(.pinnedBar(from: .bottom, reduceMotion: reduceMotion))
                 }
             }
             .animation(.default, value: isAddingPages)
             // Select mode's bar: what can be done with the selected pages.
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if isSelecting {
-                    PageSelectionBar(document: document, navigationState: navigationState, actions: cellActions, requests: menuRequests)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    PageSelectionBar(document: document, navigationState: navigationState, actions: menuActions, requests: menuRequests)
+                        .transition(.pinnedBar(from: .bottom, reduceMotion: reduceMotion))
                 }
             }
             .animation(.default, value: isSelecting)
@@ -194,12 +201,16 @@ struct SlideGridView: View {
             }
             // The selection doesn't outlive the grid: nothing else on iPhone shows it.
             .onDisappear { navigationState.selection.end() }
+            .announcesFilterChanges(of: document, navigationState: navigationState)
             .pageMenuDialogs(menuRequests, navigationState: navigationState)
             // The "which model?" question for pages added from this sheet: it is the frontmost presenter while it is up.
             .engineChoicePrompt()
             // And the question before the pages of a project that hasn't arrived completely are changed.
             .incompleteProjectQuestion(for: navigationState)
             .searchable(text: Bindable(navigationState).activeSearchText, prompt: "Search")
+            .searchFocused($isSearchFieldFocused)
+            // Edit ▸ Search opens the grid for its field (a narrow iPad window).
+            .modifier(SearchFieldRequest(navigationState: navigationState, isFocused: $isSearchFieldFocused))
             .navigationTitle(isSelecting ? selectionTitle(count: selectedIDs.count) : Text("Pages"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -220,7 +231,8 @@ struct SlideGridView: View {
                                 Label("From Files…", systemImage: "folder")
                             }
                         } label: {
-                            Image(systemName: "plus")
+                            // A label, so that VoiceOver and Voice Control have a name for it. The bar shows the symbol alone.
+                            Label("Add Pages", systemImage: "plus")
                         }
                     }
                 }
@@ -232,8 +244,9 @@ struct SlideGridView: View {
                 if !isSelecting {
                     ToolbarItem(placement: .confirmationAction) {
                         Button { dismiss() } label: {
-                            Image(systemName: "checkmark")
+                            Label("Done", systemImage: "checkmark")
                         }
+                        .labelStyle(.iconOnly)
                         .buttonStyle(.glassProminent)
                     }
                 }
@@ -256,7 +269,7 @@ struct SlideGridView: View {
                     PageStatusFilterMenu(
                         filterOption: Bindable(navigationState).activeStatusFilter,
                         visiblePageCount: pages.count,
-                        totalPageCount: document.unwrappedPages.count,
+                        totalPageCount: sortedPages.count,
                         navigationState: navigationState
                     )
                 }
@@ -344,8 +357,11 @@ struct SlideGridCell: View {
                 // Done indicator
                 if page.isDone {
                     Image(systemName: "checkmark.circle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.green)
+                        .font(.title3)
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(.white, .green)
+                        // Green alone is hard to see on white paper. The same shadow as the selection circle has.
+                        .shadow(color: .black.opacity(0.35), radius: 1.5)
                         .padding(4)
                 }
             }
@@ -354,20 +370,10 @@ struct SlideGridCell: View {
             PageLabelText(page: page, isSelected: isSelected || isInSelection, label: label, activity: activity, font: .caption2)
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(label.short)
+        .spokenPageName(of: page, label: label, activity: activity)
         .modifier(SpokenPageState(page: page, hasDraftCaptures: hasDraftCaptures, activity: activity))
-        .accessibilityAddTraits(isSelected || isInSelection ? .isSelected : [])
-    }
-}
-
-/// A type of its own, so that it, and not the cell, is what an import that goes on to the next page re-evaluates.
-private struct SpokenPageState: ViewModifier {
-    let page: Page
-    let hasDraftCaptures: Bool
-    let activity: ImportActivity?
-
-    func body(content: Content) -> some View {
-        content.accessibilityValue(page.spokenState(hasDraftCaptures: hasDraftCaptures, reading: ImportActivity.status(of: page, in: activity)))
+        // As in `ThumbnailView`.
+        .accessibilityAddTraits(isInSelection || (isSelected && !showsSelectionMark) ? .isSelected : [])
     }
 }
 

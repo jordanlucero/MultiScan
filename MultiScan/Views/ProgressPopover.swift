@@ -15,6 +15,10 @@ struct ProgressPopover: View {
         VStack(spacing: 8) {
             ProgressView(value: progress)
                 .progressViewStyle(.linear)
+                // Only the bar: the text is all there is to read then.
+                .opacity(hasProject ? 1 : 0.5)
+                // The texts say the same, and what it is a percentage of.
+                .accessibilityHidden(true)
 
             HStack {
                 if hasProject {
@@ -36,6 +40,7 @@ struct ProgressPopover: View {
                 }
             }
         }
+        .accessibilityElement(children: .combine)
         .padding()
         .frame(idealWidth: 280)
     }

@@ -19,7 +19,6 @@ import SwiftData
 
 /// The Import Status view: what the import is doing right now.
 struct ImportStatusView: View {
-    let document: Document
     let activity: ImportActivity
 
     /// Which page is being read, or what is happening before any is.
@@ -27,25 +26,15 @@ struct ImportStatusView: View {
         if activity.phase == .adding {
             return String(localized: "Adding pages…")
         }
-        if let id = activity.currentPageID,
-           let page = document.unwrappedPages.first(where: { $0.persistentModelID == id }) {
-            return Self.headline(forReading: document.pageLabels()[page.pageNumber])
+        guard activity.currentPageID != nil else {
+            return String(localized: "Preparing…", comment: "Import status before the first page is being read")
         }
-        return String(localized: "Preparing…", comment: "Import status before the first page is being read")
+        return Self.headline(forReading: activity.currentPlace, of: activity.totalCount)
     }
 
-    /// The page goes by the name it has in the page list, where a spinner stands beside it. Its place in the project is said as well: how far the import has got is what one looks here for.
-    static func headline(forReading page: PageDisplayLabel) -> String {
-        let place = PageDisplayLabel.numeral(page.number)
-        let total = PageDisplayLabel.numeral(page.total)
-        return switch page {
-        case .plain:
-            String(localized: "Processing Page \(place) of \(total)…", comment: "Import status: the page being read and the number of pages in the project")
-        case .printed(let label, _, _):
-            String(localized: "Processing Page \(label) (import page \(place) of \(total))…", comment: "Import status, in a project that uses the page numbers printed on the pages: the printed number of the page being read, its place in the project, and the number of pages in the project")
-        case .unnumbered:
-            String(localized: "Processing Import Page \(place) of \(total)…", comment: "Import status: a page without a printed number, by its place in the project, and the number of pages in the project")
-        }
+    /// Counts what is being imported, whatever the pages are called: how far the import has got is what one looks here for.
+    static func headline(forReading place: Int, of total: Int) -> String {
+        String(localized: "Processing Page \(PageDisplayLabel.numeral(place)) of \(PageDisplayLabel.numeral(total))…", comment: "Import status: the page being read and the number of pages in the import")
     }
 
     var body: some View {
@@ -61,11 +50,14 @@ struct ImportStatusView: View {
             Text("Using \(activity.engineName)", comment: "Import status: the OCR engine or model reading the pages")
                 .font(.body)
                 .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
         }
         .padding()
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .animation(.default, value: headline)
         .accessibilityElement(children: .combine)
+        // It changes with every page.
+        .accessibilityAddTraits(.updatesFrequently)
     }
 }
 
@@ -140,6 +132,24 @@ struct PageReadingIndicator: View {
         case nil:
             EmptyView()
         }
+    }
+}
+
+extension View {
+    /// What VoiceOver calls a page in a list: its name, or its place in the import as long as the import is still looking for its number (`ImportActivity.name(of:otherwise:in:)`).
+    func spokenPageName(of page: Page, label: PageDisplayLabel, activity: ImportActivity?) -> some View {
+        modifier(SpokenPageName(page: page, label: label, activity: activity))
+    }
+}
+
+/// A type of its own, so that it, and not the cell, is what an import that goes on to the next page re-evaluates.
+private struct SpokenPageName: ViewModifier {
+    let page: Page
+    let label: PageDisplayLabel
+    let activity: ImportActivity?
+
+    func body(content: Content) -> some View {
+        content.accessibilityLabel(ImportActivity.name(of: page, otherwise: label, in: activity)?.short ?? label.importOrder)
     }
 }
 
@@ -294,17 +304,16 @@ extension View {
     document.pages = pages
     try? container.mainContext.save()
 
-    return ImportStatusView(
-        document: document,
-        activity: ImportActivity(
-            documentID: document.persistentModelID,
-            isNewProject: true,
-            phase: .reading,
-            currentPageID: pages[1].persistentModelID,
-            completedCount: 1,
-            totalCount: 10
-        )
+    let activity = ImportActivity(
+        documentID: document.persistentModelID,
+        isNewProject: true,
+        phase: .reading,
+        currentPageID: pages[1].persistentModelID,
+        completedCount: 1,
+        totalCount: 10
     )
+    activity.currentPlace = 2
+    return ImportStatusView(activity: activity)
     .frame(width: 520, height: 420)
     .modelContainer(container)
 }
@@ -315,7 +324,6 @@ extension View {
     container.mainContext.insert(document)
 
     return ImportStatusView(
-        document: document,
         activity: ImportActivity(documentID: document.persistentModelID, isNewProject: true, phase: .adding, totalCount: 3, engineName: "qwen3-vl-8b")
     )
     .frame(width: 520, height: 420)

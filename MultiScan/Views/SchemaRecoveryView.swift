@@ -43,6 +43,7 @@ struct SchemaRecoveryView: View {
         }
         .multilineTextAlignment(.center)
         .padding(24)
+        .scrollingWhenTall()
     }
 
     private var recovery: some View {
@@ -78,6 +79,7 @@ struct SchemaRecoveryView: View {
         } message: {
             Text(Self.resetMessage(syncEnabled: SchemaVersioning.isICloudSyncEnabled, hasBeenMirrored: SchemaVersioning.hasBeenMirrored()))
         }
+        .scrollingWhenTall()
     }
 
     /// What a reset deletes and what it doesn't. Only this device's store goes: what is in iCloud and on other devices stays, and with sync on it comes back at the next launch.
@@ -92,6 +94,22 @@ struct SchemaRecoveryView: View {
         } else {
             "This will permanently delete all your projects and pages. This can’t be undone."
         }
+    }
+}
+
+private extension View {
+    /// Centered as long as it fits the screen, and scrolling when it doesn't: at a large text size, or on an iPhone held sideways. It is the only screen the app has then, so its text and buttons must be within reach. On the Mac the window is never smaller than its content.
+    @ViewBuilder
+    func scrollingWhenTall() -> some View {
+        #if os(iOS)
+        ScrollView {
+            frame(maxWidth: .infinity)
+        }
+        .defaultScrollAnchor(.center, for: .alignment)
+        .scrollBounceBehavior(.basedOnSize)
+        #else
+        self
+        #endif
     }
 }
 
@@ -111,6 +129,7 @@ struct RecoveryHeader: View {
             Text(title)
                 .font(.title)
                 .fontWeight(.bold)
+                .multilineTextAlignment(.center)
         }
     }
 }
@@ -131,7 +150,7 @@ struct RecoveryDescription: View {
             if let technicalDetail {
                 Text(technicalDetail)
                     .font(.caption)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 8)
                     .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
@@ -160,27 +179,33 @@ struct RecoveryActions: View {
                 .buttonStyle(.borderedProminent)
             }
 
-            // Secondary actions
-            HStack(spacing: 12) {
-                Button(role: .destructive) {
-                    onRequestReset()
-                } label: {
-                    Label {
-                        Text("Reset All Data")
-                    } icon: {
-                        Image(systemName: "trash")
-                    }
-                }
-
-                Link(destination: URL(string: "https://github.com/jordanlucero/MultiScan/issues")!) {
-                    Label {
-                        Text("Report Issue")
-                    } icon: {
-                        Image(systemName: "exclamationmark.bubble")
-                    }
-                }
+            // Secondary actions: side by side, or one above the other when large text needs the width.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) { secondaryActions }
+                VStack(spacing: 12) { secondaryActions }
             }
             .buttonStyle(.bordered)
+        }
+    }
+
+    @ViewBuilder
+    private var secondaryActions: some View {
+        Button(role: .destructive) {
+            onRequestReset()
+        } label: {
+            Label {
+                Text("Reset All Data")
+            } icon: {
+                Image(systemName: "trash")
+            }
+        }
+
+        Link(destination: URL(string: "https://github.com/jordanlucero/MultiScan/issues")!) {
+            Label {
+                Text("Report Issue")
+            } icon: {
+                Image(systemName: "exclamationmark.bubble")
+            }
         }
     }
 }

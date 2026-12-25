@@ -99,6 +99,45 @@ struct PageFilterTests {
         #expect(found("alpha") == [2, 3])
     }
 
+    /// A search that can't be for a page's name doesn't have the names worked out. It must never leave out one that is.
+    @Test func whatFindsAPageByItsNameIsTakenForAName() {
+        let labels: [PageDisplayLabel] = [
+            .plain(number: 7, total: 180), .unnumbered(number: 7, total: 180), .printed("12", number: 7, total: 180), .printed("vii", number: 7, total: 180),
+            .printed("XII", number: 7, total: 180), .printed("xii–xiii", number: 7, total: 180), .printed("42–43", number: 7, total: 180), .printed("A-3", number: 7, total: 180)
+        ]
+        // Everything the pages are called, from every beginning to every end.
+        var queries: Set<String> = ["harbor", "mild", "civic", "page", "page ", "-", "–", "xii-xiii", "42-43"]
+        for name in labels.flatMap({ [$0.bare, $0.short, $0.full, $0.importOrder] }) {
+            let name = Array(name.lowercased())
+            for start in name.indices {
+                for end in start..<name.count { queries.insert(String(name[start...end])) }
+            }
+        }
+        for query in queries where !PageDisplayLabel.canBeSearched(byLowercasedQuery: query) {
+            #expect(!labels.contains { $0.matches(lowercasedQuery: query) }, "\(query)")
+        }
+
+        var timesAsked = 0
+        func found(_ query: String) -> [Int] {
+            func names() -> PageLabels {
+                timesAsked += 1
+                return PageLabels(total: 3, isNumbered: true, printed: [1: "i", 2: "ii", 3: "1"])
+            }
+            return PageFilter.apply(to: pages(), searchText: query, labels: names()).map(\.pageNumber)
+        }
+        #expect(found("alpha") == [1, 3])
+        #expect(timesAsked == 0)
+        #expect(found("ii") == [2])
+        #expect(timesAsked == 1)
+    }
+
+    /// The words of a page's name are looked up once and put around each number.
+    @Test func aPagesNameIsTheLocalizedOne() {
+        #expect(PageDisplayLabel.printed("vii", number: 7, total: 180).short == String(localized: "Page \("vii")"))
+        #expect(PageDisplayLabel.plain(number: 7, total: 180).importOrder == String(localized: "Import Page \("7") of \("180")"))
+        #expect(PageDisplayLabel.plain(number: 7, total: 180).short == PageDisplayLabel.wordBeforeNumber + "7")
+    }
+
     @Test func combinesStatusAndText() {
         #expect(PageFilter.apply(to: pages(), option: .notDone, searchText: "alpha").map(\.pageNumber) == [1, 3])
         #expect(PageFilter.apply(to: pages(), option: .done, searchText: "alpha").isEmpty)

@@ -214,6 +214,20 @@ nonisolated enum ChapterSections {
         return movedAny ? arrangement(of: updated) : nil
     }
 
+    /// Whether `applyingStep` would move any of `pageIDs`, for a menu that is drawn again and again while hundreds of pages are selected: one look at each page, where making the move looks for each of them in the whole project.
+    ///
+    /// Only pages that are already packed against the project's edge have nowhere to go: all of them in the first section, at its very top (or in the last, at its end). Any other has a page that stays, or a chapter's header, to pass. So a whole project of several chapters can still be moved.
+    static func canStep(_ pageIDs: [PersistentIdentifier], by offset: Int, in sections: [ChapterSection]) -> Bool {
+        guard offset != 0, let edge = offset < 0 ? sections.first : sections.last else { return false }
+        let moving = Set(pageIDs)
+        // Counted among the pages there are: one that was deleted meanwhile can still be selected.
+        let count = sections.reduce(0) { $0 + $1.pages.count { moving.contains($0.persistentModelID) } }
+        guard count > 0 else { return false }
+        guard count <= edge.pages.count else { return true }
+        let packed = offset < 0 ? edge.pages.prefix(count) : edge.pages.suffix(count)
+        return !packed.allSatisfy { moving.contains($0.persistentModelID) }
+    }
+
     /// Flattens sections back to a page order, with each surviving chapter's mark on its (possibly new) first page.
     private static func arrangement(of sections: [ChapterSection]) -> Arrangement {
         var marks: [PersistentIdentifier: ChapterMark] = [:]

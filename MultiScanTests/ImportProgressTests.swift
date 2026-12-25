@@ -442,10 +442,21 @@ struct ImportActivityTests {
         #expect(document.pendingPages.count == 3)
     }
 
-    @Test func thePageBeingReadGoesByTheNameItHasInThePageList() {
-        #expect(ImportStatusView.headline(forReading: .plain(number: 45, total: 50)) == "Processing Page 45 of 50…")
-        #expect(ImportStatusView.headline(forReading: .printed("37", number: 45, total: 50)) == "Processing Page 37 (import page 45 of 50)…")
-        #expect(ImportStatusView.headline(forReading: .unnumbered(number: 3, total: 1200)) == "Processing Import Page 3 of 1200…")
+    @Test func importStatusCountsWhatIsImported() {
+        #expect(ImportStatusView.headline(forReading: 3, of: 1200) == "Processing Page 3 of 1200…")
+    }
+
+    /// What VoiceOver says at the end of an import counts pages, which Smart Separate makes more of than there were scans.
+    @Test func theEndOfAnImportCountsThePagesItMadeReady() {
+        let count = ProjectImportPipeline.readyPageCount
+        #expect(count(true, 200, 200, 0) == 200)
+        // Picked up again with 12 pages to go: the project is ready, all of it.
+        #expect(count(true, 200, 12, 0) == 200)
+        // Added to a project that had 60.
+        #expect(count(false, 100, 40, 1) == 40)
+        // Nothing to call ready.
+        #expect(count(true, 3, 3, 3) == nil)
+        #expect(count(false, 60, 0, 0) == nil)
     }
 
     @Test func aPageWithoutTextSaysWhy() {

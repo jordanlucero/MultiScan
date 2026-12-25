@@ -46,6 +46,15 @@ struct PreferencesTests {
         #expect(!reloaded.usesFilteredNavigation)
     }
 
+    @Test func advancingAfterReviewIsOffByDefaultAndPersists() {
+        let defaults = Fixtures.defaults("advance-after-review")
+        let settings = NavigationSettings(defaults: defaults)
+        #expect(!settings.advancesAfterReview)
+
+        settings.advancesAfterReview = true
+        #expect(NavigationSettings(defaults: defaults).advancesAfterReview)
+    }
+
     @Test func separatorStyleRawValuesAreStable() {
         #expect(SeparatorStyle(rawValue: "lineBreak") == .lineBreak)
         #expect(SeparatorStyle(rawValue: "hyphenatedDivider") == .hyphenatedDivider)

@@ -142,7 +142,9 @@ struct ImageViewer: View {
                     // `zoomLevel` updates continuously while pinching. Reading it in a
                     // modifier keeps that dependency off this body, so a zoom gesture
                     // doesn't re-run the representable's update pass every frame.
-                    .modifier(ZoomAccessibility(controller: zoomController))
+                    .modifier(PageImageAccessibility(controller: zoomController, page: navigationState.currentPage))
+                    // Where VoiceOver lands when a page is chosen in a rotor.
+                    .modifier(PageRotorTarget(navigationState: navigationState))
                     // On the scroll view itself, inside `ignoresSafeArea`: the overlay is laid out in the scroll view's own coordinates, which is what the viewport reports in.
                     .overlay {
                         if let activeOverlay {
@@ -168,8 +170,11 @@ struct ImageViewer: View {
                         ? "This page’s image hasn’t finished downloading yet."
                         : "This page’s image isn’t available.")
                 )
+                .accessibilityElement(children: .combine)
+                .modifier(PageRotorTarget(navigationState: navigationState))
             } else {
                 ProgressView("Loading image…")
+                    .modifier(PageRotorTarget(navigationState: navigationState))
             }
         }
         // A page can arrive from iCloud before its image (or before the scan a separated page shows). When a download ends, look again.
@@ -336,30 +341,60 @@ struct ImageZoomControls: View {
 
 // MARK: - Zoom Accessibility
 
-/// Holds the continuously-changing `zoomLevel` read so it doesn't become a
-/// dependency of the view hosting the platform scroll view.
-private struct ZoomAccessibility: ViewModifier {
+/// The page's picture, named after the page: "Page image, Page 12". A modifier of its own because a page's name can depend on the numbers of all the others, and this — not the viewer — is what follows them.
+private struct PageImageAccessibility: ViewModifier {
     let controller: ImageZoomController
+    let page: Page?
+
+    private var label: String {
+        let image = String(localized: "Page image")
+        guard let page, page.isLive else { return image }
+        // As in the page lists: during an import a page may not have its number yet.
+        let place = page.displayLabel
+        let name = ImportActivity.name(of: page, otherwise: place, in: page.document.flatMap { ProjectImportPipeline.shared.activity(for: $0) })?.short ?? place.importOrder
+        return [image, name].formatted(.list(type: .and, width: .narrow))
+    }
 
     func body(content: Content) -> some View {
-        content
-            .accessibilityLabel("Page image")
-            .accessibilityValue("Zoom \(Int(controller.zoomLevel * 100)) percent")
-            .zoomAccessibilityActions(controller)
+        content.modifier(ZoomAccessibility(controller: controller, label: label))
     }
 }
 
-extension View {
-    /// Zooming as named actions, for a picture in the zoomable viewer.
-    func zoomAccessibilityActions(_ controller: ImageZoomController) -> some View {
-        accessibilityAction(named: "Zoom In") {
-            controller.zoomIn()
-        }
-        .accessibilityAction(named: "Zoom Out") {
-            controller.zoomOut()
-        }
-        .accessibilityAction(named: "Fit to Window") {
-            controller.zoomToFit()
-        }
+/// What a picture in the zoomable viewer is to assistive technologies: one image, with its zoom as its value, and zooming and scrolling as actions.
+///
+/// It takes the place of what the platform scroll view offers by itself, which on a Mac is a scroll area with a nameless image and two scroll bars in it, and may be nothing at all on iOS, where neither a `UIScrollView` nor its image view is an element. The scroll view can't be scrolled from inside such an element, so that is an action here as well (VoiceOver's swipe with three fingers).
+///
+/// Holds the continuously-changing `zoomLevel` read so it doesn't become a
+/// dependency of the view hosting the platform scroll view.
+struct ZoomAccessibility: ViewModifier {
+    let controller: ImageZoomController
+    let label: String
+
+    @Environment(\.layoutDirection) private var layoutDirection
+
+    func body(content: Content) -> some View {
+        content
+            .accessibilityElement(children: .ignore)
+            .accessibilityAddTraits(.isImage)
+            .accessibilityLabel(label)
+            // Rounded: the level is a quotient, and 1.25 can come out a hair under it.
+            .accessibilityValue("Zoom \(Int((controller.zoomLevel * 100).rounded())) percent")
+            .accessibilityAction(named: "Zoom In") {
+                controller.zoomIn()
+            }
+            .accessibilityAction(named: "Zoom Out") {
+                controller.zoomOut()
+            }
+            .accessibilityAction(named: "Fit to Window") {
+                controller.zoomToFit()
+            }
+            .accessibilityScrollAction { edge in
+                // The edge is one of the interface's, and the controller means the picture's.
+                switch edge {
+                case .leading where layoutDirection == .rightToLeft: controller.scrollByPage(toward: .trailing)
+                case .trailing where layoutDirection == .rightToLeft: controller.scrollByPage(toward: .leading)
+                default: controller.scrollByPage(toward: edge)
+                }
+            }
     }
 }

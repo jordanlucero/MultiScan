@@ -48,19 +48,26 @@ final class ImageOptimizer {
     }
 
     /// ⚠️ Each image is a wait, and the project stays usable meanwhile: it can be deleted, a page of it can be deleted, a scan separated or rejoined, the project combined with another. So every page and scan is checked before it is touched — a deleted one traps — and what was saved is taken off the storage figure of the project it is in by then. (`optimizeStoredImage` saves each image as it goes, and keeps none of them in memory.)
+    ///
+    /// The project is looked up again before its figure is changed, and saved at once. A save writes its whole row, with the name this object has, and the project may have been renamed on another device in the meantime. Looking it up only helps while the object has no unsaved changes, so the figure of one image can't wait for the next.
     private func optimizeImages(of document: Document) async {
         guard document.existsInStore, let context = document.modelContext else { return }
         // Both lists now: the project may be gone by the time the pages are done. Scans shared by separated pages are stored once, on their own records.
         let pages = document.unwrappedPages
         let scans = document.unwrappedSharedScans
+        func takeOff(_ saved: Int64, from project: Document?) {
+            guard let project else { return }
+            project.refetch()
+            project.adjustStorageSize(by: -saved)
+            context.saveOrReport()
+        }
         for page in pages where page.isLive {
             let saved = await page.optimizeStoredImage()
-            if saved > 0, page.isLive { page.document?.adjustStorageSize(by: -saved) }
+            if saved > 0, page.isLive { takeOff(saved, from: page.document) }
         }
         for scan in scans where scan.isLive {
             let saved = await scan.optimizeStoredImage()
-            if saved > 0, scan.isLive { scan.document?.adjustStorageSize(by: -saved) }
+            if saved > 0, scan.isLive { takeOff(saved, from: scan.document) }
         }
-        context.saveOrReport()
     }
 }

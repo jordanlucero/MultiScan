@@ -100,7 +100,7 @@ nonisolated final class Page {
     /// `true` when `sectionTitle` was assigned by automatic chapter detection rather than by the user. Detection is on hold (see `ChapterDetector.swift`), so nothing sets or reads this today; it stays in the schema for marks earlier builds made and for the feature's return.
     var sectionTitleIsAutomatic: Bool = false
 
-    /// Smart Separate: `0` = the page shows a whole scanned image; `1` / `2` = the first (left) / second (right) page of a two-page scan that was separated — at import or later (`PageSeparationService`).
+    /// Smart Separate: `0` = the page shows a whole scanned image; `1` / `2` = the first / second page, in reading order (left then right, or right then left in a Hebrew or Arabic book, see `PageSplitter`), of a two-page scan that was separated — at import or later (`PageSeparationService`).
     var splitPosition: Int = 0
 
     /// The scan this page shows a region of, when Smart Separate split it off a two-page scan. `nil` for an ordinary page, whose image is its own `imageData`. See `SharedScan.swift`.
@@ -117,6 +117,15 @@ nonisolated final class Page {
 
     /// Where the page's text stands (`PageRecognitionState`'s raw value): 0 = the page has been read (every page from before this field existed), 1 = it is still waiting to be read, 2 = it was read and no text was found. Use `recognitionState`.
     var recognitionStateRaw: Int = 0
+
+    /// The number that is printed on this page, as `PrintedNumber` writes it ("42", "xii", "42–43"): found by `PageNumberDetector`, or set by hand. `nil` when none is to be seen; what such a page is called is worked out from its neighbors (PrintedNumber.swift), and only stored once they change (`PrintedNumberOrigin.settled`). Only a project with `Document.usesDetectedPageNumbers` goes by it.
+    ///
+    /// **Encrypted in CloudKit**: it is read off the page (see `plainText`).
+    @Attribute(.allowsCloudEncryption)
+    var printedNumber: String?
+
+    /// Where `printedNumber` comes from (`PrintedNumberOrigin`'s raw value). Use `printedNumberOrigin`.
+    var printedNumberOriginRaw: Int = 0
 
     #Index<Page>([\.uuid])
 
@@ -202,6 +211,21 @@ nonisolated final class Page {
         set { recognitionStateRaw = newValue.rawValue }
     }
 
+    /// Where `printedNumber` comes from — see `PrintedNumberOrigin`.
+    var printedNumberOrigin: PrintedNumberOrigin {
+        get { PrintedNumberOrigin(rawValue: printedNumberOriginRaw) ?? .detected }
+        set { printedNumberOriginRaw = newValue.rawValue }
+    }
+
+    /// Whether nothing on the page and nobody says what its number is, so that it goes by the pages around it.
+    var isNumberWorkedOut: Bool {
+        switch printedNumberOrigin {
+        case .detected: printedNumber == nil
+        case .isNot: true
+        case .byHand, .unnumbered, .settled: false
+        }
+    }
+
     /// Decodes the structured Vision layout, if this page has one (2.0+ imports).
     var visionLayout: VisionDocumentLayout? {
         VisionDocumentLayout.decode(visionLayoutData)
@@ -272,7 +296,7 @@ nonisolated final class Page {
         PageDisplayLabel.plain(number: pageNumber, total: pageNumber).short
     }
 
-    /// The number printed on the physical page, per the project's numbering settings (`PageNumbering`), e.g. "iv" for front matter or "17" once counting starts. `nil` when the project hasn't configured printed numbering.
+    /// The number printed on the physical page, per the project's numbering (`PageNumbering`: detected on the pages, or counted from the ranges someone set), e.g. "iv" for front matter or "17" once counting starts. `nil` when the project has no printed numbering, or the page no number.
     ///
     /// Resolves the whole plan on every call (it has to find where each range's anchor page currently sits). Fine for one page; anything drawing many pages — the sidebar, the page grid, export — asks `Document.pageLabels()` once instead.
     var printedPageLabel: String? {
@@ -280,11 +304,27 @@ nonisolated final class Page {
         return PageNumbering.printedLabel(forProjectPage: pageNumber, in: document)
     }
 
-    /// How this page is named on screen — its printed number when the project has numbering, its place in the project otherwise. Resolves the whole plan (see `printedPageLabel`); lists ask `Document.pageLabels()` once.
+    /// How this page is named on screen — its printed number when the project has numbering, its place in the project otherwise. In a project with numbering this resolves the whole plan (see `printedPageLabel`); lists ask `Document.pageLabels()` once.
     var displayLabel: PageDisplayLabel {
         guard let document else { return .plain(number: pageNumber, total: pageNumber) }
+        // Then nothing about the other pages matters but how many there are.
+        guard document.hasPrintedNumbering else { return .plain(number: pageNumber, total: document.labeledPageCount) }
         return document.pageLabels()[pageNumber]
     }
+}
+
+/// Who says what `Page.printedNumber` is. Detection leaves alone what a person has said.
+nonisolated enum PrintedNumberOrigin: Int, Sendable {
+    /// Detection, or nobody yet.
+    case detected = 0
+    /// Someone set the number.
+    case byHand = 1
+    /// Someone said that the page has none and isn't counted ("Unnumbered Page"). `printedNumber` keeps what was there, for when the mark is taken off again.
+    case unnumbered = 2
+    /// Worked out from the pages around it, and stored when one of them was deleted or moved (`PageNumberKeeper`).
+    case settled = 3
+    /// The page shows no number, and what is known is that it is **not** `printedNumber`: that was the page beside it, which has been deleted or moved. It can still turn out to be another one. With no `printedNumber` it is none at all, whatever stands around it (`ProjectCombiner`).
+    case isNot = 4
 }
 
 /// Where a page's text stands.
@@ -335,6 +375,9 @@ nonisolated final class Document {
     /// Earlier schema-3 development builds wrote position-based ranges into this same field (plan version 1); `printedNumbering` converts those on read and `ProjectMaintenance` rewrites them at launch. See `PageNumbering.swift`.
     var printedNumberingData: Data?
 
+    /// Pages go by the numbers detected on them (`Page.printedNumber`, `PageNumberDetector`) and not by the ranges in `printedNumberingData`, which stay stored for when this is switched off again.
+    var usesDetectedPageNumbers: Bool = false
+
     /// Original scans shared by pages that Smart Separate split apart (`SharedScan.swift`). Cascade: deleting the project deletes them.
     @Relationship(deleteRule: .cascade, inverse: \SharedScan.document)
     var sharedScans: [SharedScan]? = []
@@ -359,7 +402,7 @@ nonisolated final class Document {
         pages ?? []
     }
 
-    /// The project's pages for a caller that only needs their small columns — page number, review mark, dates, identity, file name, split position, chapter title, recognition state — and none of what makes a page row heavy.
+    /// The project's pages for a caller that only needs their small columns — page number, review mark, dates, identity, file name, split position, chapter title, recognition state, printed number — and none of what makes a page row heavy.
     ///
     /// ⚠️ **Walking `pages` loads every page's whole row**, and a row holds the page's thumbnail and both plain transcripts inline (only the scan and the rich text are external files). Measured on a 3,000-page library: about 150 MB to read one integer per page. Home's cards, the launch-time integrity pass, the uuid backfill, and the Spotlight fingerprints all did exactly that, for every project.
     ///
@@ -370,7 +413,7 @@ nonisolated final class Document {
         guard let modelContext else { return unwrappedPages }
         let id = persistentModelID
         var descriptor = FetchDescriptor<Page>(predicate: #Predicate { $0.document?.persistentModelID == id })
-        descriptor.propertiesToFetch = [\.pageNumber, \.isDone, \.lastModified, \.uuid, \.plainTextUpdatedAt, \.originalFileName, \.splitPosition, \.sectionTitle, \.recognitionStateRaw]
+        descriptor.propertiesToFetch = [\.pageNumber, \.isDone, \.lastModified, \.uuid, \.plainTextUpdatedAt, \.originalFileName, \.splitPosition, \.sectionTitle, \.recognitionStateRaw, \.printedNumber, \.printedNumberOriginRaw]
         guard let loaded = try? modelContext.fetch(descriptor) else { return unwrappedPages }
         return withExtendedLifetime(loaded) {
             let pages = unwrappedPages
@@ -402,16 +445,30 @@ nonisolated final class Document {
         set { printedNumberingData = newValue?.encoded() }
     }
 
+    /// Whether pages are called by a printed number at all, detected or counted from ranges.
+    var hasPrintedNumbering: Bool {
+        usesDetectedPageNumbers || printedNumberingData != nil
+    }
+
     /// Every page's on-screen name, resolved once: what the sidebar, the page grid, the text panel header, the page menus, and export all show. See `PageDisplayLabel`.
-    func pageLabels() -> PageLabels {
-        let pages = sortedPages
-        // "of N" is the size of the project, which can be ahead of the pages that are here: an import puts its pages in a few at a time, and a project syncing down arrives page by page. Counting only what has arrived made the header read "Page 3 of 192" in a 300-page import.
-        let total = max(totalPages, pages.count)
+    /// - Parameter sortedPages: the project's pages in order, from a caller that has them.
+    func pageLabels(of sortedPages: [Page]? = nil) -> PageLabels {
+        let total = labeledPageCount
+        guard hasPrintedNumbering else { return PageLabels(total: total, isNumbered: false, printed: [:]) }
+        let pages = sortedPages ?? self.sortedPages
+        if usesDetectedPageNumbers {
+            return PageLabels(total: total, isNumbered: true, printed: PageNumbering.detectedLabels(of: pages))
+        }
         guard let plan = PrintedNumberingPlan.decode(printedNumberingData, pages: pages) else {
             return PageLabels(total: total, isNumbered: false, printed: [:])
         }
         // Up to the highest number there is, not the number of pages: the two differ while pages are arriving, and while an insertion has moved the later pages up but not put its own in yet.
         return PageLabels(total: total, isNumbered: true, printed: plan.resolved(against: pages).labels(pageCount: pages.last?.pageNumber ?? 0))
+    }
+
+    /// The N of "Page 3 of N": the size of the project, which can be ahead of the pages that are here. An import puts its pages in a few at a time, and a project syncing down arrives page by page. Counting only what has arrived made the header read "Page 3 of 192" in a 300-page import.
+    fileprivate var labeledPageCount: Int {
+        max(totalPages, unwrappedPages.count)
     }
 
     /// Pages that are still waiting to be read.

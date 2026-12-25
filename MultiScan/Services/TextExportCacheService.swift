@@ -201,11 +201,14 @@ enum TextExportCacheService {
     /// - Parameters:
     ///   - pageNumber: The page number to update
     ///   - attributedText: The new rich text content
+    ///   - encoded: `attributedText` as RTF/RTFD, when the caller has it: `page.richTextData`, read after the page's text was set. Encoding it again takes as long as the first time.
     ///   - pageLastModified: the page's `lastModified` *after* the write that produced
     ///     `attributedText` — the freshness fingerprint. Read it from the page (a plain stored
     ///     column; this doesn't fault in external storage).
     ///   - document: The document containing the cache
-    static func updateEntry(pageNumber: Int, attributedText: NSAttributedString, pageLastModified: Date?, in document: Document) {
+    ///
+    /// The whole cache is decoded and written again for the one entry. That takes about 10 ms for 1,000 full pages (2.5 MB) and 30 ms for 3,000 (measured alone, optimized, on an M5 Pro), a second after typing has stopped. Holding entries back to save it isn't worth the risk: everything that reads or renumbers the cache would have to write them first, or one page's text ends up under another's number.
+    static func updateEntry(pageNumber: Int, attributedText: NSAttributedString, encoded: Data? = nil, pageLastModified: Date?, in document: Document) {
         guard var cache = loadCache(from: document) else {
             // A project that is still being imported has no cache yet; the import builds it when the last page is read (`reconcile`). Rebuilding here would read every page for each edit made meanwhile.
             if !ProjectImportPipeline.shared.isImporting(document) {
@@ -221,6 +224,7 @@ enum TextExportCacheService {
                 pageNumber: pageNumber,
                 fileName: existingFileName,
                 attributedText: attributedText,
+                encoded: encoded,
                 pageLastModified: pageLastModified
             )
             saveCache(cache, to: document)

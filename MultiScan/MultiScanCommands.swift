@@ -2,10 +2,24 @@
 //  MultiScanCommands.swift
 //  MultiScan
 //
-//  The menu bar (macOS + iPadOS) and hardware-keyboard commands. Everything that acts on a project reads the focused review view's state through `FocusedValues` (see `MultiScanApp.swift`), so a command is enabled exactly when a window that can perform it has focus.
+//  The menu bar (macOS + iPadOS) and hardware-keyboard commands. Everything that acts on a project reads the focused review view's state through `FocusedValues` (see `MultiScanApp.swift`), so a command is enabled exactly when a window that can perform it has focus. One that opens a sheet is unavailable while the window has another sheet or a dialog up.
 //
 
 import SwiftUI
+
+extension FocusedValues {
+    /// Puts the insertion point in the search field of what is in front: the page list's in a project, Home's on Home (Edit ▸ Search). `nil` where there is none to go to, and while a sheet or a dialog is over it. An action and not a binding: a field that lost the focus since is asked for again in the same way.
+    ///
+    /// The other values are in `MultiScanApp.swift`, declared with `@Entry`. That warns about a closure, because SwiftUI can't tell that it is still the same one and takes every update of the view that sets it for a change. Here that costs nothing new: `pageActions` holds a closure too, and the commands are redone with every page turned anyway.
+    var focusSearch: (() -> Void)? {
+        get { self[FocusSearchKey.self] }
+        set { self[FocusSearchKey.self] = newValue }
+    }
+
+    private struct FocusSearchKey: FocusedValueKey {
+        typealias Value = () -> Void
+    }
+}
 
 struct MultiScanCommands: Commands {
     @AppStorage(DefaultsKey.showStatisticsPane) private var showStatisticsPane = false
@@ -31,6 +45,7 @@ struct MultiScanCommands: Commands {
     #endif
     @FocusedBinding(\.showProgress) private var showProgress
     @FocusedValue(\.pageActions) private var pageActions
+    @FocusedValue(\.focusSearch) private var focusSearch
     /// Home's selection of projects, while Home is the window in front (`HomeSelectionCommands`).
     @FocusedValue(\.homeSelection) private var home
 
@@ -103,7 +118,8 @@ struct MultiScanCommands: Commands {
                 }
             }
             .keyboardShortcut("C", modifiers: [.command, .option])
-            .disabled(document == nil && (home?.selectedCount ?? 0) == 0)
+            // In a project: not while something else is up over it (`ReviewView.focusedValues`).
+            .disabled(document == nil ? (home?.selectedCount ?? 0) == 0 : showExportPanel == nil)
 
             // Only the pages selected in the page list. (The panel can be switched back to the whole project.)
             Button("Export Selected Pages…") {
@@ -145,6 +161,16 @@ struct MultiScanCommands: Commands {
             .keyboardShortcut("F", modifiers: [.command])
             .disabled(showFindNavigator == nil)
 
+            // Find… looks through the text of the page on screen; this goes to the field that looks through the project's pages, or through the projects on Home. ⌥⌘F is Apple's shortcut for the search field.
+            Button {
+                focusSearch?()
+            } label: {
+                // A string of its own. The word is a search field's prompt elsewhere, which in Spanish is what Find… is called as well.
+                Text(LocalizedStringResource("Menu.search", defaultValue: "Search", comment: "Edit menu command, right below Find…: puts the insertion point in the search field"))
+            }
+            .keyboardShortcut("F", modifiers: [.command, .option])
+            .disabled(focusSearch == nil)
+
             Divider()
 
             let pages = actionPages
@@ -172,7 +198,7 @@ struct MultiScanCommands: Commands {
             CaptureArtworkButton(page: showArtworkCapture == nil ? nil : currentPage, action: { showArtworkCapture = true }, showsKeyboardShortcut: true)
 
             // Smart Separate for the page — or, with several pages selected, rejoining the separated ones among them — as its own submenu: separate / rejoin, and look at the original scan. (The project-wide command is File ▸ Smart Separate Pages….)
-            // With no project in front, the items stay in the menus, disabled (placeholder actions, no page).
+            // With no project in front, or with a sheet over it, the items stay in the menus, disabled (placeholder actions, no page).
             let scanPages = pageActions == nil ? [] : pages
             let scanActions = pageActions ?? PageActions()
             Menu("Smart Separate", systemImage: "rectangle.split.2x1") {
@@ -298,6 +324,23 @@ struct MultiScanCommands: Commands {
             }
             .keyboardShortcut("X", modifiers: [.command, .shift])
             .disabled(textController == nil)
+
+            #if os(macOS)
+            Divider()
+
+            // On screen only (`PageTextZoom`): what is stored and exported keeps its size. Zoom In and Zoom Out are the scan's. (iPad: the text follows the system's text size.) Wherever the focus is, unlike the commands above: whoever can't read the text has no reason to click into it first.
+            Button("Make Text Larger", systemImage: "textformat.size.larger") {
+                PageTextZoom.shared.enlarge()
+            }
+            .keyboardShortcut(".", modifiers: [.command, .shift])
+            .disabled(navigationState == nil || !showTextPanel || !PageTextZoom.shared.canEnlarge)
+
+            Button("Make Text Smaller", systemImage: "textformat.size.smaller") {
+                PageTextZoom.shared.reduce()
+            }
+            .keyboardShortcut(",", modifiers: [.command, .shift])
+            .disabled(navigationState == nil || !showTextPanel || !PageTextZoom.shared.canReduce)
+            #endif
         }
     }
 

@@ -50,6 +50,15 @@ final class ImportActivity {
     /// The page being read, if one is.
     var currentPageID: PersistentIdentifier?
 
+    /// Which of the import's pages that is, from 1 on: what Import Status counts. It goes with `totalCount`, and not with the page's place in the project.
+    var currentPlace = 0
+
+    /// The numbers seen on the pages so far, by `Page.uuid`, where the project will go by them (`PageNumberDetector`); `nil` where it won't. **Only to look at** (`name(of:otherwise:in:)`): a number is told by how the pages count, so the next page can still change it, and nothing of this is stored. The project gets its numbers when the last page has been read.
+    var seenPageNumbers: [UUID: String]?
+
+    /// The pages this import has read, by `Page.uuid`.
+    var readPageIDs: Set<UUID> = []
+
     /// Pages read so far, and pages in the import altogether (Smart Separate can add to the total as it goes).
     var completedCount: Int
     var totalCount: Int
@@ -93,6 +102,21 @@ final class ImportActivity {
         let id = page.persistentModelID
         if activity.currentPageID == id { return .reading }
         return activity.queuedPageIDs.contains(id) ? .queued : .waiting
+    }
+
+    /// What `page` is called in the page lists and over its text. That is `label`, except for a page of an import that is looking for page numbers: the number seen for it so far, or `nil` as long as there is none. It may not have been read yet, or get its number from the pages behind it.
+    static func name(of page: Page, otherwise label: PageDisplayLabel, in activity: ImportActivity?) -> PageDisplayLabel? {
+        guard let activity, let seen = activity.seenPageNumbers, let uuid = page.uuid,
+              // Someone has set page ranges meanwhile.
+              let document = page.document, document.usesDetectedPageNumbers || document.printedNumberingData == nil else { return label }
+        switch status(of: page, in: activity) {
+        case .reading, .queued: return nil
+        case .waiting: return label
+        case nil:
+            // Pages that were in the project before go by the number they have.
+            guard activity.isNewProject || activity.readPageIDs.contains(uuid) else { return label }
+            return seen[uuid].map { .printed($0, number: label.number, total: label.total) }
+        }
     }
 }
 

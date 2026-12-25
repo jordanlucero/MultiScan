@@ -11,6 +11,9 @@
 //  3. Accept it as a gutter only if it is wide enough (≥ 4 % of the width; ≥ 8 % overrides the aspect-ratio check), the image is landscape-ish (w/h ≥ 1.05), and *both* sides carry real text (≥ 3 lines each, ≥ 25 % of the lines each, spanning ≥ 30 % of the image height).
 //  4. Cut down the middle of the gutter, and nowhere else: each page is its whole side of the scan. Only the text's place is known here, so a page cut closer to its text loses what isn't text — a photograph over a short paragraph fell outside its page, and the user was never told.
 //
+//  ## Which page comes first
+//  The left one — except in a book in Hebrew or Arabic script, which is read from right to left: there the right-hand page has the lower number. The letters of the text say so (`readsRightToLeft`). A Japanese book set vertically is read that way too, but Japanese is printed horizontally as well and its letters don't say which, so its left page still comes first.
+//
 //  Pure, `nonisolated`, and unit-tested (`PageSplitterTests`). Tuning constants are the `static let`s below.
 //
 
@@ -23,7 +26,7 @@ nonisolated enum PageSplitter {
     enum Decision: Equatable, Sendable {
         /// Keep the scan as one page.
         case keep
-        /// Split into two pages; the boxes are normalized (0…1, upper-left origin) crop rectangles, left/first page first.
+        /// Split into two pages; the boxes are normalized (0…1, upper-left origin) crop rectangles, in the order the pages are read: the left one first, or the right one in a book read from right to left.
         case split(first: NormalizedBox, second: NormalizedBox, gutterCenterX: Double)
     }
 
@@ -38,14 +41,35 @@ nonisolated enum PageSplitter {
     static let aspectOverrideGutterWidth = 0.08
     static let minimumLandscapeAspect = 1.05
 
-    /// Decides for `layout` (whose boxes are normalized to an image of aspect `imageAspect` = width ÷ height).
+    /// Decides for `layout`: whether and where to cut by where its lines are, and which page comes first by what they say.
     static func decide(layout: VisionDocumentLayout) -> Decision {
         let size = layout.imageSize
         let aspect = size.height > 0 ? Double(size.width / size.height) : 1
-        return decide(lines: layout.allLines.map(\.box), imageAspect: aspect)
+        let lines = layout.allLines
+        let decision = decide(lines: lines.map(\.box), imageAspect: aspect)
+        guard case .split(let left, let right, let gutterCenter) = decision, readsRightToLeft(lines.lazy.map(\.text)) else { return decision }
+        return .split(first: right, second: left, gutterCenterX: gutterCenter)
     }
 
-    /// Model-free core, for tests.
+    /// Whether a text is in Hebrew or Arabic script (or a related one, all of them written from right to left). At least two thirds of its letters have to be: a page that quotes a few lines is no such page. Digits and punctuation, which every script shares, say nothing.
+    static func readsRightToLeft(_ texts: some Sequence<String>) -> Bool {
+        var letters = 0, rightToLeft = 0
+        for text in texts {
+            for scalar in text.unicodeScalars {
+                switch scalar.properties.generalCategory {
+                case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter: letters += 1
+                default: continue
+                }
+                switch scalar.value {
+                case 0x0590...0x08FF, 0xFB1D...0xFDFF, 0xFE70...0xFEFF: rightToLeft += 1
+                default: break
+                }
+            }
+        }
+        return rightToLeft > 0 && rightToLeft * 3 >= letters * 2
+    }
+
+    /// Model-free core, for tests. It knows nothing of the text, so the left page comes first.
     static func decide(lines: [NormalizedBox], imageAspect: Double) -> Decision {
         guard lines.count >= minimumLineCount else { return .keep }
 

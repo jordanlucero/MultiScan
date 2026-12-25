@@ -4,7 +4,7 @@
 //
 //  The sheet behind Home's **Combine Projects…**: the selected projects in a list whose order is the order their pages will have, the combined project's name, and the one button that does it (`ProjectCombiner`).
 //
-//  - The list opens oldest project first (`ProjectCombiner.defaultOrder`) and is reordered by dragging; VoiceOver gets Move Up / Move Down on each row.
+//  - The list opens oldest project first (`ProjectCombiner.defaultOrder`) and is reordered by dragging; VoiceOver gets Move Up / Move Down on each row. On the Mac a row can also be selected and moved with ⌥↑ and ⌥↓, or with the same two commands in its context menu.
 //  - The pages go into the **first** project of the list — that project stays, the others are removed — so the name field starts on its name and follows the first row until something is typed.
 //  - Nothing happens until Combine is chosen, and what happens then can't be undone: the sheet says so. When the projects can't be combined right now (one is importing, or still arriving from iCloud) it says that instead and the button is off.
 //  - A project deleted on another device while the sheet is up leaves the list. If that isn't noticed before Combine is chosen, nothing is combined (`ProjectCombiner` asks the store itself).
@@ -16,7 +16,7 @@ import SwiftUI
 import SwiftData
 
 struct CombineProjectsSheet: View {
-    /// Called with the projects in their final order and the name, once Combine is chosen. The sheet has dismissed itself by then.
+    /// Called with the projects in their final order and the name, once Combine is chosen, as the sheet closes. Home starts the work when it has gone.
     let onCombine: ([Document], String) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -79,6 +79,17 @@ struct CombineProjectsSheet: View {
         }
     }
 
+    /// Why Combine is off. Only the symbol is orange: as small text on a light background orange is too pale to read. The text says its color, because a list's footer would make it gray.
+    private func obstacleNotice(_ obstacle: ProjectCombiner.Obstacle) -> some View {
+        Label {
+            Text(obstacle.message)
+                .foregroundStyle(.primary)
+        } icon: {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+        }
+    }
+
     @ViewBuilder
     private func content(obstacle: ProjectCombiner.Obstacle?, canCombine: Bool) -> some View {
         #if os(iOS)
@@ -93,8 +104,7 @@ struct CombineProjectsSheet: View {
                     VStack(alignment: .leading, spacing: 8) {
                         consequences
                         if let obstacle {
-                            Label { Text(obstacle.message) } icon: { Image(systemName: "exclamationmark.triangle.fill") }
-                                .foregroundStyle(.orange)
+                            obstacleNotice(obstacle)
                         }
                     }
                 }
@@ -150,9 +160,8 @@ struct CombineProjectsSheet: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             if let obstacle {
-                Label { Text(obstacle.message) } icon: { Image(systemName: "exclamationmark.triangle.fill") }
+                obstacleNotice(obstacle)
                     .font(.caption)
-                    .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
@@ -175,16 +184,36 @@ struct CombineProjectsSheet: View {
 // MARK: - The order of several projects
 
 /// Projects in a list that is reordered by dragging: the order their pages (Combine Projects) or their texts (an export into one file) will have.
+///
+/// The Mac's list has a selection, for the keyboard alone: the arrow keys choose a row, and with ⌥ they move it. On iOS edit mode shows the system's handles, and a selection would add circles beside them.
 struct ProjectOrderList: View {
     @Binding var projects: [Document]
 
+    #if os(macOS)
+    @State private var selection: PersistentIdentifier?
+    #endif
+
     var body: some View {
+        list
+            .listStyle(.plain)
+            .environment(\.defaultMinListRowHeight, Self.rowHeight)
+    }
+
+    private var list: some View {
+        #if os(macOS)
+        List(selection: $selection) {
+            ProjectOrderRows(projects: $projects)
+        }
+        .onKeyPress(keys: [.upArrow, .downArrow], phases: [.down, .repeat]) { press in
+            // Without ⌥ the arrows are the list's own.
+            guard press.modifiers.contains(.option), let selection else { return .ignored }
+            withAnimation { projects.move(selection, by: press.key == .upArrow ? -1 : 1) }
+            return .handled
+        }
+        #else
         List {
             ProjectOrderRows(projects: $projects)
         }
-        .listStyle(.plain)
-        .environment(\.defaultMinListRowHeight, Self.rowHeight)
-        #if os(iOS)
         .environment(\.editMode, .constant(.active))
         #endif
     }
@@ -208,18 +237,32 @@ struct ProjectOrderRows: View {
     var body: some View {
         ForEach(Array(projects.enumerated()), id: \.element.persistentModelID) { index, project in
             ProjectOrderRow(position: index + 1, project: project)
-                .accessibilityAction(named: Text("Move Up")) { move(index, by: -1) }
-                .accessibilityAction(named: Text("Move Down")) { move(index, by: 1) }
+                .accessibilityAction(named: Text("Move Up")) { move(project, by: -1) }
+                .accessibilityAction(named: Text("Move Down")) { move(project, by: 1) }
+            #if os(macOS)
+                .contextMenu {
+                    Button("Move Up") { move(project, by: -1) }
+                        .disabled(index == 0)
+                    Button("Move Down") { move(project, by: 1) }
+                        .disabled(index == projects.count - 1)
+                }
+            #endif
         }
         .onMove { source, destination in
             projects.move(fromOffsets: source, toOffset: destination)
         }
     }
 
-    private func move(_ index: Int, by offset: Int) {
-        let destination = index + offset
-        guard projects.indices.contains(index), projects.indices.contains(destination) else { return }
-        withAnimation { projects.swapAt(index, destination) }
+    private func move(_ project: Document, by offset: Int) {
+        withAnimation { projects.move(project.persistentModelID, by: offset) }
+    }
+}
+
+extension [Document] {
+    /// Moves a project one place up (`-1`) or down (`1`) in the order; at either end it stays where it is. By identity, because the order may have changed since the row was drawn.
+    mutating func move(_ id: PersistentIdentifier, by offset: Int) {
+        guard let index = firstIndex(where: { $0.persistentModelID == id }), indices.contains(index + offset) else { return }
+        swapAt(index, index + offset)
     }
 }
 
@@ -227,6 +270,9 @@ private struct ProjectOrderRow: View {
     /// 1-based place in the order.
     let position: Int
     let project: Document
+
+    /// Increased on the Mac while the row is selected and drawn on the accent color, where a tinted symbol would disappear.
+    @Environment(\.backgroundProminence) private var backgroundProminence
 
     var body: some View {
         // A project that has just been deleted elsewhere must not be read.
@@ -242,7 +288,7 @@ private struct ProjectOrderRow: View {
                         Text(emoji)
                     } else {
                         Image(systemName: "doc.text.fill")
-                            .foregroundStyle(.tint)
+                            .foregroundStyle(backgroundProminence == .increased ? AnyShapeStyle(.primary) : AnyShapeStyle(.tint))
                     }
                 }
                 .frame(width: 22)

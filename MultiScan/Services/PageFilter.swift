@@ -47,12 +47,14 @@ extension Page {
     /// Whether this page matches a free-text query. Matches what the page is called (`label`: its number, alone or as "Page N"), the original filename, and the recognized text — all case-insensitively.
     ///
     /// `query` must already be lowercased; callers filtering a whole document lowercase once.
-    /// - Parameter textSearch: remembers what was found in the pages' text, for a list that is filtered again and again.
-    func matches(lowercasedQuery query: String, label: PageDisplayLabel, textSearch: PageTextSearch? = nil) -> Bool {
+    /// - Parameters:
+    ///   - label: `nil` when no page can be called what is searched for (`PageDisplayLabel.canBeSearched(byLowercasedQuery:)`).
+    ///   - textSearch: remembers what was found in the pages' text, for a list that is filtered again and again.
+    func matches(lowercasedQuery query: String, label: PageDisplayLabel?, textSearch: PageTextSearch? = nil) -> Bool {
         guard !query.isEmpty else { return true }
 
-        if label.matches(lowercasedQuery: query) { return true }
-        if let fileName = originalFileName, !PageFilter.isMadeUpName(fileName), fileName.lowercased().contains(query) { return true }
+        if let label, label.matches(lowercasedQuery: query) { return true }
+        if let fileName = originalFileName, fileName.lowercased().contains(query), !PageFilter.isMadeUpName(fileName) { return true }
 
         return textSearch?.finds(query, in: self) ?? textContains(query)
     }
@@ -64,6 +66,8 @@ extension Page {
 }
 
 /// Which pages the search text was found in. Looking through the text of a whole project takes tens of milliseconds for a few hundred pages, and with a search on it was done half a dozen times for every page turned: for Previous and Next, in the toolbar and in the menu bar, and for the list itself. A page is looked through again when its text has been written since.
+///
+/// Another query starts over, also one that only goes on from the last ("harbo" after "harb"). A page without the shorter one could still have the longer: the beginning of "find" isn't found in a text that has it with the ligature "ﬁ", all of it is. It isn't what made typing slow, either: about a tenth of the time, measured with 489 pages. Most of it went into the pages' names, over and over.
 nonisolated final class PageTextSearch {
     private var query = ""
     private var results: [PersistentIdentifier: (written: Date, isFound: Bool)] = [:]
@@ -173,7 +177,7 @@ enum PageFilter {
     /// Whether a page's file name is only the one the import gives the pages of a PDF, which have none: "Page 12", its place in that PDF. Searching for a page doesn't look at it: "page" would find every page of the project, and "page 12" pages that are called something else here.
     nonisolated static func isMadeUpName(_ fileName: String) -> Bool {
         // "Page " in the app's language, from the same string the import uses.
-        let beginning = PageDisplayLabel.plain(number: 0, total: 0).short.prefix { !$0.isNumber }
+        let beginning = PageDisplayLabel.wordBeforeNumber
         guard !beginning.isEmpty, fileName.hasPrefix(beginning), fileName.dropFirst(beginning.count).first?.isNumber == true else { return false }
         // Earlier imports wrote a thousands separator. After the number comes nothing, or which half of a separated scan it is ("Page 12 (1 of 2)"); a file of that name has its extension there ("Page 12.jpg").
         let rest = fileName.dropFirst(beginning.count).drop { $0.isNumber || $0 == "," || $0 == "." }
@@ -182,22 +186,28 @@ enum PageFilter {
 
     /// Sorts a project's pages by page number and applies the chapter filter, the status filter and the search text.
     ///
-    /// `pages` must be the whole project when `chapters` isn't empty: which chapter a page is in is a matter of the pages in front of it. `labels` is what those pages are called (`Document.pageLabels()`), only asked for when there is something to search for; without it they go by their place in the project. Every caller with a project passes it, or the search finds other pages than the ones the list names.
+    /// `pages` must be the whole project when `chapters` isn't empty: which chapter a page is in is a matter of the pages in front of it. `labels` is what those pages are called (`Document.pageLabels()`), only asked for when there is something to search for; without it they go by their place in the project. Every caller with a project passes it, or the search finds other pages than the ones the list names. `isSorted`: `pages` are in page order already (`Document.sortedPages`).
     static func apply(
         to pages: [Page],
+        isSorted: Bool = false,
         option: PageFilterOption = .all,
         chapters: Set<ChapterFilterKey> = [],
         searchText: String = "",
         labels: @autoclosure () -> PageLabels? = nil,
         textSearch: PageTextSearch? = nil
     ) -> [Page] {
-        let sorted = pages.inPageOrder()
+        let sorted = isSorted ? pages : pages.inPageOrder()
         let inChapters = ChapterFilter.pages(of: sorted, in: chapters)
         let byStatus = option == .all ? inChapters : inChapters.filter { option.matches($0) }
 
         let query = searchText.lowercased()
         guard !query.isEmpty else { return byStatus }
-        let labels = labels() ?? PageLabels(total: pages.count, isNumbered: false, printed: [:])
-        return byStatus.filter { $0.matches(lowercasedQuery: query, label: labels[$0.pageNumber], textSearch: textSearch) }
+        // Asked for only when the query can be a page's name. Working the names of a project out takes longer than looking for a word in it.
+        let labels = PageDisplayLabel.canBeSearched(byLowercasedQuery: query)
+            ? labels() ?? PageLabels(total: pages.count, isNumbered: false, printed: [:])
+            : nil
+        return byStatus.filter { page in
+            page.matches(lowercasedQuery: query, label: labels.map { $0[page.pageNumber] }, textSearch: textSearch)
+        }
     }
 }

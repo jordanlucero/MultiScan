@@ -441,6 +441,43 @@ struct PageStructureUndoTests {
         #expect(record.missingBytes(in: document) == (8400 + other, 5000))
     }
 
+    /// The record reads the picture from the store and not from the page. `isUnsaved`: the page has another one by now than the store.
+    @Test(arguments: [false, true]) func aDeletedPageComesBackWithThePictureItHad(isUnsaved: Bool) throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "picture-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        // On disk, where a picture is a file of its own.
+        let stored = try ModelContainer(
+            for: Document.self, Page.self, PageCapture.self, SharedScan.self, SchemaMetadata.self,
+            configurations: ModelConfiguration(url: folder.appending(path: "test.store"), cloudKitDatabase: .none)
+        )
+        let context = stored.mainContext
+        context.autosaveEnabled = false
+        let document = Fixtures.makeProject(texts: ["A", "B", "C"], in: context)
+        let pages = Fixtures.sortedPages(of: document)
+        var picture = Data(repeating: 3, count: 400_000)
+        pages[1].imageData = picture
+        try context.save()
+        if isUnsaved {
+            picture = Data(repeating: 4, count: 300_000)
+            pages[1].imageData = picture
+        }
+
+        let record = PageArchiveService.record(of: [pages[1]], in: document)
+        #expect(record.pages.first?.imageData == picture)
+        #expect(record.storageBytes[pages[1].persistentModelID] == pages[1].storageBytes)
+
+        document.recalculateStorageSize()
+        let (state, undoManager) = makeState(for: document)
+        act(undoManager) { state.deletePages([pages[1]], modelContext: context) }
+        let afterDeletion = document.cachedStorageBytes
+        document.recalculateStorageSize()
+        #expect(document.cachedStorageBytes == afterDeletion)
+        undoManager.undo()
+        #expect(texts(of: document) == ["A", "B", "C"])
+        #expect(Fixtures.sortedPages(of: document)[1].imageData == picture)
+    }
+
     @Test func aStoreThatCannotBeWrittenStopsTheOperationBeforeItBegins() async throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: "rejoining-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

@@ -23,6 +23,10 @@ struct OriginalScanView: View {
     @State private var showsRegions = true
     /// Counts the times a missing scan is looked for again, when a download has ended.
     @State private var retryCount = 0
+    #if os(macOS)
+    /// The scan without its regions marked, so that Show Page Regions doesn't read and decode it again, which takes up to a second for a large one. On a Mac only: a scan can take a large part of an iPhone's memory once, and this is a second one.
+    @State private var unmarkedScan: UnmarkedScan?
+    #endif
     private let syncMonitor = CloudSyncMonitor.shared
     @AppStorage(DefaultsKey.viewerShowsHDR) private var viewerShowsHDR = true
 
@@ -37,6 +41,20 @@ struct OriginalScanView: View {
     private var request: Request {
         Request(pageID: page.persistentModelID, rotation: page.rotation, showsRegions: showsRegions, retry: retryCount)
     }
+
+    #if os(macOS)
+    private struct UnmarkedScan {
+        let image: CGImage
+        /// What was asked for when it was decoded. Good for every request that differs in `showsRegions` only.
+        let request: Request
+
+        func answers(_ other: Request) -> Bool {
+            var other = other
+            other.showsRegions = request.showsRegions
+            return other == request
+        }
+    }
+    #endif
 
     /// The pages cut from this scan, first page first.
     private var pagesOfScan: [Page] {
@@ -56,6 +74,20 @@ struct OriginalScanView: View {
     }
 
     var body: some View {
+        Group {
+            // The page can be deleted while this is open, in another window or on another device. The review view then takes the sheet down, and until it is gone nothing may be read from the page.
+            if page.isLive {
+                scanSheet
+            } else {
+                Color.clear
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 640, idealWidth: 960, minHeight: 480, idealHeight: 720)
+        #endif
+    }
+
+    private var scanSheet: some View {
         NavigationStack {
             ZStack {
                 if let image {
@@ -66,11 +98,10 @@ struct OriginalScanView: View {
                             displaysHDR: viewerShowsHDR,
                             safeAreaInsets: geometry.safeAreaInsets
                         )
+                        // (The caption is an element of its own, for as long as it is shown.)
+                        .modifier(ZoomAccessibility(controller: zoomController, label: String(localized: "Original scan")))
                         .ignoresSafeArea()
                     }
-                    .accessibilityLabel("Original scan")
-                    .accessibilityValue(caption)
-                    .zoomAccessibilityActions(zoomController)
                 } else if didFail {
                     ContentUnavailableView(
                         "Scan Unavailable",
@@ -117,21 +148,37 @@ struct OriginalScanView: View {
             if !downloading, didFail { retryCount += 1 }
         }
         .focusedSceneValue(\.imageZoomController, zoomController)
-        #if os(macOS)
-        .frame(minWidth: 640, idealWidth: 960, minHeight: 480, idealHeight: 720)
-        #endif
     }
 
     private func load() async {
-        let data = await page.loadImageSource()?.data
-        guard !Task.isCancelled else { return }
-        // Deleted while its image was read: the sheet is on its way out with it.
         guard page.isLive else { return }
-        guard let data else {
+        let request = request
+        let rotation = request.rotation
+        var known: CGImage?
+        #if os(macOS)
+        if let unmarkedScan, unmarkedScan.answers(request) { known = unmarkedScan.image }
+        #endif
+        if known == nil {
+            let data = await page.loadImageSource()?.data
+            guard !Task.isCancelled else { return }
+            // Deleted while its image was read: the sheet is on its way out with it.
+            guard page.isLive else { return }
+            guard let data else {
+                didFail = true
+                return
+            }
+            known = await PageImageDecoder.shared.picture {
+                PlatformImage.processedCGImage(from: data, userRotation: rotation)
+            }
+            guard !Task.isCancelled, page.isLive else { return }
+        }
+        guard let whole = known else {
             didFail = true
             return
         }
-        let rotation = page.rotation
+        #if os(macOS)
+        unmarkedScan = UnmarkedScan(image: whole, request: request)
+        #endif
         // Regions are stored on the upright scan; the picture is shown turned the way this page is.
         let regions = showsRegions
             ? pagesOfScan.compactMap { $0.imageCrop }.map { NormalizedGeometry.rotated($0, clockwise: rotation) }
@@ -139,17 +186,17 @@ struct OriginalScanView: View {
         let highlighted = showsRegions ? page.imageCrop.map { NormalizedGeometry.rotated($0, clockwise: rotation) } : nil
         let accent = Self.accentColor
 
-        let rendered = await PageImageDecoder.shared.picture {
-            Self.render(data, rotation: rotation, regions: regions, highlighted: highlighted, accent: accent)
+        var rendered = whole
+        if !regions.isEmpty {
+            let marked = await PageImageDecoder.shared.picture {
+                PlatformImage.markingRegions(regions, highlighted: highlighted, accent: accent, on: whole)
+            }
+            guard !Task.isCancelled else { return }
+            rendered = marked ?? whole
         }
-        guard !Task.isCancelled else { return }
-        if let rendered {
-            // The same content identity across the regions toggle: the picture swaps in place and keeps its zoom.
-            image = ProcessedPageImage(cgImage: rendered, contentID: .init(pageID: page.persistentModelID, rotation: rotation, crop: nil))
-            didFail = false
-        } else {
-            didFail = true
-        }
+        // The same content identity across the regions toggle: the picture swaps in place and keeps its zoom.
+        image = ProcessedPageImage(cgImage: rendered, contentID: .init(pageID: request.pageID, rotation: rotation, crop: nil))
+        didFail = false
     }
 
     private static var accentColor: CGColor {
@@ -158,12 +205,6 @@ struct OriginalScanView: View {
         #else
         UIColor.tintColor.cgColor
         #endif
-    }
-
-    private nonisolated static func render(_ data: Data, rotation: Int, regions: [CGRect], highlighted: CGRect?, accent: CGColor) -> CGImage? {
-        guard let whole = PlatformImage.processedCGImage(from: data, userRotation: rotation) else { return nil }
-        guard !regions.isEmpty else { return whole }
-        return PlatformImage.markingRegions(regions, highlighted: highlighted, accent: accent, on: whole) ?? whole
     }
 }
 

@@ -145,6 +145,19 @@ struct AppRouterTests {
         #expect(router.claim(try #require(router.openRequest), by: front, isInBackground: false))
     }
 
+    /// A notice comes up once, so it has to be where the user is. A project's window shows none: then any window on Home does.
+    @Test func anImportNoticeIsShownWhereTheUserIs() {
+        let router = AppRouter()
+        let (first, second) = (UUID(), UUID())
+        #expect(router.showsNotices(in: nil))
+        router.windowCameForward(first)
+        router.windowCameForward(second)
+        #expect(router.showsNotices(in: second))
+        #expect(!router.showsNotices(in: first))
+        router.window(second, isShowing: UUID())
+        #expect(router.showsNotices(in: first))
+    }
+
     @Test func theAppsDialogsAreShownInOneWindow() {
         let router = AppRouter()
         var isUp = false

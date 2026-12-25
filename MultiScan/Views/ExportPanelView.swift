@@ -41,6 +41,8 @@ struct ExportPanelView: View {
     @State private var unreadPageCount = 0
     /// The text for the current choices is still on its way: from the moment something is changed (not only once the export starts, a little later) until its text is here. `results` still holds the previous text then, and Share… waits, or a page or a reminder just left out would be sent after all.
     @State private var isLoading = false
+    /// Since when `isLoading` has been on.
+    @State private var loadingSince = ContinuousClock.now
     @State private var exportTask: Task<Void, Never>?
     @State private var debounceTask: Task<Void, Never>?
 
@@ -157,6 +159,7 @@ struct ExportPanelView: View {
                     } label: {
                         Image(systemName: "xmark")
                     }
+                    .accessibilityLabel("Cancel")
                 }
                 ToolbarItem(placement: .primaryAction) {
                     ExportShareButton(richTexts: richTexts) {
@@ -204,6 +207,7 @@ struct ExportPanelView: View {
         debounceTask?.cancel()
         // An export that is still running is one of the choices before this one, and must not report itself finished.
         exportTask?.cancel()
+        if !isLoading { loadingSince = .now }
         isLoading = true
 
         if immediate {
@@ -245,6 +249,10 @@ struct ExportPanelView: View {
             results = exported
             unreadPageCount = unread
             if !exported.indices.contains(previewedFile) { previewedFile = 0 }
+            // Share… was dimmed meanwhile. Only said after a wait: spoken after every switch, it would talk over the one just changed.
+            if loadingSince.duration(to: .now) > .seconds(1), exported.contains(where: { !$0.plainText.isEmpty }) {
+                AccessibilityNotification.Announcement(String(localized: "Export ready", comment: "VoiceOver announcement in the export panel when the text to share is ready after a wait")).post()
+            }
         }
     }
 
@@ -271,30 +279,54 @@ struct ExportPreviewPane: View {
     /// Which of `fileNames` is shown.
     var previewedFile: Binding<Int> = .constant(0)
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    /// One file at a time: the menu says which, and changes it. A project's name can be longer than the panel is wide, and then it is cut in the middle: at its full length it pushed the whole preview past the edges.
+    private var fileMenu: some View {
+        ViewThatFits(in: .horizontal) {
+            filePicker.fixedSize()
+            filePicker
+        }
+    }
+
+    private var filePicker: some View {
+        Picker("Previewed file", selection: previewedFile) {
+            ForEach(Array(fileNames.enumerated()), id: \.offset) { index, name in
+                Text(verbatim: name).tag(index)
+            }
+        }
+        .labelsHidden()
+        .pickerStyle(.menu)
+        .lineLimit(1)
+        .truncationMode(.middle)
+    }
+
     var body: some View {
+        let showsFiles = fileNames.count > 1
+        // Beside large text the menu would have no room left.
+        let hasMenuBelow = dynamicTypeSize.isAccessibilitySize
+
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text("Preview")
-                    .font(.headline)
-                if fileNames.count > 1 {
-                    // One file at a time: the menu says which, and changes it.
-                    Picker("Previewed file", selection: previewedFile) {
-                        ForEach(Array(fileNames.enumerated()), id: \.offset) { index, name in
-                            Text(verbatim: name).tag(index)
-                        }
+            VStack(alignment: .leading) {
+                // The width goes to the two texts first, then to the menu.
+                HStack {
+                    Text("Preview")
+                        .font(.headline)
+                        .accessibilityAddTraits(.isHeader)
+                        .layoutPriority(2)
+                    if showsFiles, !hasMenuBelow { fileMenu.layoutPriority(1) }
+                    Spacer()
+                    if isLoading {
+                        ProgressView()
+                            .scaleEffect(0.6)
+                            .accessibilityLabel("Preparing export…")
                     }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .fixedSize()
+                    Text(pageCount == 1 ? "1 page" : "\(pageCount) pages", comment: "Page count in export panel")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .layoutPriority(2)
                 }
-                Spacer()
-                if isLoading {
-                    ProgressView()
-                        .scaleEffect(0.6)
-                }
-                Text(pageCount == 1 ? "1 page" : "\(pageCount) pages", comment: "Page count in export panel")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                if showsFiles, hasMenuBelow { fileMenu }
             }
             .padding()
 
@@ -359,6 +391,7 @@ struct ExportOptionsPane: View {
         VStack(alignment: .leading, spacing: 20) {
             Text("Export Options")
                 .font(.headline)
+                .accessibilityAddTraits(.isHeader)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
@@ -398,6 +431,7 @@ struct ExportScopeChoice: View {
             Text("Pages")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
+                .accessibilityAddTraits(.isHeader)
 
             Picker("Pages", selection: $scope) {
                 Text("Selected (\(selectedPageCount))", comment: "Export panel: export only the selected pages; the number is how many").tag(ExportScope.selection)
@@ -419,6 +453,7 @@ struct ProjectExportChoice: View {
             Text("Projects")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
+                .accessibilityAddTraits(.isHeader)
 
             Picker("Projects", selection: $combines) {
                 Text("\(projects.count) Files", comment: "Export panel: export each selected project as its own file; the number is how many").tag(false)
@@ -453,10 +488,11 @@ struct UnreadPagesNotice: View {
                 Text(count == 1 ? "1 page hasn’t been read yet and is exported without text." : "\(count) pages haven’t been read yet and are exported without text.", comment: "Export panel notice; the number is how many pages")
                     .fixedSize(horizontal: false, vertical: true)
             } icon: {
+                // Only the icon is orange, here and in the notice below: orange text on this background is too pale to read.
                 Image(systemName: "hourglass")
+                    .foregroundStyle(.orange)
             }
             .font(.subheadline.weight(.semibold))
-            .foregroundStyle(.orange)
             .padding(10)
             .background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
         }
@@ -470,12 +506,13 @@ struct DraftReminderNotice: View {
     var body: some View {
         if !reminders.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
-                Label(
-                    String(localized: "\(reminders.count) illustrations are still drafts", comment: "Export panel notice"),
-                    systemImage: "flag.fill"
-                )
+                Label {
+                    Text("\(reminders.count) illustrations are still drafts", comment: "Export panel notice")
+                } icon: {
+                    Image(systemName: "flag.fill")
+                        .foregroundStyle(.orange)
+                }
                 .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.orange)
 
                 // By position: two drafts on one page read the same.
                 ForEach(Array(reminders.prefix(6).enumerated()), id: \.offset) { _, reminder in
@@ -489,8 +526,9 @@ struct DraftReminderNotice: View {
                         .foregroundStyle(.secondary)
                 }
                 Text("Revisit those pages for a higher-quality scan, then recapture the illustration. The exported text lists them at the end.")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .padding(10)
             .background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
@@ -513,14 +551,15 @@ struct ExportOptionControls: View {
                 Text("Separator Style")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
+                    .accessibilityAddTraits(.isHeader)
 
-                Picker("", selection: $settings.separatorStyle) {
+                Picker("Separator Style", selection: $settings.separatorStyle) {
                     ForEach(SeparatorStyle.allCases, id: \.self) { style in
                         Text(style.label).tag(style)
                     }
                 }
                 #if os(iOS)
-                .pickerStyle(.segmented)
+                .modifier(SegmentsOrMenu(title: "Separator Style", choice: settings.separatorStyle.label))
                 #else
                 .pickerStyle(.radioGroup)
                 #endif
@@ -534,6 +573,7 @@ struct ExportOptionControls: View {
                 Text("Separator Mods")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
+                    .accessibilityAddTraits(.isHeader)
 
                 Toggle("Page number", isOn: $settings.includePageNumber)
                 Toggle("Filename", isOn: $settings.includeFilename)
@@ -547,6 +587,7 @@ struct ExportOptionControls: View {
                 Text("Content")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
+                    .accessibilityAddTraits(.isHeader)
 
                 Toggle("Chapter headings", isOn: $settings.includeChapterHeadings)
                 Toggle("Embed illustrations", isOn: $settings.includeCaptures)
@@ -671,3 +712,36 @@ private struct ExportPanelPreviewHelper: View {
         regularText: "Y este es texto regular de nuevo."
     )
 }
+
+#if os(iOS)
+/// Segments keep their small text at every text size. At the largest a menu takes their place, which grows with it.
+///
+/// With a label of its own: the one a menu picker makes is as high as one line, and cut a choice of two lines off above and below (iOS 27.3).
+private struct SegmentsOrMenu: ViewModifier {
+    let title: LocalizedStringKey
+    let choice: LocalizedStringResource
+
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    func body(content: Content) -> some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            Menu {
+                content.pickerStyle(.inline)
+            } label: {
+                HStack {
+                    Text(choice)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .imageScale(.small)
+                        .accessibilityHidden(true)
+                }
+            }
+            .accessibilityLabel(title)
+            .accessibilityValue(Text(choice))
+        } else {
+            content.pickerStyle(.segmented)
+        }
+    }
+}
+#endif

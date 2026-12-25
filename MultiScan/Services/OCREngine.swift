@@ -366,7 +366,10 @@ final class OCREngineSettings {
 
     /// The configuration the pipeline snapshots at the start of an import: the wanted engine where it can run (`effectiveKind`), Apple Vision otherwise.
     var configuration: OCREngineConfiguration {
-        OCREngineConfiguration(
+        // Like Apple Intelligence's options, these can only be seen and changed in a Debug build (EngineRuntimeOptions.swift).
+        let prompt = Self.usesDebugRuntimeOptions ? transcriptionPrompt : OCREngineConfiguration.defaultPrompt
+        let timeout = Self.usesDebugRuntimeOptions ? transformerTimeout : OCREngineConfiguration.default.transformerTimeout
+        return OCREngineConfiguration(
             kind: effectiveKind,
             smartSeparateEnabled: smartSeparateEnabled,
             coreAIModelURL: coreAIModelURL,
@@ -379,9 +382,9 @@ final class OCREngineSettings {
             serverImageMaxPixelSize: serverImageMaxPixelSize,
             appleIntelligence: Self.usesDebugRuntimeOptions ? appleIntelligenceDebugOptions : .standard,
             appleIntelligencePage: Self.usesDebugRuntimeOptions ? appleIntelligencePageDebugOptions : .standard,
-            transcriptionPrompt: transcriptionPrompt,
+            transcriptionPrompt: prompt,
             // Within reason, whatever the field says: 0 made every page time out at once (and the circuit breaker gave up on the model after three), and a figure too large for `Duration` trapped on the first page.
-            transformerTimeout: min(max(transformerTimeout, Self.timeoutRange.lowerBound), Self.timeoutRange.upperBound)
+            transformerTimeout: min(max(timeout, Self.timeoutRange.lowerBound), Self.timeoutRange.upperBound)
         )
     }
 

@@ -65,6 +65,8 @@ final class LineGuideSession: ReviewOverlay, ViewerPointerResponder {
     private(set) var isReadingPage = false
     /// Counts the times the band has gone somewhere by itself: the view scrolls it into view.
     private(set) var revealRequest = 0
+    /// Where the first line of the page on screen is on its picture, normalized. `nil` until there are lines. While the band isn't to be seen, this is where VoiceOver finds the Line Guide. (`layout` isn't observed.)
+    private(set) var firstLineBounds: CGRect?
 
     /// Set by the view: the band changes places without gliding.
     @ObservationIgnored var reducesMotion = false
@@ -147,6 +149,7 @@ final class LineGuideSession: ReviewOverlay, ViewerPointerResponder {
             // The lines were the other page's. The band goes with them; the new page's picture brings its own.
             layout = nil
             layoutID = nil
+            firstLineBounds = nil
             // If the page left behind is still being read, that is no longer what is being waited for.
             isReadingPage = false
             cancelPending()
@@ -245,6 +248,7 @@ final class LineGuideSession: ReviewOverlay, ViewerPointerResponder {
         let layout = PageLineLayout(lines: lines, pictureSize: pictureSize)
         self.layout = layout
         layoutID = id
+        firstLineBounds = layout.isEmpty ? nil : layout.band(for: 0...0)?.normalizedBounds(aspect: layout.aspect)
         isGuideOutdated = true
         if !layout.isEmpty { isReadingPage = false }
         cancelPending()
@@ -608,7 +612,11 @@ struct LineGuideOverlay: View {
                         .transition(.opacity)
                         .accessibilityHidden(true)
                 }
-                accessibilityElement(for: guide)
+            }
+
+            // Not with the band: while the text is somewhere that isn't on the page there is none, and this is how it is put on a line all the same. One element that moves and not two, so that VoiceOver stays on it when the band comes and goes.
+            if viewport.hasPicture, let place = guide.map({ $0.band.normalizedBounds(aspect: $0.aspect) }) ?? session.firstLineBounds {
+                accessibilityElement(at: place)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -633,19 +641,19 @@ struct LineGuideOverlay: View {
         }
     }
 
-    /// What VoiceOver finds where the band is: the line it is on, read out; a swipe up or down to move it by a line; and Auto.
-    private func accessibilityElement(for guide: LineGuideSession.Guide) -> some View {
+    /// What VoiceOver finds where the band is: the line it is on, read out; a swipe up or down to move it by a line; and Auto. Without a band it is on the page's first line and has no value, and a swipe brings the band to the first line, or the last.
+    private func accessibilityElement(at place: CGRect) -> some View {
         Color.clear
             .accessibilityElement()
             .accessibilityLabel(Text("Line Guide"))
-            .accessibilityValue(Text(guide.text))
+            .accessibilityValue(Text(guide?.text ?? ""))
             .accessibilityAdjustableAction { direction in
                 session.step(by: direction == .increment ? 1 : -1)
             }
             .accessibilityAction(named: session.isAutomatic ? Text("Turn Off Auto", comment: "VoiceOver action on the Line Guide: stop following the text being edited") : Text("Turn On Auto", comment: "VoiceOver action on the Line Guide: follow the text being edited again")) {
                 session.setAutomatic(!session.isAutomatic)
             }
-            .placed(over: guide.band.normalizedBounds(aspect: guide.aspect), in: viewport)
+            .placed(over: place, in: viewport)
     }
 
     /// Scrolls the band into the part of the viewer that is free, with a line's height of the page above and below it. A band longer than the viewer is wide is shown where the editor is along it.

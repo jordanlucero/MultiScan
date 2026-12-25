@@ -11,6 +11,9 @@
 //
 //  Why not an overlay on the card: a card is a cell of a lazy grid inside a scroll view. Capsules hanging below it would be covered by the next row and cut off at the scroll view's edge, and the card has no way to know how much room there is around it. Above the grid there is nothing in front of them, and the overlay is as large as what can be seen — which on iOS and iPadOS ends where the keyboard begins.
 //
+//  ## Without a pointer
+//  Tab can't reach the capsules: focus leaving the field ends the rename. Instead the up and down arrow keys put the names into the field one after another, with what was typed before the first of them, and Return keeps the one that is there. VoiceOver and Switch Control find each name among the field's actions. Both are `renameSuggestionKeys(_:text:choose:)`, on the field; that names have arrived is announced once (`RenameSuggestions.announce`).
+//
 //  ## Where they go
 //  Under the field, their leading edges in line with it. When they don't fit there — the card sits at the bottom of the window, or the keyboard has taken that space — they go above the field instead (`RenameSuggestionPlacement.origin`). They are never laid out past the sides.
 //
@@ -45,6 +48,77 @@ nonisolated struct RenameSuggestionsKey: PreferenceKey {
     /// One field is typed in at a time; should two publish, the first stands.
     static func reduce(value: inout RenameSuggestions?, nextValue: () -> RenameSuggestions?) {
         value = value ?? nextValue()
+    }
+}
+
+extension RenameSuggestions {
+    /// Says how many names there are, once, when the last has arrived: the capsules are drawn away from the field, and nothing else tells someone who doesn't see them. Not for a rename that ended meanwhile, which cancels the task that calls this.
+    @MainActor static func announce(_ titles: [String]) {
+        guard !titles.isEmpty, !Task.isCancelled else { return }
+        AccessibilityNotification.Announcement(String(localized: "\(titles.count) suggestions")).post()
+    }
+}
+
+// MARK: - From the keyboard
+
+/// Going through the names with the arrow keys. What was typed is the first entry, so that it can be come back to.
+nonisolated struct RenameSuggestionSteps {
+    /// What the field said before the first name was put into it.
+    private var typed = ""
+    /// The entry in the field: 0 is what was typed, 1 the first name.
+    private var position = 0
+
+    /// What the field says after a step down (`1`) or up (`-1`) from `text`; `nil` at either end, where there is nothing to step to.
+    mutating func step(_ offset: Int, from text: String, through titles: [String]) -> String? {
+        // Typing since the last step — into one of the names, too — starts over from what is there now.
+        if position == 0 || position > titles.count || titles[position - 1] != text {
+            typed = text
+            position = 0
+        }
+        let next = position + offset
+        guard (0...titles.count).contains(next) else { return nil }
+        position = next
+        return next == 0 ? typed : titles[next - 1]
+    }
+}
+
+extension View {
+    /// On the name field: the arrow keys step through the suggested names, and assistive technologies get each as an action. See the file comment.
+    func renameSuggestionKeys(_ titles: [String], text: Binding<String>, choose: @escaping (String) -> Void) -> some View {
+        modifier(RenameSuggestionKeys(titles: titles, text: text, choose: choose))
+    }
+}
+
+private struct RenameSuggestionKeys: ViewModifier {
+    let titles: [String]
+    @Binding var text: String
+    let choose: (String) -> Void
+
+    @State private var steps = RenameSuggestionSteps()
+
+    func body(content: Content) -> some View {
+        content
+            .onKeyPress(keys: [.upArrow, .downArrow], phases: [.down, .repeat]) { press in
+                // With a modifier the arrows go to the start or end of the text, or select.
+                guard !titles.isEmpty, press.modifiers.isDisjoint(with: [.shift, .control, .option, .command]), !isComposing,
+                      let title = steps.step(press.key == .downArrow ? 1 : -1, from: text, through: titles) else { return .ignored }
+                text = title
+                return .handled
+            }
+            .accessibilityActions {
+                ForEach(titles, id: \.self) { title in
+                    Button { choose(title) } label: { Text(verbatim: title) }
+                }
+            }
+    }
+
+    /// An input method is waiting for a choice (Japanese, Chinese): the arrows are for its candidates.
+    private var isComposing: Bool {
+        #if os(macOS)
+        (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() ?? false
+        #else
+        false
+        #endif
     }
 }
 
@@ -87,6 +161,13 @@ struct RenameSuggestionChips: View {
     /// What is on screen: `titles`, taken over inside an animation.
     @State private var shown: [String] = []
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// How a capsule arrives. With Reduce Motion it only fades in.
+    private var transition: AnyTransition {
+        reduceMotion ? .opacity : .scale(scale: 0.8, anchor: style == .pageList ? .bottomLeading : .topLeading).combined(with: .opacity)
+    }
+
     var body: some View {
         // The container's spacing is smaller than the stack's, so the capsules stay separate shapes at rest.
         GlassEffectContainer(spacing: 4) {
@@ -101,7 +182,7 @@ struct RenameSuggestionChips: View {
                     .buttonStyle(.plain)
                     .glassEffect(.regular.interactive(), in: Self.shape(for: style))
                     .glassEffectTransition(.materialize)
-                    .transition(.scale(scale: 0.8, anchor: style == .pageList ? .bottomLeading : .topLeading).combined(with: .opacity))
+                    .transition(transition)
                 }
             }
         }

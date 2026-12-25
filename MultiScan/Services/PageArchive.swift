@@ -10,7 +10,7 @@
 //  A restored page is a new row: it has a new `PersistentIdentifier`, and the **same `Page.uuid`** — the identity everything durable goes by (printed-numbering anchors, Spotlight, deep links, saved shortcuts). Whatever refers to pages across an undo therefore names them by `uuid`.
 //
 //  ## Memory
-//  Scans are megabytes each, and a record lives for as long as its action can be undone (until the project is closed). Their bytes are moved out of the heap into mapped, already-unlinked scratch files (`ImportScratch.spilled`) — the storage goes when the record does.
+//  Scans are megabytes each, and a record lives for as long as its action can be undone (until the project is closed). Their bytes are moved out of the heap into mapped, already-unlinked scratch files (`ImportScratch.spilled`) — the storage goes when the record does. A page's image is read through a context of its own for this: read on the page object it stays with that as well (PageImageLoading.swift), and deleting two hundred pages held all their scans at once.
 //
 //  The scan of separated pages is always kept, also when a page that stays still shows it. That page can lose it later (rejoining what is left of the scan puts it on the page itself), and an undo that is used up without having been carried out — during an import, say — means that nothing puts it back before this one.
 //
@@ -104,9 +104,13 @@ nonisolated struct PageArchive: Sendable {
     var sharedScanID: UUID?
     var imageCrop: CGRect?
     var recognitionStateRaw: Int
+    var printedNumber: String?
+    var printedNumberOriginRaw: Int
     var captures: [CaptureArchive]
 
     init(_ page: Page) {
+        // Asked first, because giving the page a `uuid` is a change, too.
+        let hadChanges = page.hasChanges
         if page.uuid == nil { page.uuid = UUID() }
         uuid = page.uuid ?? UUID()
         persistentID = page.persistentModelID
@@ -120,7 +124,7 @@ nonisolated struct PageArchive: Sendable {
         increaseContrast = page.increaseContrast
         increaseBlackPoint = page.increaseBlackPoint
         originalFileName = page.originalFileName
-        imageData = page.imageData.map(ImportScratch.spilled)
+        imageData = Self.spilledImage(of: page, asInMemory: hadChanges)
         richTextData = page.richTextData
         plainText = page.plainText
         plainTextUpdatedAt = page.plainTextUpdatedAt
@@ -135,7 +139,37 @@ nonisolated struct PageArchive: Sendable {
         }
         imageCrop = page.imageCrop
         recognitionStateRaw = page.recognitionStateRaw
+        printedNumber = page.printedNumber
+        printedNumberOriginRaw = page.printedNumberOriginRaw
         captures = page.unwrappedCaptures.map(CaptureArchive.init)
+    }
+
+    /// The page's image in a scratch file, without leaving it attached to the page.
+    /// - Parameter asInMemory: the page has a change that isn't saved. That can be its image, moved to or from a scan it shares, and the store still has the old one. Undo would bring that back.
+    private static func spilledImage(of page: Page, asInMemory: Bool) -> Data? {
+        autoreleasepool {
+            // Not in the store, or not to be had there: better in memory than missing from the record.
+            let data = (asInMemory ? nil : page.imageDataInStore()) ?? page.imageData
+            return data.map(ImportScratch.spilled)
+        }
+    }
+
+    /// What the page counted for in its project's storage figure (`Page.storageBytes`), without reading its image again.
+    var storageBytes: Int64 {
+        let own = [imageData, thumbnailData, richTextData, boundingBoxesData, visionLayoutData]
+        return (own + captures.flatMap { [$0.imageData, $0.thumbnailData] }).reduce(0) { $0 + Int64($1?.count ?? 0) }
+    }
+}
+
+nonisolated private extension ScanStoring {
+    /// The image as it is in the store, read through a short-lived context so that it doesn't stay attached to this object (see PageImageLoading.swift). `nil` also for a model that isn't in the store yet.
+    func imageDataInStore() -> Data? {
+        let id = persistentModelID
+        guard !id.isTemporary, let container = modelContext?.container else { return nil }
+        let context = ModelContext(container)
+        var descriptor = FetchDescriptor<Self>(predicate: #Predicate { $0.persistentModelID == id })
+        descriptor.fetchLimit = 1
+        return (try? context.fetch(descriptor))?.first?.imageData
     }
 }
 
@@ -165,6 +199,11 @@ nonisolated struct PageStructureRecord: Sendable {
     fileprivate var marksBefore: [UUID: ChapterMark] = [:]
 
     var pageIDs: [UUID] { pages.map(\.uuid) }
+
+    /// `Page.storageBytes` for each page of the record as it was before the operation, by the identity it had then. For counting what goes without loading every image once more.
+    var storageBytes: [PersistentIdentifier: Int64] {
+        Dictionary(pages.map { ($0.persistentID, $0.storageBytes) }, uniquingKeysWith: { first, _ in first })
+    }
 
     /// How many bytes restoring the record has to write, and how big the largest piece is: what the pages and scans hold that aren't in `document` any more.
     func missingBytes(in document: Document) -> (total: Int, largest: Int) {
@@ -212,12 +251,7 @@ enum PageArchiveService {
 
     /// The scan's bytes, read through a context of their own: the scan may stay in the project, and would keep them in memory for as long as it is open (see PageImageLoading.swift).
     private static func imageData(of scan: SharedScan) -> Data? {
-        let id = scan.persistentModelID
-        guard !id.isTemporary, let container = scan.modelContext?.container else { return scan.imageData }
-        let context = ModelContext(container)
-        var descriptor = FetchDescriptor<SharedScan>(predicate: #Predicate { $0.persistentModelID == id })
-        descriptor.fetchLimit = 1
-        return (try? context.fetch(descriptor))?.first?.imageData
+        scan.persistentModelID.isTemporary || scan.modelContext == nil ? scan.imageData : scan.imageDataInStore()
     }
 
     /// Completes a record once the operation is done: what it left of the numbering plan, and which chapter marks it moved on the pages that stayed.
@@ -505,6 +539,8 @@ enum PageArchiveService {
         page.splitPosition = archive.splitPosition
         page.imageCrop = archive.imageCrop
         page.recognitionStateRaw = archive.recognitionStateRaw
+        page.printedNumber = archive.printedNumber
+        page.printedNumberOriginRaw = archive.printedNumberOriginRaw
         page.lastModified = archive.lastModified
 
         let scan = archive.sharedScanID.flatMap { scans[$0] }

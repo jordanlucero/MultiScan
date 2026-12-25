@@ -503,6 +503,76 @@ struct PageSeparationTests {
         #expect(model.phase == .nothingFound)
     }
 
+    /// A project of two scans of facing pages whose layouts are stored, as after an import.
+    private func makeSpreads() -> Document {
+        let context = container.mainContext
+        let data = Fixtures.jpegData(Fixtures.spreadImage())
+        let document = Fixtures.makeScannedProject(imageData: data, extraPages: ["second scan"], in: context)
+        let lines = [0.06, 0.56].flatMap { x in
+            (0..<15).map { VisionDocumentLayout.Line(text: "line", box: NormalizedBox(x: x, y: 0.1 + Double($0) * 0.04, width: 0.38, height: 0.03)) }
+        }
+        let paragraph = VisionDocumentLayout.Paragraph(text: "text", box: NormalizedBox(x: 0.06, y: 0.1, width: 0.88, height: 0.6), lines: lines)
+        let layout = VisionDocumentLayout(imageWidth: 2400, imageHeight: 1650, transcript: "", title: nil, paragraphs: [paragraph], tables: [], lists: [], languages: [])
+        for page in document.unwrappedPages {
+            page.imageData = data
+            page.visionLayoutData = layout.encoded()
+        }
+        try? context.save()
+        return document
+    }
+
+    private func separateToEnd(_ model: SmartSeparateModel) async {
+        while model.isSeparating, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(5)) }
+    }
+
+    /// The layout that was stored is enough, unless the page was turned since.
+    @Test func aStoredLayoutIsUsedWhileItDescribesThePage() async throws {
+        let document = makeSpreads()
+        let page = Fixtures.sortedPages(of: document)[0]
+        page.imageData = nil
+        try container.mainContext.save()
+        let candidate = try #require(try await PageSeparationService.candidate(for: page))
+        #expect(candidate.first.minX == 0 && candidate.second.maxX == 1)
+        page.rotation = 90
+        await #expect(throws: PageSeparationError.imageUnavailable) { try await PageSeparationService.candidate(for: page) }
+    }
+
+    @Test func aSeparationThatIsStoppedClosesTheSheet() async {
+        let document = makeSpreads()
+        let model = SmartSeparateModel()
+        model.begin(.project, in: document)
+        await searchToEnd(model)
+        #expect(model.phase == .found && model.candidates.count == 2)
+
+        model.confirm()
+        model.stop()
+        // Up until what is under way has ended.
+        #expect(model.isStopping && model.isPresented)
+        await separateToEnd(model)
+        #expect(model.phase == .idle && !model.isPresented && !model.isStopping)
+        #expect(document.unwrappedPages.count == 2)
+
+        // And nothing is left that would refuse the next search.
+        model.begin(.project, in: document)
+        #expect(model.phase == .scanning(done: 0, total: 2))
+        model.cancel()
+    }
+
+    /// Stopped in the very moment a scan is done: that one stays separated, and the run doesn't go on.
+    @Test(.timeLimit(.minutes(10)))
+    func aSeparationStoppedAsAScanIsDoneEndsThere() async {
+        let document = makeSpreads()
+        let model = SmartSeparateModel()
+        model.onPageSeparated = { [weak model] _ in model?.stop() }
+        model.begin(.project, in: document)
+        await searchToEnd(model)
+        model.confirm()
+        await separateToEnd(model)
+        #expect(model.phase == .idle && !model.isPresented)
+        #expect(document.unwrappedPages.count == 3)
+        #expect(document.unwrappedPages.count { $0.splitPosition == 0 } == 1)
+    }
+
     // MARK: Illustrations
 
     @Test(.timeLimit(.minutes(10)))

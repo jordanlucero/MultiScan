@@ -119,12 +119,10 @@ struct ProgressWindowView: View {
         let progress = ProjectProgress(front.navigationState)
 
         ProgressPopover(donePageCount: progress?.donePageCount ?? 0, totalPageCount: progress?.totalPageCount ?? 0, hasProject: progress != nil)
-            .opacity(progress == nil ? 0.5 : 1)
             .frame(minWidth: 220, idealWidth: 280, maxWidth: 520)
-        .accessibilityElement(children: .combine)
-        .background(WindowPlacementReader(placement: ProgressWindow.placement))
-        .onAppear { ProgressWindowState.shared.isOpen = true }
-        .onDisappear { ProgressWindowState.shared.isOpen = false }
+            .background(WindowPlacementReader(placement: ProgressWindow.placement))
+            .onAppear { ProgressWindowState.shared.isOpen = true }
+            .onDisappear { ProgressWindowState.shared.isOpen = false }
     }
 }
 

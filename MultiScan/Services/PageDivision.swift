@@ -2,7 +2,7 @@
 //  PageDivision.swift
 //  MultiScan
 //
-//  What happens to a page's own things when its scan turns out to show two pages: how it is displayed goes to both, and each illustration to the half it was cut from.
+//  What happens to a page's own things when its scan turns out to show two pages: how it is displayed goes to both, and each illustration and printed number to the half it was cut from.
 //
 //  A scan is separated in two places, and both use this: `PageSeparationService.separate`, for a page that has been read, and the import pipeline, for a page it is about to read. (A page that is waiting to be read can already be turned, and illustrations captured from it.)
 //
@@ -19,6 +19,16 @@ extension PageSeparationService {
         second.rotation = page.rotation
         second.increaseContrast = page.increaseContrast
         second.increaseBlackPoint = page.increaseBlackPoint
+
+        // Two printed numbers are one for each half. A single one can be on either, unless someone set it: that was said of this page.
+        if !page.isNumberWorkedOut, let number = page.printedNumber.flatMap({ PrintedNumber($0) }), number.isSpread {
+            page.printedNumber = number.parts.first
+            second.printedNumber = number.parts.last
+            second.printedNumberOriginRaw = page.printedNumberOriginRaw
+        } else if page.printedNumberOrigin != .byHand, page.printedNumberOrigin != .unnumbered {
+            page.printedNumber = nil
+            page.printedNumberOrigin = .detected
+        }
 
         for capture in page.unwrappedCaptures {
             let rect = capture.normalizedRect

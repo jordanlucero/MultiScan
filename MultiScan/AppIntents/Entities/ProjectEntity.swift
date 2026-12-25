@@ -142,7 +142,7 @@ extension ProjectEntity: Transferable {
         }
     }
 
-    /// Builds the combined text with the user's current export separators, and a note in place of each illustration, whatever the settings say: neither RTF nor plain text can hold the picture, and both would leave it out without a trace.
+    /// Builds the combined text with the user's current export separators, and a note in place of each illustration, whatever the settings say. Neither RTF nor plain text can hold the picture (`RichText.notingPictures(in:)`), so the pictures aren't even read.
     private nonisolated func exportedText() async throws -> ProjectTextExport {
         var options = await ExportSettings.currentOptions
         options.includeCaptures = false

@@ -6,6 +6,7 @@
 //
 //  - `HomeSelectionContext`: the selection as the grid, its cards and the menus see it — one value handed down, with the one rule for what a click or tap on a card does (`choose`).
 //  - `ProjectSelectionMenuItems`: what can be done with the selected projects together — export their text, combine them, optimize their images, delete them. The toolbar's "…" menu (`ProjectSelectionToolbarMenu`) and the context menu of a selected card both show it. Only what applies is listed: Combine needs two projects.
+//  - `ProjectGridArrowKeys` + `ProjectGridFocusLanding`: the arrow keys on the grid (`ProjectGridFocus` says why it takes two).
 //  - `ProjectSelectModeButton`: "Select" / "Done" in the top bar (iOS).
 //  - **Mac**: `ProjectMarqueeCatcher` + `ProjectMarqueeOverlay` — the selection rectangle drawn by dragging from the empty space around the cards.
 //  - **iOS**: `ProjectGridTouchInteractions` — everything touch and pointer do beyond a tap, installed on the grid's own scroll view (see that type).
@@ -53,7 +54,7 @@ struct HomeSelectionContext {
 
     /// A click (the Mac) or a tap that selects (iOS: in Select mode, or with ⌘ or ⇧ held on a keyboard) on a project's card.
     ///
-    /// On the Mac a plain click selects just that project; ⌘ adds it or takes it out; ⇧ selects from the last project clicked through this one. On iOS a selection lives in Select mode, so the mode is turned on if it wasn't, and a tap selects or deselects.
+    /// On the Mac a plain click selects just that project; ⌘ adds it or takes it out (and so do Space and the card's Select command, which come here with `.command`); ⇧ selects from the last project clicked through this one. On iOS a selection lives in Select mode, so the mode is turned on if it wasn't, and a tap selects or deselects.
     func choose(_ document: Document, modifiers: PageClickModifiers) {
         let id = document.persistentModelID
         #if os(macOS)
@@ -80,6 +81,85 @@ struct HomeSelectionContext {
         selection.begin()
         #endif
         selection.set(order)
+    }
+}
+
+// MARK: - Arrow keys
+
+/// The arrow keys, on the grid's scroll view: from the card that has the keyboard to the next one, scrolling to it where necessary. With ⇧ the selection goes along, from the card the first of them was pressed on.
+///
+/// On the scroll view and not on the cards, because **a key that is held down keeps going to the view that took its first press** (macOS 27.4), and that card may have scrolled away by then.
+///
+/// What has a use for the arrow keys itself keeps them: the name while it is edited, and the card's menu button (`ProjectGridFocusLanding.isFocusInside`).
+struct ProjectGridArrowKeys: ViewModifier {
+    let focus: ProjectGridFocus
+    let home: HomeSelectionContext
+    /// Cards in front of the projects (`ProjectGridArrangement.placeholders`).
+    let placeholders: Int
+    /// Between the columns.
+    let spacing: CGFloat
+    let scroll: ScrollViewProxy
+
+    @Environment(\.layoutDirection) private var layoutDirection
+
+    func body(content: Content) -> some View {
+        // Not observed. SwiftUI keeps the closure below when Home has gone (see `PageListKeys`), and would keep every project with it.
+        focus.home = home
+        return content.onKeyPress(keys: [.upArrow, .downArrow, .leftArrow, .rightArrow], phases: [.down, .repeat]) { [weak focus, placeholders, spacing, scroll, layoutDirection] press in
+            guard let focus, let home = focus.home, press.modifiers.isDisjoint(with: [.command, .option, .control]), let current = focus.current,
+                  let index = home.documents.firstIndex(where: { $0.persistentModelID == current }) else { return .ignored }
+            let step: ProjectGridArrangement.Step = switch press.key {
+            case .upArrow: .up
+            case .downArrow: .down
+            case .leftArrow: layoutDirection == .rightToLeft ? .next : .previous
+            default: layoutDirection == .rightToLeft ? .previous : .next
+            }
+            let geometry = home.geometry
+            // One that was asked for a moment ago may not be laid out yet; they are all as wide.
+            let cardWidth = geometry.width(of: current) ?? focus.focused.flatMap(geometry.width) ?? 0
+            let columns = ProjectGridArrangement.columnCount(gridWidth: geometry.gridWidth, cardWidth: cardWidth, spacing: spacing)
+            let arrangement = ProjectGridArrangement(placeholders: placeholders, count: home.documents.count, columns: columns)
+            // At the edge the key is used up all the same. Passed on, it would scroll the grid away from the card.
+            guard let destination = arrangement.destination(from: index, step) else { return .handled }
+            let document = home.documents[destination]
+
+            if press.modifiers.contains(.shift) {
+                if !home.selection.contains(current) { home.selection.setAnchor(current) }
+                home.choose(document, modifiers: .shift)
+            }
+            focus.request(document.persistentModelID)
+            scroll.scrollTo(document.persistentModelID)
+            return .handled
+        }
+    }
+}
+
+/// Gives a card the keyboard when `ProjectGridFocus` asks for it, and tells it which card has it.
+struct ProjectGridFocusLanding: ViewModifier {
+    let id: PersistentIdentifier
+    /// `nil` where the card isn't in the grid (previews).
+    let focus: ProjectGridFocus?
+    @FocusState.Binding var isFocused: Bool
+    /// Something in the card has the keyboard: its name while that is edited, or its menu button. `isFocused` is set then as well.
+    let isFocusInside: Bool
+
+    func body(content: Content) -> some View {
+        let isRequested = focus?.requested == id
+        content
+            .onChange(of: isFocused && !isFocusInside) { _, hasFocus in if hasFocus { focus?.cardHasFocus(id) } }
+            .onChange(of: isFocusInside) { _, isInside in if isInside { focus?.focusIsInsideACard() } }
+            .task(id: isRequested) {
+                guard isRequested, let focus else { return }
+                // More than once: a card that has only just been made may not get it the first time (seen with keys that came all at once).
+                while !Task.isCancelled, focus.requested == id {
+                    if isFocused {
+                        focus.cardHasFocus(id)
+                    } else {
+                        isFocused = true
+                        try? await Task.sleep(for: .milliseconds(20))
+                    }
+                }
+            }
     }
 }
 
@@ -140,6 +220,46 @@ struct ProjectSelectionMenuItems: View {
                 } else {
                     Label("Delete \(count) Projects…", systemImage: "trash")
                 }
+            }
+        }
+    }
+}
+
+/// The same commands as VoiceOver's actions on a selected card (`DocumentCardAccessibilityActions`). What can't be done now is left out.
+struct ProjectSelectionAccessibilityActions: View {
+    /// The selected projects, in the grid's order.
+    let documents: [Document]
+    let actions: ProjectSelectionActions
+
+    private let pipeline = ProjectImportPipeline.shared
+    private let optimizer = ImageOptimizer.shared
+
+    var body: some View {
+        let count = documents.count
+        let isImporting = documents.contains(where: pipeline.isImporting)
+
+        if !isImporting {
+            Button { actions.export(documents) } label: {
+                if count == 1 {
+                    Text("Export Project Text…")
+                } else {
+                    Text("Export Text of \(count) Projects…")
+                }
+            }
+        }
+        if count > 1 {
+            Button { actions.combine(documents) } label: {
+                Text("Combine \(count) Projects…")
+            }
+        }
+        if !isImporting, !documents.allSatisfy(optimizer.isOptimizing) {
+            Button("Optimize Images…") { actions.optimize(documents) }
+        }
+        Button { actions.delete(documents) } label: {
+            if count == 1 {
+                Text("Delete…")
+            } else {
+                Text("Delete \(count) Projects…")
             }
         }
     }

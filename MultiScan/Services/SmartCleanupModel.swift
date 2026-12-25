@@ -17,6 +17,7 @@
 //  The text that is edited is the page's own, never the copy in the cache. The two are the same, except where an entry has no date to tell by (`PageCacheEntry.pageLastModified`): the old text would then be written over a newer one. The page is read anyway, for the undo.
 //
 
+import Accessibility
 import Foundation
 import Observation
 import SwiftData
@@ -294,6 +295,8 @@ final class SmartCleanupModel {
 
     /// Applies a cleanup option and re-analyzes. **Await `structure()` first**: without an analysis of the pages as they are now, or when that one doesn't suggest `option` any more, nothing is edited and the suggestions are only worked out again (see the top of the file).
     ///
+    /// VoiceOver is told here when nothing was edited. What was cleaned up is announced by `ReviewView`.
+    ///
     /// - Parameters:
     ///   - currentPageNumber: the page the option was offered for, which is the one shown in the editor.
     ///   - liveController: the editor for that page. Edits to the current page alone go through it so they join its undo stack; pass `nil` to edit model-side.
@@ -307,12 +310,17 @@ final class SmartCleanupModel {
         // What was typed and not saved yet is part of the pages as they are now.
         liveController?.saveNow()
         var change: SmartCleanupChange?
+        var hasEdited = false
         if let option = upToDate(option, forPage: currentPageNumber) {
             if let liveController, option.pieces.count == 1, let pieces = option.pieces[currentPageNumber] {
-                liveController.removeFurniture(pieces, actionName: option.actionName)
+                hasEdited = liveController.removeFurniture(pieces, actionName: option.actionName)
             } else {
                 change = removeFromPages(option)
+                hasEdited = change != nil
             }
+        }
+        if !hasEdited, document.existsInStore {
+            AccessibilityNotification.Announcement(String(localized: "Nothing was removed.", comment: "VoiceOver announcement after a Smart Cleanup suggestion was chosen that didn’t fit the text any more")).post()
         }
         reanalyzeImmediately(forPage: currentPageNumber)
         return change

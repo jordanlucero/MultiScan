@@ -2,7 +2,7 @@
 //  Preferences.swift
 //  MultiScan
 //
-//  UserDefaults-backed preferences: the keys every `@AppStorage` shares, plus the two `@Observable` preference objects (export separators, filter-aware navigation).
+//  UserDefaults-backed preferences: the keys every `@AppStorage` shares, plus the two `@Observable` preference objects (export separators, page navigation).
 //
 //  `@AppStorage` only works inside views, so model-side preferences cache their values in stored properties and write through to UserDefaults in `didSet`. That is what lets `@Observable` tracking work; it also means a preference object must be *shared* when more than one place reads it (`NavigationSettings.shared`), or the copies silently diverge until relaunch.
 //
@@ -25,6 +25,8 @@ nonisolated enum DefaultsKey {
     static let viewerShowsHDR = "viewerShowsHDR"
     /// Suggest a project title with the on-device model after a new import (Foundation Models). Default on; silently inert where Apple Intelligence is unavailable.
     static let autoTitleProjects = "autoTitleProjects"
+    /// Call the pages of a new project by the numbers printed on them (Settings ▸ Import & Storage ▸ Detect page numbers, `PageNumberDetector`). Default on; projects are switched one by one in their Page Numbering sheet.
+    static let detectPageNumbers = "detectPageNumbers"
     /// Offer names from the on-device model while a chapter's title is typed in the page list (Settings ▸ Editor ▸ Suggest chapter titles). Default on; silently inert where Apple Intelligence is unavailable.
     static let suggestChapterTitles = "suggestChapterTitles"
     // On hold with automatic chapter detection (see ChapterDetector.swift). The key string is kept here so the setting comes back under the same name:
@@ -174,13 +176,14 @@ final class ExportSettings {
 
 // MARK: - Navigation
 
-/// App-wide preferences for filter-aware page navigation.
+/// App-wide preferences for going from page to page.
 @Observable
 final class NavigationSettings {
     /// The one instance the app and every `NavigationState` share (see the file comment for why copies would diverge).
     static let shared = NavigationSettings(defaults: .standard)
 
     private static let filterAwareKey = "navigationFilterAware"
+    private static let advancesAfterReviewKey = "navigationAdvancesAfterReview"
 
     private let defaults: UserDefaults
 
@@ -189,9 +192,15 @@ final class NavigationSettings {
         didSet { defaults.set(usesFilteredNavigation, forKey: Self.filterAwareKey) }
     }
 
+    /// When true, marking the page on screen as reviewed goes to the next page, as the Next Page command would (`NavigationState.toggleReviewed`; default: false)
+    var advancesAfterReview: Bool {
+        didSet { defaults.set(advancesAfterReview, forKey: Self.advancesAfterReviewKey) }
+    }
+
     /// Only `shared` should back the app; tests pass their own suite.
     init(defaults: UserDefaults) {
         self.defaults = defaults
         usesFilteredNavigation = defaults.bool(forKey: Self.filterAwareKey, default: true)
+        advancesAfterReview = defaults.bool(forKey: Self.advancesAfterReviewKey)
     }
 }

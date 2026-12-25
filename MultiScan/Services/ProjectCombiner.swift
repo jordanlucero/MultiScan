@@ -127,8 +127,28 @@ enum ProjectCombiner {
 
         let numbering = combinedNumbering(of: pagesByProject.map { (plan: $0.document.printedNumbering, pageIDs: $0.pages.compactMap(\.uuid)) })
 
+        // Where one of the projects goes by detected numbers, the combined one does, and every page keeps the name it has: it is stored, also where it was worked out. So is that a project's first and last pages have none (`PrintedNumberOrigin.isNot`): left open, the last pages of a book would be counted back from the first number of the next. A gap *inside* a project stays open, and can still close.
+        let usesDetectedNumbers = documents.contains(where: \.usesDetectedPageNumbers)
+        var numbersBefore: [(page: Page, number: String?, origin: Int, project: Document)] = []
+        var labelsBefore: [PersistentIdentifier: PageLabels] = [:]
+        if usesDetectedNumbers {
+            for (document, pages) in pagesByProject {
+                labelsBefore[document.persistentModelID] = document.pageLabels()
+                numbersBefore += pages.map { ($0, $0.printedNumber, $0.printedNumberOriginRaw, document) }
+            }
+        }
+        let detectedBefore = Set(documents.filter(\.usesDetectedPageNumbers).map(\.persistentModelID))
+        /// What each of these pages is called now, by its number in its own project.
+        let namesBefore = numbersBefore.map { labelsBefore[$0.project.persistentModelID]?[$0.page.pageNumber].printedLabel }
+
+        /// Whether a page is in front of its project's first number, or behind the last.
+        func isOutside(_ index: Int) -> Bool {
+            func hasName(_ other: Int) -> Bool { namesBefore[other] != nil && numbersBefore[other].project === numbersBefore[index].project }
+            return !namesBefore.indices[..<index].contains(where: hasName) || !namesBefore.indices[(index + 1)...].contains(where: hasName)
+        }
+
         // What the move changes, for taking it back.
-        let original = (totalPages: target.totalPages, numbering: target.printedNumberingData, cache: target.textExportCache, storage: target.cachedStorageBytes, name: target.name, emoji: target.emoji, lastModified: target.lastModified)
+        let original = (totalPages: target.totalPages, numbering: target.printedNumberingData, usesDetectedNumbers: target.usesDetectedPageNumbers, cache: target.textExportCache, storage: target.cachedStorageBytes, name: target.name, emoji: target.emoji, lastModified: target.lastModified)
         let scans = sources.flatMap { source in source.unwrappedSharedScans.map { (scan: $0, project: source) } }
         let pageNumbers = pagesByProject.dropFirst().flatMap { project in project.pages.map { (page: $0, number: $0.pageNumber, project: project.document) } }
         func takeBack() {
@@ -139,6 +159,11 @@ enum ProjectCombiner {
             }
             target.totalPages = original.totalPages
             target.printedNumberingData = original.numbering
+            target.usesDetectedPageNumbers = original.usesDetectedNumbers
+            for (page, number, origin, _) in numbersBefore {
+                page.printedNumber = number
+                page.printedNumberOriginRaw = origin
+            }
             target.textExportCache = original.cache
             target.cachedStorageBytes = original.storage
             target.name = original.name
@@ -156,6 +181,20 @@ enum ProjectCombiner {
         }
         target.totalPages = target.unwrappedPages.count
         if let numbering { target.printedNumbering = numbering }
+        if usesDetectedNumbers {
+            target.usesDetectedPageNumbers = true
+            for (index, ((page, _, _, project), name)) in zip(numbersBefore, namesBefore).enumerated() {
+                let isDetected = detectedBefore.contains(project.persistentModelID)
+                if let name {
+                    // Counted from ranges someone set: that was said by hand.
+                    if !isDetected { page.printedNumberOrigin = .byHand } else if page.isNumberWorkedOut { page.printedNumberOrigin = .settled }
+                    page.printedNumber = name
+                } else if !isDetected || (page.isNumberWorkedOut && isOutside(index)) {
+                    page.printedNumber = nil
+                    page.printedNumberOrigin = .isNot
+                }
+            }
+        }
 
         TextExportCacheService.reconcile(target, known: knownEntries)
         target.cachedStorageBytes = max(0, storage + Int64(target.textExportCache?.count ?? 0))

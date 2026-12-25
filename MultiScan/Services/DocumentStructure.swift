@@ -2,7 +2,7 @@
 //  DocumentStructure.swift
 //  MultiScan
 //
-//  What is on the pages of a project besides its text: page numbers, running heads and feet, footnotes. This is the model behind Smart Cleanup, and behind everything else that needs to tell a page's text from what was printed around it: chapter and project titles (`ChapterTitleSuggester`, `ProjectTitleSuggester`) and the Digest's reading flow (`DigestComposer`).
+//  What is on the pages of a project besides its text: page numbers, running heads and feet, footnotes. This is the model behind Smart Cleanup, and behind everything else that needs to tell a page's text from what was printed around it: chapter and project titles (`ChapterTitleSuggester`, `ProjectTitleSuggester`), the Digest's reading flow (`DigestComposer`), and what pages are called once their printed numbers were detected (`PageNumberDetector`).
 //
 //  ## The idea: pages explain each other
 //  Looked at alone, a page doesn't say what its lines are. "1941" at the top can be a page number, a year or a chapter; "HAMLET." a header or a speaker. Next to its neighbors it does. So nothing here is decided by what a line looks like, only by how it goes on from page to page:
@@ -66,6 +66,8 @@ nonisolated struct PageStructure: Sendable, Equatable {
     var furniture: [PageFurniture] = []
     /// The page's footnotes, in order.
     var footnotes: [Footnote] = []
+    /// The page's number as it is printed there, where that is certain. What pages are called goes by it (`PageNumberDetector`).
+    var printedNumber: PrintedNumber?
 
     /// What a continuous text leaves out (see "Certain and likely" in the file comment).
     ///
@@ -196,7 +198,7 @@ nonisolated extension DocumentStructure {
         structure.pages = scanned.indices.map { index in
             PageStructure(pageNumber: scanned[index].pageNumber, furniture: furniture[index], footnotes: notes[index].map { note in
                 Footnote(label: note.label, number: note.number, range: NSRange(note.range), marker: NSRange(note.marker), reference: note.reference.map { NSRange($0) }, isMisread: note.isMisread, isContinuation: note.isContinuation)
-            })
+            }, printedNumber: numbers.printedNumber(on: index))
         }
         return structure
     }

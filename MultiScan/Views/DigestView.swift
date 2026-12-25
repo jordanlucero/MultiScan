@@ -10,8 +10,13 @@
 //  ## Typography
 //  `DigestSettings` (UserDefaults-backed, shared across projects) holds the theme (paper/sepia/night/…), font family, size, kerning, and line spacing. The composer re-normalizes every run onto the chosen font — bold/italic traits and heading scale survive via `RichTextArchiver.normalizing(_:to:baseSizeOfExisting:)` — then stamps kerning, paragraph spacing, and the theme's text color. Illustrations render through the same attachment view providers as the editor.
 //
+//  The size in the settings is the one at the system's default text size, and the text is shown larger or smaller with that setting, like everything around it (`DigestView.shownTypography`). Neither the settings nor a shared Digest ever get the scaled size.
+//
 //  ## Presentation
-//  `ReviewView` presents it as a sheet or full-screen cover (compact size class?). The text sits in a reading column capped at `DigestView.maximumColumnWidth`.
+//  `ReviewView` presents it as a sheet or full-screen cover (compact size class?). The text sits in a reading column capped at `DigestView.maximumColumnWidth`. Every change of the typography sets the whole text again; the words at the top of the window stay there (`ThemedRichTextView.Coordinator.show`).
+//
+//  ## VoiceOver
+//  The whole book is one text view, in which a chapter title is only larger text. `DigestChapterRotor` lists the titles in the Headings rotor. It goes by an attribute the composer puts on them (`chapterTitleAttribute`), which doesn't leave the app: in what is shared, the titles are real headings (`ExportedHeadings`).
 //
 
 import SwiftUI
@@ -63,7 +68,7 @@ nonisolated enum DigestTheme: String, CaseIterable, Codable, Sendable {
     var prefersDarkChrome: Bool { self == .night }
 }
 
-/// Font families offered in the Digest. Names resolve through `PlatformFont(name:size:)`; `.system`/`.serif` use the system designs so Dynamic Type and the New York face come for free.
+/// Font families offered in the Digest. Names resolve through `PlatformFont(name:size:)`; `.system`/`.serif` use the system designs, so the New York face comes for free. The fonts have the size they are asked for: it is `DigestView.shownTypography` that follows Dynamic Type.
 nonisolated enum DigestFontChoice: String, CaseIterable, Codable, Sendable {
     case system, serif, georgia, palatino, charter, times, helvetica, avenir, menlo
 
@@ -180,6 +185,9 @@ nonisolated enum DigestComposer {
     /// Marks a page marker's run in the composed content, so `styled` can size it against the body font it is given.
     static let pageMarkerAttribute = NSAttributedString.Key("co.jservices.multiscan.digestPageMarker")
 
+    /// Marks a chapter title, without the line break after it, for `DigestChapterRotor` and `shareable`, which puts the level of the heading in its place.
+    static let chapterTitleAttribute = NSAttributedString.Key("co.jservices.multiscan.digestChapterTitle")
+
     /// The Digest's text before any typography: every page decoded and joined, chapter headings and page markers in place, all on the **storage font** — the form `styled` scales from. Off the main actor; the result is immutable and handed back. Returns `.empty` when the task is cancelled.
     ///
     /// Separate from the typography (`typeset`) on purpose: `DigestView` keeps this and repeats only the other half. What the Digest *says* depends on the pages and two switches, how it *looks* on the typography. Composed in one piece, every step of the size slider decoded every page of the book again.
@@ -213,7 +221,9 @@ nonisolated enum DigestComposer {
 
             if showsChapterHeadings, let title = snapshot.sectionTitle, !title.isEmpty {
                 if output.length > 0 { output.append(NSAttributedString(string: "\n\n", attributes: [.font: baseFont])) }
-                output.append(NSAttributedString(string: title + "\n", attributes: [.font: PageTextStyle.headingFont(level: 1, base: baseFont)]))
+                let titleFont = PageTextStyle.headingFont(level: 1, base: baseFont)
+                output.append(NSAttributedString(string: title, attributes: [.font: titleFont, chapterTitleAttribute: true]))
+                output.append(NSAttributedString(string: "\n", attributes: [.font: titleFont]))
             } else if startsWithObject || isObject(at: output.length - 1, in: output) {
                 // Tables and illustrations have a line to themselves. (As a real table, in what is shared, one can't even be told from the text it follows on the same line: its first cell joins that.)
                 if output.length > 0, !output.mutableString.hasSuffix("\n") {
@@ -250,6 +260,7 @@ nonisolated enum DigestComposer {
     /// The Digest text as it leaves the app, encoded: the reference attachments (which only MultiScan can draw) swapped for the illustrations themselves, the font for one that other apps have (`DigestFontChoice.exported`), and the theme's colors taken out — left in, the Night theme's near-white text went into the file, invisible on a white page in any other app.
     ///
     /// Off the main actor: this encodes the whole book as RTF, and as RTFD when it has pictures.
+    /// - Parameter typography: what `text` is set in, and the size it leaves with. Not the text on screen, which has the size the system's text size makes of it (`DigestView.share`).
     @concurrent
     static func shareable(_ text: DigestText, captures: [TextExporter.CaptureSnapshot], typography: DigestTypography, suggestedName: String) async -> RichText {
         var options = digestOptions
@@ -263,7 +274,17 @@ nonisolated enum DigestComposer {
             hasImages: &hasImages
         )
         // Takes the colors out as well.
-        let shared = RichTextArchiver.normalizing(resolved, to: typography.font.exported.font(size: typography.fontSize), baseSizeOfExisting: typography.fontSize)
+        let shared = NSMutableAttributedString(attributedString: RichTextArchiver.normalizing(resolved, to: typography.font.exported.font(size: typography.fontSize), baseSizeOfExisting: typography.fontSize))
+        // What the titles are marked with is for this app's VoiceOver support only. In the file they are headings, with the same levels as in an export.
+        let fullRange = NSRange(location: 0, length: shared.length)
+        shared.enumerateAttribute(chapterTitleAttribute, in: fullRange) { value, range, _ in
+            if value != nil { shared.addAttribute(ExportedHeadings.levelAttribute, value: 2, range: range) }
+        }
+        ExportedHeadings.markPageHeadings(in: shared, bodySize: typography.fontSize)
+        shared.removeAttribute(chapterTitleAttribute, range: fullRange)
+        #if os(iOS)
+        shared.removeAttribute(.accessibilityTextHeadingLevel, range: fullRange)
+        #endif
         return RichText(shared, suggestedName: suggestedName)
     }
 
@@ -303,6 +324,13 @@ nonisolated enum DigestComposer {
             normalized.removeAttribute(pageMarkerAttribute, range: range)
         }
 
+        #if os(iOS)
+        // VoiceOver says "heading" when it reads a title.
+        normalized.enumerateAttribute(chapterTitleAttribute, in: fullRange) { value, range, _ in
+            if value != nil { normalized.addAttribute(.accessibilityTextHeadingLevel, value: 1, range: range) }
+        }
+        #endif
+
         if typography.kerning != 0 {
             normalized.addAttribute(.kern, value: typography.kerning, range: fullRange)
         }
@@ -328,6 +356,35 @@ nonisolated enum DigestComposer {
         guard start > 0 || end < string.length else { return text }
         return text.attributedSubstring(from: NSRange(location: start, length: end - start))
     }
+
+    // MARK: Finding a place in the text
+
+    /// A chapter title and where it stands.
+    struct ChapterTitle: Equatable {
+        let range: NSRange
+        let text: String
+    }
+
+    /// The chapter titles of a typeset text, in order.
+    static func chapterTitles(in text: NSAttributedString) -> [ChapterTitle] {
+        var titles: [ChapterTitle] = []
+        text.enumerateAttribute(chapterTitleAttribute, in: NSRange(location: 0, length: text.length)) { value, range, _ in
+            if value != nil { titles.append(ChapterTitle(range: range, text: text.attributedSubstring(from: range).string)) }
+        }
+        return titles
+    }
+
+    /// The title that follows `place`, or the one in front of it. From nowhere (`nil`) it is the first or the last.
+    static func chapterTitle(from place: Int?, forward: Bool, in titles: [ChapterTitle]) -> ChapterTitle? {
+        guard let place else { return forward ? titles.first : titles.last }
+        return forward ? titles.first { $0.range.location > place } : titles.last { $0.range.location < place }
+    }
+
+    /// Where the character at `index` of `old` is in `new`, the same pages composed again. Exactly there when only the looks have changed. With chapter headings or page markers switched on or off it is as far through the text as before, which is close: they are spread over all of it.
+    static func place(of index: Int, in old: NSAttributedString, after new: NSAttributedString) -> Int {
+        guard old.length > 0, old.length != new.length || old.string != new.string else { return min(index, new.length) }
+        return min(Int(Double(index) / Double(old.length) * Double(new.length)), new.length)
+    }
 }
 
 // MARK: - View
@@ -336,9 +393,12 @@ struct DigestView: View {
     let document: Document
     @Environment(\.dismiss) private var dismiss
 
+    /// What the system's text size makes of 100 points of body text. Always 100 on the Mac.
+    @ScaledMetric(relativeTo: .body) private var textScale = 100.0
+
     @State private var settings = DigestSettings()
     @State private var text = NSAttributedString()
-    /// The size `text` is set in, which lags behind the settings while the slider moves.
+    /// The size `text` is set in: scaled (`shownTypography`), and behind the settings while the slider moves.
     @State private var textBodySize: CGFloat?
     @State private var isComposing = false
     @State private var composeTask: Task<Void, Never>?
@@ -383,6 +443,7 @@ struct DigestView: View {
             settled.lineSpacing = new.lineSpacing
             recompose(after: settled == new ? .milliseconds(150) : nil)
         })
+        .onChange(of: textScale) { recompose() }
         .onDisappear {
             composeTask?.cancel()
             CaptureImageStore.shared.release(borrowedCaptures)
@@ -401,7 +462,6 @@ struct DigestView: View {
 
             ThemedRichTextView(text: text, bodySize: textBodySize, horizontalInset: 28)
                 .frame(maxWidth: Self.maximumColumnWidth)
-                .accessibilityLabel("Digest text")
 
             if isComposing && text.length == 0 {
                 ProgressView("Composing…")
@@ -444,6 +504,7 @@ struct DigestView: View {
                 DigestTypographyControls(settings: settings)
                     .padding()
                     .frame(minWidth: 280)
+                    .modifier(ScrollsAtLargeText())
                     .presentationCompactAdaptation(.popover)
             }
 
@@ -475,17 +536,26 @@ struct DigestView: View {
         }
     }
 
+    /// The settings with the size the text is shown in: the chosen one, as much larger or smaller as the system's text size makes everything else.
+    private var shownTypography: DigestTypography {
+        var typography = settings.typography
+        typography.fontSize *= textScale / 100
+        return typography
+    }
+
     /// Encodes the Digest for the share sheet — when asked for, not on every recompose, and not on the main actor: it is the whole book as RTF, plus every illustration when there are any.
+    ///
+    /// Typeset once more for it, in the size that was chosen: the text on screen has this device's text size in its fonts and its spacing.
     private func share() {
         // The pages have been held since the Digest was opened. An illustration that another device has deleted or captured again since can't be read without looking (ModelLiveness.swift).
-        guard !isPreparingShare, document.existsInStore else { return }
+        guard !isPreparingShare, let joined = content?.text, document.existsInStore else { return }
         let captures = document.pagesInStore().flatMap { TextExporter.captures(of: $0) }
-        let shown = DigestText(attributedText: text)
         let typography = settings.typography
         let name = document.name
         isPreparingShare = true
         Task {
-            let richText = await DigestComposer.shareable(shown, captures: captures, typography: typography, suggestedName: name)
+            let typeset = await DigestComposer.typeset(joined, typography: typography)
+            let richText = await DigestComposer.shareable(typeset, captures: captures, typography: typography, suggestedName: name)
             isPreparingShare = false
             shareItem = ExportShareItem(richText)
         }
@@ -494,7 +564,7 @@ struct DigestView: View {
     /// Brings the text up to date with the settings. `delay` lets a slider come to rest first; a later call cancels an earlier one that is still waiting or working.
     private func recompose(after delay: Duration? = nil) {
         composeTask?.cancel()
-        let typography = settings.typography
+        let typography = shownTypography
         composeTask = Task {
             if let delay {
                 try? await Task.sleep(for: delay)
@@ -532,25 +602,50 @@ struct DigestView: View {
 struct DigestTypographyControls: View {
     @Bindable var settings: DigestSettings
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    /// A control with its name beside it, or over it where the largest text sizes leave the name no room. The name is only to be seen: the control has it as its label, and iOS would say it twice.
+    @ViewBuilder private func row(_ title: LocalizedStringKey, @ViewBuilder control: () -> some View) -> some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).accessibilityHidden(true)
+                control()
+            }
+        } else {
+            LabeledContent {
+                control()
+            } label: {
+                Text(title).accessibilityHidden(true)
+            }
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            LabeledContent("Size") {
+            row("Size") {
                 HStack {
                     Button { settings.fontSize = max(12, settings.fontSize - 1) } label: { Image(systemName: "textformat.size.smaller") }
                         .accessibilityLabel("Smaller text")
+                    // Each slider has its label and value on itself: VoiceOver would name neither from the row around this one, and reads a bare slider as a place between its ends.
                     Slider(value: $settings.fontSize, in: 12...32, step: 1)
+                        .accessibilityLabel("Size")
+                        .accessibilityValue(Text(settings.fontSize, format: .number))
                     Button { settings.fontSize = min(32, settings.fontSize + 1) } label: { Image(systemName: "textformat.size.larger") }
                         .accessibilityLabel("Larger text")
                 }
             }
-            LabeledContent("Kerning") {
+            row("Kerning") {
                 Slider(value: $settings.kerning, in: -0.5...2.0, step: 0.1)
+                    .accessibilityLabel("Kerning")
+                    .accessibilityValue(Text(settings.kerning, format: .number.precision(.fractionLength(0...2))))
             }
-            LabeledContent("Line spacing") {
+            row("Line spacing") {
                 Slider(value: $settings.lineSpacing, in: 1.0...2.0, step: 0.05)
+                    .accessibilityLabel("Line spacing")
+                    .accessibilityValue(Text(settings.lineSpacing, format: .number.precision(.fractionLength(0...2))))
             }
-            Toggle("Chapter headings", isOn: $settings.showsChapterHeadings)
-            Toggle("Page markers", isOn: $settings.showsPageMarkers)
+            Toggle(isOn: $settings.showsChapterHeadings) { Text("Chapter headings").fixedSize(horizontal: false, vertical: true) }
+            Toggle(isOn: $settings.showsPageMarkers) { Text("Page markers").fixedSize(horizontal: false, vertical: true) }
             Button("Reset") {
                 let base = DigestTypography.default
                 settings.fontSize = base.fontSize
@@ -558,6 +653,19 @@ struct DigestTypographyControls: View {
                 settings.lineSpacing = base.lineSpacing
             }
             .controlSize(.small)
+        }
+    }
+}
+
+/// The controls don't fit in a popover at the largest text sizes.
+private struct ScrollsAtLargeText: ViewModifier {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    func body(content: Content) -> some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            ScrollView { content }
+        } else {
+            content
         }
     }
 }
@@ -581,9 +689,130 @@ struct ThemedRichTextView {
     let bodySize: CGFloat?
     var horizontalInset: CGFloat = 16
 
+    /// On the text view itself, where VoiceOver lands. A SwiftUI label goes to the scroll view around it on the Mac.
+    private static var label: String { String(localized: "Digest text") }
+
     final class Coordinator {
-        var lastText: NSAttributedString?
+        private(set) var lastText: NSAttributedString?
+        private let chapters = DigestChapterRotor()
+
+        /// Puts `text` into the view. When it takes the place of another, the words at the top of the window stay there: the offset is a number of points, and the same offset in larger text is many pages further back.
+        func show(_ text: NSAttributedString, in textView: PageTextView) {
+            let place = lastText.flatMap { old in
+                old.length == 0 ? nil : textView.firstVisibleCharacter.map { DigestComposer.place(of: $0, in: old, after: text) }
+            }
+            lastText = text
+            textView.contentStorage.setAttributedString(text)
+            chapters.update(for: text, in: textView)
+
+            guard let place else { return }
+            // Twice: the heights of text that isn't laid out are estimates. This lays out the text around the place, and after that it can be put exactly at the top.
+            textView.scrollRangeToVisible(NSRange(location: place, length: 0))
+            DispatchQueue.main.async { [weak self, weak textView] in
+                guard let self, let textView, lastText === text else { return }
+                textView.bringToTop(place)
+            }
+        }
     }
+}
+
+/// The chapter titles of the Digest in VoiceOver's Headings rotor. Also those far outside the window, which the system's own rotor can't know of.
+///
+/// It is given to the text view as one rotor and asked for one title at a time, by where the last one was.
+private final class DigestChapterRotor: NSObject {
+    private weak var textView: PageTextView?
+    private var titles: [DigestComposer.ChapterTitle] = []
+    #if os(iOS)
+    /// What the view was made with: headings, tables, illustrations (`PageTextView.make`).
+    private var ownRotors: [UIAccessibilityCustomRotor]?
+    #endif
+
+    /// Takes the titles from `text`, which the view was just given. Without any the view keeps its own Headings rotor, for the headings in the pages.
+    func update(for text: NSAttributedString, in textView: PageTextView) {
+        self.textView = textView
+        titles = DigestComposer.chapterTitles(in: text)
+        #if os(macOS)
+        // (It takes the place of the view's own, see `PageTextView.accessibilityCustomRotors`. The rotor doesn't retain the delegate; the coordinator holds this.)
+        textView.setAccessibilityCustomRotors(titles.isEmpty ? [] : [NSAccessibilityCustomRotor(rotorType: .heading, itemSearchDelegate: self)])
+        #else
+        let own = ownRotors ?? textView.accessibilityCustomRotors ?? []
+        ownRotors = own
+        let chapters = UIAccessibilityCustomRotor(systemType: .heading) { [weak self] in self?.result(for: $0) }
+        textView.accessibilityCustomRotors = titles.isEmpty ? own : [chapters] + own.filter { $0.systemRotorType != .heading }
+        #endif
+    }
+
+    #if os(iOS)
+    private func result(for predicate: UIAccessibilityCustomRotorSearchPredicate) -> UIAccessibilityCustomRotorItemResult? {
+        guard let textView else { return nil }
+        let start = textView.beginningOfDocument
+        // A range is only good in the view it is from.
+        let current = predicate.currentItem.targetElement === textView ? predicate.currentItem.targetRange : nil
+        guard let title = DigestComposer.chapterTitle(from: current.map { textView.offset(from: start, to: $0.start) }, forward: predicate.searchDirection == .next, in: titles),
+              let first = textView.position(from: start, offset: title.range.location),
+              let end = textView.position(from: first, offset: title.range.length) else { return nil }
+        return UIAccessibilityCustomRotorItemResult(targetElement: textView, targetRange: textView.textRange(from: first, to: end))
+    }
+    #endif
+}
+
+#if os(macOS)
+extension DigestChapterRotor: NSAccessibilityCustomRotorItemSearchDelegate {
+    func rotor(_ rotor: NSAccessibilityCustomRotor, resultFor searchParameters: NSAccessibilityCustomRotor.SearchParameters) -> NSAccessibilityCustomRotor.ItemResult? {
+        guard let textView else { return nil }
+        var place: Int?
+        if let current = searchParameters.currentItem, current.targetElement === textView, current.targetRange.location != NSNotFound {
+            place = current.targetRange.location
+        }
+        // What is typed in the rotor's menu.
+        let filter = searchParameters.filterString
+        let wanted = filter.isEmpty ? titles : titles.filter { $0.text.localizedCaseInsensitiveContains(filter) }
+        guard let title = DigestComposer.chapterTitle(from: place, forward: searchParameters.searchDirection == .next, in: wanted) else { return nil }
+        let result = NSAccessibilityCustomRotor.ItemResult(targetElement: textView)
+        result.targetRange = title.range
+        result.customLabel = title.text
+        return result
+    }
+}
+#endif
+
+/// The reader's place, asked of the view and not of its viewport layout controller, whose range includes text above the window and may only be read while it lays out. (Tried with a text of 500 pages on macOS and iOS 27.)
+private extension PageTextView {
+    #if os(macOS)
+    /// How much of the view's top is under the toolbar.
+    private var hiddenTop: CGFloat { enclosingScrollView?.contentInsets.top ?? 0 }
+
+    /// The first character of the line at the top of the window. `nil` at the very beginning, which stays the beginning, margin included.
+    var firstVisibleCharacter: Int? {
+        let top = visibleRect.minY + hiddenTop
+        guard top > textContainerInset.height else { return nil }
+        // A few points further down: a line of which that much is hidden counts as gone.
+        return characterIndexForInsertion(at: NSPoint(x: textContainerOrigin.x + 1, y: top + 8))
+    }
+
+    /// Scrolls so that the line with the character at `index` is the first in the window, or as far as the text goes.
+    func bringToTop(_ index: Int) {
+        guard let window else { return }
+        let onScreen = firstRect(forCharacterRange: NSRange(location: index, length: 0), actualRange: nil)
+        scroll(NSPoint(x: 0, y: convert(window.convertFromScreen(onScreen), from: nil).minY - hiddenTop))
+    }
+    #else
+    /// The first character of the line at the top of the screen. `nil` at the very beginning, which stays the beginning, margin included.
+    var firstVisibleCharacter: Int? {
+        let top = contentOffset.y + adjustedContentInset.top
+        // A few points further down: a line of which that much is hidden counts as gone.
+        guard top > textContainerInset.top, let position = closestPosition(to: CGPoint(x: textContainerInset.left + 1, y: top + 8)) else { return nil }
+        return offset(from: beginningOfDocument, to: position)
+    }
+
+    /// Scrolls so that the line with the character at `index` is the first on screen, or as far as the text goes.
+    func bringToTop(_ index: Int) {
+        layoutIfNeeded()
+        guard let position = position(from: beginningOfDocument, offset: index) else { return }
+        let last = max(contentSize.height + adjustedContentInset.bottom - bounds.height, -adjustedContentInset.top)
+        setContentOffset(CGPoint(x: contentOffset.x, y: min(caretRect(for: position).minY - adjustedContentInset.top, last)), animated: false)
+    }
+    #endif
 }
 
 #if os(macOS)
@@ -591,19 +820,16 @@ extension ThemedRichTextView: NSViewRepresentable {
     func makeNSView(context: Context) -> NSScrollView {
         let (scrollView, textView) = PageTextView.makeScrollable(editable: false)
         textView.textContainerInset = NSSize(width: horizontalInset, height: 32)
+        textView.setAccessibilityLabel(Self.label)
         textView.textBodySize = bodySize
-        textView.contentStorage.setAttributedString(text)
-        context.coordinator.lastText = text
+        context.coordinator.show(text, in: textView)
         return scrollView
     }
 
     func updateNSView(_ nsView: NSScrollView, context: Context) {
         guard let textView = nsView.documentView as? PageTextView else { return }
         textView.textBodySize = bodySize
-        if context.coordinator.lastText !== text {
-            context.coordinator.lastText = text
-            textView.contentStorage.setAttributedString(text)
-        }
+        if context.coordinator.lastText !== text { context.coordinator.show(text, in: textView) }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -613,18 +839,15 @@ extension ThemedRichTextView: UIViewRepresentable {
     func makeUIView(context: Context) -> PageTextView {
         let textView = PageTextView.make(editable: false)
         textView.textContainerInset = UIEdgeInsets(top: 24, left: horizontalInset, bottom: 24, right: horizontalInset)
+        textView.accessibilityLabel = Self.label
         textView.textBodySize = bodySize
-        textView.contentStorage.setAttributedString(text)
-        context.coordinator.lastText = text
+        context.coordinator.show(text, in: textView)
         return textView
     }
 
     func updateUIView(_ uiView: PageTextView, context: Context) {
         uiView.textBodySize = bodySize
-        if context.coordinator.lastText !== text {
-            context.coordinator.lastText = text
-            uiView.contentStorage.setAttributedString(text)
-        }
+        if context.coordinator.lastText !== text { context.coordinator.show(text, in: uiView) }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }

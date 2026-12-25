@@ -419,6 +419,17 @@ struct ArtworkCaptureTests {
         #expect(abs(fraction.width - 0.1) < 0.0001 && abs(fraction.height + 0.1) < 0.0001)
     }
 
+    /// A selection opened under the status bar had its upper handles out of reach.
+    @Test func theMiddleOfWhatIsInViewIsBelowTheStatusBar() {
+        let viewport = ViewerViewport()
+        #expect(viewport.visibleCenter(below: 100) == CGPoint(x: 0.5, y: 0.5))
+        viewport.report(pictureFrame: CGRect(x: 0, y: 0, width: 400, height: 800), visibleFrame: CGRect(x: 0, y: 0, width: 400, height: 800))
+        #expect(viewport.visibleCenter() == CGPoint(x: 0.5, y: 0.5))
+        #expect(viewport.visibleCenter(below: 200) == CGPoint(x: 0.5, y: 0.625))
+        // However high the bar is, the selection stays in view.
+        #expect(viewport.visibleCenter(below: 5000) == CGPoint(x: 0.5, y: 0.75))
+    }
+
     @Test func theButtonGoesInTheMiddleOrBesideASmallArea() {
         let visible = CGRect(x: 0, y: 0, width: 600, height: 700)
         let large = CGRect(x: 100, y: 100, width: 300, height: 200)
@@ -432,6 +443,109 @@ struct ArtworkCaptureTests {
         // No room under it: over it.
         let low = CGRect(x: 100, y: 650, width: 60, height: 40)
         #expect(PictureAreaButton.center(for: low, in: visible).y < low.minY)
+    }
+
+    /// At the largest text sizes "Recapture" is more than twice as wide as usual.
+    @Test func aLargeButtonLeavesTheHandlesAloneAndStaysInView() {
+        let visible = CGRect(x: 0, y: 0, width: 390, height: 700)
+        let large = CGSize(width: 240, height: 80)
+        // A rectangle just opened on an iPhone has room for the usual button, and not for that one.
+        let opened = CGRect(x: 136, y: 300, width: 117, height: 100)
+        #expect(PictureAreaButton.center(for: opened, in: visible) == CGPoint(x: opened.midX, y: opened.midY))
+        #expect(PictureAreaButton.center(for: opened, in: visible, size: large).y - large.height / 2 >= opened.maxY)
+
+        // At the page's left edge, and at its right.
+        for x in [0.0, 330.0] {
+            let center = PictureAreaButton.center(for: CGRect(x: x, y: 300, width: 60, height: 60), in: visible, size: large)
+            #expect(center.x - large.width / 2 >= 0 && center.x + large.width / 2 <= visible.width)
+        }
+
+        // Scrolled out of view, an area takes its button along.
+        let gone = CGRect(x: 100, y: -400, width: 300, height: 200)
+        #expect(PictureAreaButton.center(for: gone, in: visible) == CGPoint(x: gone.midX, y: gone.midY))
+    }
+
+    // MARK: Without a pointer
+
+    private func percent(_ value: Double) -> String {
+        value.formatted(.percent.precision(.fractionLength(0)))
+    }
+
+    @Test func aHandleSaysWhereItsEdgesAre() {
+        let rect = CGRect(x: 0.2, y: 0.35, width: 0.4, height: 0.3)
+        let left = String(localized: "\(percent(0.2)) from the left")
+        let top = String(localized: "\(percent(0.35)) from the top")
+        #expect(SelectionHandle.left.accessibilityValue(for: rect) == left)
+        #expect(SelectionHandle.top.accessibilityValue(for: rect) == top)
+        #expect(SelectionHandle.right.accessibilityValue(for: rect) == String(localized: "\(percent(0.6)) from the left"))
+        #expect(SelectionHandle.bottom.accessibilityValue(for: rect) == String(localized: "\(percent(0.65)) from the top"))
+        let corner = SelectionHandle.topLeft.accessibilityValue(for: rect)
+        #expect(corner.contains(left) && corner.contains(top))
+    }
+
+    @Test func anArrowKeyMovesTheEdgesAHandleHolds() throws {
+        let rect = CGRect(x: 0.2, y: 0.2, width: 0.4, height: 0.4)
+        // In the arrow's direction, on both sides: not outward, as VoiceOver's adjusting is.
+        #expect(SelectionHandle.left.shift(for: .leftArrow, by: 0.1) == CGSize(width: -0.1, height: 0))
+        #expect(SelectionHandle.right.shift(for: .leftArrow, by: 0.1) == CGSize(width: -0.1, height: 0))
+        #expect(SelectionHandle.bottomRight.shift(for: .downArrow, by: 0.1) == CGSize(width: 0, height: 0.1))
+        // Nothing to this handle: left to whoever else has a use for the key.
+        #expect(SelectionHandle.left.shift(for: .upArrow, by: 0.1) == nil)
+        #expect(SelectionHandle.top.shift(for: .rightArrow, by: 0.1) == nil)
+
+        let shift = try #require(SelectionHandle.top.shift(for: .upArrow, by: 0.05))
+        let resized = SelectionHandle.top.resized(rect, dx: shift.width, dy: shift.height)
+        #expect(abs(resized.minY - 0.15) < 0.0001 && abs(resized.maxY - 0.6) < 0.0001 && resized.minX == rect.minX)
+    }
+
+    @Test func aFoundAreaIsAdjustedWithoutAPointer() throws {
+        let session = try makeSession()
+        let region = try #require(session.offeredRegions.last)
+        session.adjust(region)
+        #expect(session.selection?.rect == region.rect)
+        #expect(session.offeredRegions.count == 1)
+        // VoiceOver is moved to the selection, which says what it is: nothing is announced on top of that.
+        #expect(session.selectionRequest == 1)
+        #expect(session.status?.spoken == nil)
+    }
+
+    @Test func anAreaIsSelectedInTheMiddleOfWhatIsInView() throws {
+        let session = ArtworkCaptureSession(page: try makePage())
+        #expect(session.status?.secondaryAction == nil)
+        session.show([])
+        // Zoomed in on the lower right quarter of the page.
+        let viewport = ViewerViewport()
+        viewport.report(pictureFrame: CGRect(x: -500, y: -600, width: 1000, height: 1200), visibleFrame: CGRect(x: 0, y: 0, width: 500, height: 600))
+        session.viewport = viewport
+        let action = try #require(session.status?.secondaryAction)
+        #expect(!action.isCancellation)
+        action.perform?()
+        let rect = try #require(session.selection?.rect)
+        #expect(abs(rect.midX - 0.75) < 0.001 && abs(rect.midY - 0.75) < 0.001)
+        #expect(session.selectionRequest == 1)
+        withExtendedLifetime(viewport) {}
+    }
+
+    @Test func selectAreaIsOfferedBesideFoundPicturesOnlyWithoutAPointer() throws {
+        let session = try makeSession()
+        #expect(session.status?.secondaryAction == nil)
+        session.useWithoutPointer()
+        #expect(session.status?.secondaryAction != nil)
+        // The bar's other button is still the one that ends it.
+        #expect(session.status?.action?.isCancellation == true)
+    }
+
+    @Test func whatIsAnnouncedIsNotAboutThePointer() throws {
+        let session = ArtworkCaptureSession(page: try makePage())
+        #expect(session.status?.spoken == session.status?.title)
+        session.show([ArtworkCaptureSamples.photograph, ArtworkCaptureSamples.diagram])
+        #expect(session.status?.spoken == String(localized: "\(2) pictures found"))
+        session.pointerTapped(at: location(0.05, 0.05))
+        #expect(session.status?.spoken == String(localized: "Area selected"))
+
+        // Without words of its own, a status is announced as it reads.
+        let spoken = try #require(ReviewStatus(title: "One", detail: "Two").spoken)
+        #expect(spoken.contains("One") && spoken.contains("Two"))
     }
 
     // MARK: The capture

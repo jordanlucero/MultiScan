@@ -28,7 +28,7 @@
 //  - **Display font**: the platform body font, applied when text is loaded into the editor. Bold/italic traits survive both directions; all other attributes — including attachments — pass through untouched.
 //
 //  ## Headings
-//  Markdown-based OCR engines and chapter titles produce headings. They are expressed purely as font traits/sizes on the storage font (`PageTextStyle.headingFont(level:)`) so they survive RTF, every word processor, and the normalization passes (which preserve relative size via `PageTextStyle.relativeScale`).
+//  Markdown-based OCR engines and chapter titles produce headings. They are expressed purely as font traits/sizes on the storage font (`PageTextStyle.headingFont(level:)`) so they survive RTF, every word processor, and the normalization passes (which preserve relative size via `PageTextStyle.relativeScale`). Stored text has nothing else to tell one by. Only a file that leaves the app has them as real headings: `ExportedHeadings` in RichTextSupport.swift.
 //
 
 import Foundation
@@ -86,8 +86,14 @@ nonisolated enum PageTextStyle {
     }
 
     /// How text typed into an empty page is set.
+    ///
+    /// iOS: without the bold trait, as text that is loaded has it (`normalizedFont`). With Bold Text on in Settings the body font may count as bold, and what is bold on screen is stored as bold.
     static var displayAttributes: [NSAttributedString.Key: Any] {
+        #if os(macOS)
         [.font: displayFont, .foregroundColor: displayColor]
+        #else
+        [.font: displayFont.applyingTraits(bold: false, italic: false), .foregroundColor: displayColor]
+        #endif
     }
 
     /// Size multipliers for heading levels relative to the body size (1 = largest). Level 0 / unknown = body.

@@ -504,6 +504,96 @@ struct ImportQueueTests {
         #expect(reported.contains { $0.message.contains("Slides \(tag).pptx") })
         #expect(reported.contains { $0.title.contains("Broken \(tag).pdf") && $0.message == PDFImportError.cannotLoad.localizedDescription })
     }
+
+    // MARK: Cancelling
+
+    private func projects(tagged tag: String) throws -> [Document] {
+        try AppModelContainer.shared.mainContext.fetch(FetchDescriptor<Document>())
+            .filter { $0.name.hasSuffix(tag) }
+            .sorted { $0.createdAt < $1.createdAt }
+    }
+
+    private func delete(_ documents: [Document]) {
+        let context = AppModelContainer.shared.mainContext
+        for document in documents { context.delete(document) }
+        try? context.save()
+    }
+
+    @Test("An import cancelled while it waits leaves nothing, and those behind it go on in order", .timeLimit(.minutes(2)))
+    func cancelsAWaitingImport() async throws {
+        let directory = try ImportFixtures.directory()
+        defer { ImportFixtures.remove(directory) }
+        let tag = String(UUID().uuidString.prefix(8))
+        let urls = try ["A", "B", "C"].map { try ImportFixtures.pdf("\($0) \(tag).pdf", pageCount: 1, in: directory) }
+
+        // Something shared is being read, and holds the queue up.
+        let pipeline = ProjectImportPipeline()
+        let (hold, release) = AsyncStream<Never>.makeStream()
+        let shared = Task {
+            try await pipeline.importQueuedProject(engine: EngineChoice(configuration: .default)) {
+                for await _ in hold {}
+                return nil
+            }
+        }
+        while pipeline.pendingProjects.isEmpty { await Task.yield() }
+        let importing = Task { await pipeline.importProjects(from: urls) }
+        while pipeline.pendingProjects.count < 4 { await Task.yield() }
+
+        // That isn't Home's to cancel.
+        let first = try #require(pipeline.pendingProjects.first)
+        #expect(!first.canBeCancelled)
+        #expect(!pipeline.cancelPending(first.id))
+
+        let a = try #require(pipeline.pendingProjects.first { $0.name == "A \(tag)" })
+        let b = try #require(pipeline.pendingProjects.first { $0.name == "B \(tag)" })
+        #expect(b.canBeCancelled)
+        #expect(pipeline.cancelPending(b.id))
+        // Its card goes at once, and not when its turn would have come.
+        #expect(pipeline.pendingProjects.map(\.name) == [nil, "A \(tag)", "C \(tag)"])
+        #expect(!pipeline.cancelPending(b.id))
+
+        release.finish()
+        #expect(try await shared.value == nil)
+        await importing.value
+
+        let made = try projects(tagged: tag)
+        defer { delete(made) }
+        #expect(made.map(\.name) == ["A \(tag)", "C \(tag)"])
+        #expect(pipeline.pendingProjects.isEmpty)
+        #expect(pipeline.notices.isEmpty)
+
+        // A menu that was opened on the placeholder and is still there does nothing to the project.
+        #expect(!pipeline.cancelPending(a.id))
+        #expect(try projects(tagged: tag).count == 2)
+    }
+
+    @Test("An import cancelled while its files are read makes no project and says nothing", .timeLimit(.minutes(2)))
+    func cancelsAnImportThatIsBeingPrepared() async throws {
+        let directory = try ImportFixtures.directory()
+        defer { ImportFixtures.remove(directory) }
+        let tag = String(UUID().uuidString.prefix(8))
+        let urls = [
+            try ImportFixtures.pdf("A \(tag).pdf", pageCount: 600, in: directory),
+            try ImportFixtures.pdf("B \(tag).pdf", pageCount: 1, in: directory),
+        ]
+
+        let pipeline = ProjectImportPipeline()
+        let rendered = PDFImportService.renderedPageCount
+        let importing = Task { await pipeline.importProjects(from: urls) }
+        while pipeline.pendingProjects.isEmpty || PDFImportService.renderedPageCount == rendered { await Task.yield() }
+
+        let a = try #require(pipeline.pendingProjects.first)
+        #expect(a.name == "A \(tag)")
+        #expect(pipeline.cancelPending(a.id))
+        #expect(pipeline.pendingProjects.map(\.name) == ["B \(tag)"])
+        await importing.value
+
+        let made = try projects(tagged: tag)
+        defer { delete(made) }
+        #expect(made.map(\.name) == ["B \(tag)"])
+        #expect(pipeline.pendingProjects.isEmpty)
+        #expect(pipeline.notices.isEmpty)
+    }
 }
 
 /// The two shapes a drop's item providers come in (see `DroppedFiles`).

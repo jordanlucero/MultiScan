@@ -165,6 +165,26 @@ struct RecognitionTests {
         #expect(VisionDocumentRecognizer.preferredRecognitionLanguages(supported: supported, preferredIdentifiers: ["fr-FR"]).map { $0.languageCode?.identifier } == ["fr", "en"])
     }
 
+    /// Vision lists the two Chinese scripts as separate languages, and "zh-TW" doesn't say which it is written in.
+    @Test(arguments: [
+        (["zh-Hant-TW"], ["zh-Hant", "en-US"]),
+        (["zh-TW"], ["zh-Hant", "en-US"]),
+        (["zh-HK", "en-GB"], ["zh-Hant", "en-US"]),
+        (["zh-CN"], ["zh-Hans", "en-US"]),
+        (["zh-Hans-CN", "zh-Hant-TW"], ["zh-Hans", "zh-Hant", "en-US"]),
+    ])
+    func recognitionLanguagesGoByScriptAsWell(preferred: [String], expected: [String]) {
+        let supported = ["en-US", "zh-Hans", "zh-Hant"].map { Locale.Language(identifier: $0) }
+        let languages = VisionDocumentRecognizer.preferredRecognitionLanguages(supported: supported, preferredIdentifiers: preferred)
+        #expect(languages == expected.map { Locale.Language(identifier: $0) })
+    }
+
+    @Test func aLanguageInItsOtherScriptIsBetterThanNoneAndListedOnce() {
+        let supported = ["en-US", "zh-Hans"].map { Locale.Language(identifier: $0) }
+        let languages = VisionDocumentRecognizer.preferredRecognitionLanguages(supported: supported, preferredIdentifiers: ["zh-Hans-CN", "zh-Hant-TW"])
+        #expect(languages == [supported[1], supported[0]])
+    }
+
     @Test(.timeLimit(.minutes(10)))
     func smallPrintUnderBodyTextIsRead() async throws {
         // Body text at a comfortable size, then "footnotes" small enough that the whole-page pass alone drops them (measured on macOS 27: 260 of 420 words).

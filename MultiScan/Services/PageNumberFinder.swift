@@ -31,6 +31,8 @@ nonisolated struct FoundPageNumber: Sendable, Equatable {
     var isMisread: Bool
     /// Part of a count that several pages confirm, in a place where that count is printed, or written the way only page numbers are ("Page 42", "- 42 -").
     var isCertain = true
+    /// How it is written, as `PageNumberFinder.Candidate.series` says it.
+    var series: Int32 = 0
 }
 
 nonisolated struct PageNumberFinder {
@@ -449,6 +451,30 @@ nonisolated extension PageNumberFinder {
         var numbers: [[FoundPageNumber]]
         /// Per page: the number it should carry by the numbering it lies in, whether or not it was found there.
         var expected: [[Int]]
+        /// What stands before the numbers of a series from 3 on: "3-", in "3-12".
+        var prefixes: [Int32: String] = [:]
+
+        /// What is printed on a page, for `PageNumberDetector`. Only what is certain counts: nobody is asked before a page is called by it.
+        ///
+        /// A scan of facing pages goes by both of its numbers, also where only one of them could be read.
+        func printedNumber(on page: Int) -> PrintedNumber? {
+            let certain = numbers[page].filter(\.isCertain)
+            let expected = expected[page]
+            guard let number = certain.first(where: { expected.contains($0.value) }) ?? certain.first else { return nil }
+            let series: PrintedNumber.Series
+            switch number.series {
+            case 0: series = .arabic
+            case 1: series = .roman
+            case 2: series = .capitalRoman
+            default:
+                guard let prefix = prefixes[number.series] else { return nil }
+                series = .prefixed(PrintedNumber.normalized(prefix))
+            }
+            if expected.count == 2, expected.contains(number.value) {
+                return PrintedNumber(series: series, first: expected[0], last: expected[1])
+            }
+            return PrintedNumber(series: series, first: number.value)
+        }
     }
 
     static func find(in pages: [ScannedPage]) -> Result {
@@ -478,7 +504,7 @@ nonisolated extension PageNumberFinder {
         for run in runs { for page in Int(run.pages.first!)...Int(run.pages.last!) { claimed[page] = true } }
 
         for run in runs {
-            resolve(run, pages: pages, candidates: candidates, firstCandidate: firstCandidate, claimed: &claimed, into: &result)
+            resolve(run, among: runs, pages: pages, candidates: candidates, firstCandidate: firstCandidate, claimed: &claimed, into: &result)
         }
         findStragglers(pages: pages, runs: runs, candidates: candidates, firstCandidate: firstCandidate, claimed: &claimed, into: &result)
         if runs.isEmpty {
@@ -487,6 +513,7 @@ nonisolated extension PageNumberFinder {
         for index in result.numbers.indices where result.numbers[index].count > 1 {
             result.numbers[index].sort { $0.range.lowerBound < $1.range.lowerBound }
         }
+        for (prefix, series) in prefixes { result.prefixes[series] = prefix }
         return result
     }
 
@@ -613,7 +640,7 @@ nonisolated extension PageNumberFinder {
     private static func found(_ candidate: Candidate, on page: ScannedPage, value: Int) -> FoundPageNumber {
         let line = page.lines[Int(candidate.line)]
         let whole = candidate.form == .alone
-        return FoundPageNumber(line: Int(candidate.line), range: whole ? line.range : Int(candidate.start)..<Int(candidate.end), value: value, isWholeLine: whole, isMisread: false)
+        return FoundPageNumber(line: Int(candidate.line), range: whole ? line.range : Int(candidate.start)..<Int(candidate.end), value: value, isWholeLine: whole, isMisread: false, series: candidate.series)
     }
 
     /// Where on the page a run prints its numbers. Books are regular: a number that agrees with the count *and* stands where the others stand is the page number; one that merely agrees (a year, an entry in an index) is not. Kept separately for even and odd numbers, because left and right pages mirror each other.
@@ -633,7 +660,7 @@ nonisolated extension PageNumberFinder {
         }
     }
 
-    private static func resolve(_ run: Run, pages: [ScannedPage], candidates: [Candidate], firstCandidate: [Int], claimed: inout [Bool], into result: inout Result) {
+    private static func resolve(_ run: Run, among runs: [Run], pages: [ScannedPage], candidates: [Candidate], firstCandidate: [Int], claimed: inout [Bool], into result: inout Result) {
         let step = run.key.step, series = run.key.series
 
         func matching(_ page: Int32, _ value: Int32) -> [Candidate] {
@@ -655,6 +682,8 @@ nonisolated extension PageNumberFinder {
             if seen > 1 { bothOnOnePage += 1 }
         }
         let isSpread = bothOnOnePage * 5 >= run.pages.count * 2
+        /// Of the two numbers a step of two allows on a page, the one of the side that was scanned: in a scan of the right-hand pages alone, every page could just as well have the even number before its own. With as many of either, the first.
+        func usual(of values: [Int32]) -> Int32? { values.max { slots.totals[Int($0 & 1)] < slots.totals[Int($1 & 1)] } }
 
         let first = Int(run.pages.first!), last = Int(run.pages.last!)
         // A little past both ends as well: the first and last pages of a run are the ones whose number was misread, or they would have been in it.
@@ -693,14 +722,23 @@ nonisolated extension PageNumberFinder {
                 }
             }
             if series < 3, !foundAny || (isSpread && result.numbers[page].count < values.count) {
-                for value in values where !result.numbers[page].contains(where: { $0.value == Int(value) }) {
-                    guard let misread = misreadNumber(value, of: run, on: page, pages: pages, slots: slots), Self.add(misread, to: &result.numbers[page]) else { continue }
+                var misread = values.filter { value in !result.numbers[page].contains { $0.value == Int(value) } }
+                    .compactMap { misreadNumber($0, of: run, on: page, pages: pages, slots: slots) }
+                if !isSpread, misread.count > 1 {
+                    // One number on the page, and two it could be: the one it looks more like. "S7" is 57, and only one digit off 56, which was taken because it was looked for first.
+                    let highest = misread.map { $0.score }.max()
+                    let alike = misread.filter { $0.score == highest }
+                    let value = usual(of: alike.map { Int32($0.found.value) })
+                    misread = alike.filter { Int32($0.found.value) == value }
+                }
+                for (number, _) in misread {
+                    guard (first...last).contains(page) || !isCloser(number, on: page, pages: pages, toOneOf: runs, than: run),
+                          Self.add(number, to: &result.numbers[page]) else { continue }
                     foundAny = true
                     claimed[page] = true
-                    if !isSpread { break }
                 }
             }
-            if (first...last).contains(page) || foundAny { result.expected[page] = isSpread ? values.map(Int.init) : values.first.map { [Int($0)] } ?? [] }
+            if (first...last).contains(page) || foundAny { result.expected[page] = isSpread ? values.map(Int.init) : usual(of: values).map { [Int($0)] } ?? [] }
         }
     }
 
@@ -721,11 +759,28 @@ nonisolated extension PageNumberFinder {
 
     // MARK: Misread numbers
 
-    /// The number a page should carry, found as something that *looks* like it: "1O3", "l2", "7°", "1 6" — or one digit off ("108" where 103 belongs).
-    private static func misreadNumber(_ value: Int32, of run: Run, on index: Int, pages: [ScannedPage], slots: Slots) -> FoundPageNumber? {
+    /// A number as its characters, in the way a series writes it.
+    private static func characters(of value: Int32, series: Int32) -> [UInt16] {
+        let text = series == 0 ? String(value) : (series == 1 ? PageNumbering.romanNumeral(Int(value)).lowercased() : PageNumbering.romanNumeral(Int(value)))
+        return Array(text.utf16)
+    }
+
+    /// Whether a misread number past the end of `run` looks more like the one that the numbering next to it has there. 460, two plates, "46]", 462: the first numbering would have a 463 there, one digit off, and the second one the 461 it is.
+    private static func isCloser(_ number: FoundPageNumber, on index: Int, pages: [ScannedPage], toOneOf runs: [Run], than run: Run) -> Bool {
+        func likeness(to value: Int32) -> Float {
+            Self.likeness(of: number.range, on: pages[index], to: characters(of: value, series: run.key.series), isArabic: run.key.series == 0) ?? 0
+        }
+        let own = likeness(to: Int32(number.value))
+        return runs.contains { other in
+            other.key != run.key && other.key.series == run.key.series && index >= Int(other.pages.first!) - 3 && index <= Int(other.pages.last!) + 3
+                && other.key.step.values(offset: other.key.offset, page: Int32(index)).contains { $0 > 0 && likeness(to: $0) > own }
+        }
+    }
+
+    /// The number a page should carry, found as something that *looks* like it: "1O3", "l2", "7°", "1 6" — or one digit off ("108" where 103 belongs). With how good a match it is, likeness and place together.
+    private static func misreadNumber(_ value: Int32, of run: Run, on index: Int, pages: [ScannedPage], slots: Slots) -> (found: FoundPageNumber, score: Float)? {
         let page = pages[index], series = run.key.series
-        let expected = series == 0 ? String(value) : (series == 1 ? PageNumbering.romanNumeral(Int(value)).lowercased() : PageNumbering.romanNumeral(Int(value)))
-        let expectedDigits = Array(expected.utf16)
+        let expectedDigits = characters(of: value, series: series)
         let count = page.lines.count
         var best: (found: FoundPageNumber, score: Float)?
 
@@ -748,7 +803,7 @@ nonisolated extension PageNumberFinder {
                 let whole = form == .alone
                 // At the top, a number that is a digit off or a digit short is often a chapter's: 19 on page 190, 21 on page 211.
                 let isCertain = isCertain(slot, slots: slots) && (closeness >= 0.8 || zone == .bottom)
-                best = (FoundPageNumber(line: lineIndex, range: whole ? line.range : range, value: Int(value), isWholeLine: whole, isMisread: true, isCertain: isCertain), score)
+                best = (FoundPageNumber(line: lineIndex, range: whole ? line.range : range, value: Int(value), isWholeLine: whole, isMisread: true, isCertain: isCertain, series: series), score)
             }
 
             // One piece, or two neighbors that a space came between ("1 6").
@@ -769,7 +824,7 @@ nonisolated extension PageNumberFinder {
                 }
             }
         }
-        return best?.found
+        return best
     }
 
     private static func pieces(of line: ScannedLine, on page: ScannedPage) -> [Range<Int>] {

@@ -22,6 +22,7 @@ import UIKit // `UIDevice`, for `DeviceCategory`
 
 struct ImportAndStorageSettingsView: View {
     @AppStorage(DefaultsKey.optimizeImagesOnImport) private var optimizeImagesOnImport = false
+    @AppStorage(DefaultsKey.detectPageNumbers) private var detectPageNumbers = true
     @AppStorage(DefaultsKey.autoTitleProjects) private var autoTitleProjects = true
 
     private let ocrSettings = OCREngineSettings.shared
@@ -45,6 +46,12 @@ struct ImportAndStorageSettingsView: View {
                 Toggle("Smart Separate", isOn: Bindable(ocrSettings).smartSeparateEnabled)
             } footer: {
                 Text("MultiScan can contextually separate and crop scans that contain several pages.")
+            }
+
+            Section {
+                Toggle("Detect page numbers", isOn: $detectPageNumbers)
+            } footer: {
+                Text("MultiScan can use the page numbers printed on scanned pages, including Roman numerals.")
             }
 
             Section {
@@ -151,6 +158,12 @@ struct EditorSettingsView: View {
             }
 
             Section {
+                Toggle("Go to next page after marking as reviewed", isOn: Bindable(navigationSettings).advancesAfterReview)
+            } footer: {
+                Text("When you mark the current page as reviewed, MultiScan will show the next page in sequential or shuffled order.")
+            }
+
+            Section {
                 Toggle("Suggest chapter titles", isOn: $suggestChapterTitles)
             } header: {
                 Text("Intelligence")
@@ -243,14 +256,16 @@ private enum DeviceCategory {
     }
 }
 
-/// The two engines every build has, as two large buttons side by side — the layout of Safari's tab-style setting. The one in use carries the accent color.
+/// The two engines every build has, as two large buttons side by side — the layout of Safari's tab-style setting. The one in use carries the accent color. At the accessibility text sizes they stand one above the other: half an iPhone's width is too narrow for their names, which broke in the middle of a word.
 struct OCREngineChoicePicker: View {
     /// The engine in use. Neither button is marked when it is one of the Debug engines.
     let selection: OCREngineKind
     let select: (OCREngineKind) -> Void
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
-        HStack(alignment: .top, spacing: 16) {
+        let layout = dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 16)) : AnyLayout(HStackLayout(alignment: .top, spacing: 16))
+        layout {
             choice(.vision, title: "Fast", symbol: "hare")
             choice(.appleIntelligence, title: "Quality", symbol: "apple.intelligence")
         }
@@ -270,6 +285,8 @@ struct OCREngineChoicePicker: View {
                         Image(systemName: symbol)
                             .font(.system(size: 34, weight: .regular))
                             .foregroundStyle(isSelected ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                            // Would be read out as part of the button's name.
+                            .accessibilityHidden(true)
                     }
                     .overlay {
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -405,7 +422,7 @@ private struct OCREngineDebugSections: View {
             .textFieldStyle(.roundedBorder)
             .autocorrectionDisabled()
             .focused($isAddressFocused)
-            .onSubmit { saveAddress() }
+            .onSubmit { submitAddress() }
             .onChange(of: isAddressFocused) { if !isAddressFocused { saveAddress() } }
             // The field keeps the focus when another window comes to the front, where an import could be started.
             .onChange(of: appearsActive) { if !appearsActive { saveAddress() } }
@@ -481,9 +498,29 @@ private struct OCREngineDebugSections: View {
         return true
     }
 
+    /// Takes the typed address when the user has said that it is complete, with Return or Test Connection, and says so when it can't be used. "localhost:1234" becomes an http address here, and only here: put in front of what is saved when the field merely loses the focus, "http://" would make an address of anything half typed.
+    @discardableResult
+    private func submitAddress() -> Bool {
+        if let draft = addressDraft?.trimmingCharacters(in: .whitespaces), !draft.isEmpty, !draft.contains("://"), serverAddress(from: draft) == nil {
+            addressDraft = "http://" + draft
+            addressHasCredentials = serverAddress(from: "http://" + draft).map(ModelServerCredentialStore.hasCredentials) ?? false
+        }
+        if saveAddress() { return true }
+        // About the address the field has gone back to.
+        connectionStatus = nil
+        if !addressHasCredentials { report(String(localized: "The address isn't valid.")) }
+        return false
+    }
+
+    /// Puts an outcome under the Test Connection button, and has VoiceOver say it: the footer is a long way from the button.
+    private func report(_ status: String) {
+        connectionStatus = status
+        AccessibilityNotification.Announcement(status).post()
+    }
+
     private func testConnection() {
         // A click on the button leaves the focus, and the typed address, in the field.
-        guard saveAddress() else { return }
+        guard submitAddress() else { return }
         isTestingConnection = true
         connectionStatus = nil
         Task {
@@ -492,7 +529,7 @@ private struct OCREngineDebugSections: View {
         }
     }
 
-    /// Asks the server what it has. `announcing` puts the outcome under the Test Connection button; the quiet form is for keeping the pane current.
+    /// Asks the server what it has. `announcing` reports the outcome (`report`); the quiet form is for keeping the pane current.
     private func refreshCatalog(announcing: Bool) async {
         let base = settings.serverBaseURL
         do {
@@ -502,17 +539,17 @@ private struct OCREngineDebugSections: View {
             guard announcing else { return }
             let usable = fetched.transcriptionModels
             if usable.isEmpty {
-                connectionStatus = String(localized: "Connected, but the server isn't offering any vision-capable models.")
+                report(String(localized: "Connected, but the server isn't offering any vision-capable models."))
             } else if fetched.managesModels {
-                connectionStatus = String(localized: "Connected: \(usable.count) models available, \(usable.filter(\.isLoaded).count) loaded.")
+                report(String(localized: "Connected: \(usable.count) models available, \(usable.filter(\.isLoaded).count) loaded."))
             } else {
-                connectionStatus = String(localized: "Connected: \(usable.count) models available.")
+                report(String(localized: "Connected: \(usable.count) models available."))
             }
         } catch is CancellationError {
         } catch {
             guard base == settings.serverBaseURL else { return }
             catalog = nil
-            if announcing { connectionStatus = error.localizedDescription }
+            if announcing { report(error.localizedDescription) }
         }
     }
 
@@ -858,8 +895,9 @@ struct SettingsSheetView: View {
                     Button {
                         dismiss()
                     } label: {
-                        Image(systemName: "checkmark")
+                        Label("Done", systemImage: "checkmark")
                     }
+                    .labelStyle(.iconOnly)
                     .buttonStyle(.glassProminent)
                 }
             }

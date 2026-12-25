@@ -162,7 +162,7 @@ actor ProjectStore: ModelActor {
 
     /// What the pages of `document` are called. Works out the numbering plan only where there is one, and reads only the pages' small columns for it.
     private func pageLabels(of document: Document) -> PageLabels {
-        guard document.printedNumberingData != nil else {
+        guard document.hasPrintedNumbering else {
             return PageLabels(total: document.totalPages, isNumbered: false, printed: [:])
         }
         return withExtendedLifetime(document.lightweightPages()) { document.pageLabels() }
@@ -457,7 +457,7 @@ actor ProjectStore: ModelActor {
             let newest = pages.max(by: { $0.lastModified < $1.lastModified })
             let modified = [newest?.lastModified, document.lastModified, document.createdAt].compactMap { $0 }.max() ?? document.createdAt
             // `nil` where pages go by their place in the project, which is in the fingerprint anyway.
-            let labels = document.printedNumberingData == nil ? nil : document.pageLabels()
+            let labels = document.hasPrintedNumbering ? document.pageLabels() : nil
             result.projects[documentID] = [
                 document.name,
                 document.emoji ?? "",

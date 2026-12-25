@@ -622,6 +622,7 @@ final class PageTextController {
             TextExportCacheService.updateEntry(
                 pageNumber: page.pageNumber,
                 attributedText: storageText,
+                encoded: page.richTextData,
                 pageLastModified: page.lastModified,
                 in: document
             )
@@ -646,7 +647,9 @@ final class PageTextController {
 
     /// Applies a mutation to the content with snapshot-based undo registration.
     /// The mutation receives a working copy; if it makes no change, nothing happens.
-    func performEdit(actionName: String, _ mutate: (NSMutableAttributedString) -> Void) {
+    /// - Returns: whether the text changed.
+    @discardableResult
+    func performEdit(actionName: String, _ mutate: (NSMutableAttributedString) -> Void) -> Bool {
         #if os(macOS)
         textView?.closeTableCell()
         #endif
@@ -656,11 +659,12 @@ final class PageTextController {
 
         let working = NSMutableAttributedString(attributedString: before)
         mutate(working)
-        guard !working.isEqual(to: before) else { return }
+        guard !working.isEqual(to: before) else { return false }
 
         apply(NSAttributedString(attributedString: working), selection: selectionBefore)
         registerUndo(previous: before, previousSelection: selectionBefore, actionName: actionName)
         markEdited()
+        return true
     }
 
     /// Changes the text to `text` as an edit, restoring a clamped selection. The caller registers the step in the history.
@@ -838,19 +842,28 @@ final class PageTextController {
 
     // MARK: - Text Manipulation (Remove Line Breaks, Smart Cleanup)
 
+    /// VoiceOver is told here what came of it, for all three places that have the command: with the whole text changed or none of it, it sounds the same.
     func removeLineBreaks() {
-        performEdit(actionName: String(localized: "Remove Line Breaks")) { text in
+        let hasChanged = performEdit(actionName: String(localized: "Remove Line Breaks")) { text in
             TextManipulationService.replaceLineBreaks(in: text)
         }
         saveNow()
+        guard page.existsInStore else { return }
+        AccessibilityNotification.Announcement(hasChanged
+            ? String(localized: "Line breaks removed.", comment: "VoiceOver announcement after Remove Line Breaks")
+            : String(localized: "No line breaks to remove.", comment: "VoiceOver announcement after Remove Line Breaks, when nothing was changed")
+        ).post()
     }
 
     /// Removes page numbers and headers from the live content (Smart Cleanup). What isn't there any more the way it was found is left alone.
-    func removeFurniture(_ pieces: [PageFurniture], actionName: String) {
-        performEdit(actionName: actionName) { text in
+    /// - Returns: whether anything was removed.
+    @discardableResult
+    func removeFurniture(_ pieces: [PageFurniture], actionName: String) -> Bool {
+        let hasChanged = performEdit(actionName: actionName) { text in
             TextManipulationService.remove(pieces, from: text)
         }
         saveNow()
+        return hasChanged
     }
 
     // MARK: - Inline captures

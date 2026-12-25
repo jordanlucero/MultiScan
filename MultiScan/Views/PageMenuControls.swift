@@ -7,7 +7,7 @@
 //  These are deliberately *pieces* rather than one monolithic menu — each call site keeps its own grouping (Section vs Divider) and ordering, but the item bodies and their labels/symbols live in exactly one place.
 //
 //  ## The page context menu
-//  Top to bottom: the **page-number submenu** (its label is what the page is called — "Page 7 of 180", or "Page vii" once the project has printed numbering; inside, the page's place in the import, the quick numbering edits, and the way into the numbering sheet), Share Page Text…, the chapter items, the **Scan** submenu (file name, what recognized the text, separate / rejoin / view the original, read again), the **Adjust** submenu (rotation, contrast, black point), move up/down, insert (iOS), delete.
+//  Top to bottom: the **page-number submenu** (its label is what the page is called — "Page 7 of 180", or "Page vii" once the project has printed numbering; inside, the page's place in the import, the quick numbering edits, and the way into the numbering sheet), Share Page Text…, Select (iOS) or Add to Selection (Mac), the chapter items, the **Scan** submenu (file name, what recognized the text, separate / rejoin / view the original, read again), the **Adjust** submenu (rotation, contrast, black point), move up/down, insert (iOS), delete.
 //
 //  ## One page or several
 //  Every piece here takes the **pages** it acts on: one page from a page's own menu, the selection when several pages are selected (`NavigationState.actionPages` is what the toolbar and the menu bar pass). A page's context menu becomes the selection's menu (`PageSelectionMenuItems`) when the page it was opened on is one of several selected pages — as in the Finder, a menu opened on an unselected page is about that page alone.
@@ -278,7 +278,7 @@ struct PageAdjustMenu: View {
 
 /// The page-number submenu. Its label is what the page is called — "Page 7 of 180" in a project without printed numbering, the printed number once there is one ("Page vii"), "Import Page 7 of 180" for a page the numbering leaves out.
 ///
-/// Inside: the page's place in the import (when the label shows something else), the quick edits — start counting here in digits or Roman numerals, say what is printed on this page, mark the page as having no number — and the way into the full Page Numbering sheet.
+/// Inside: the page's place in the import (when the label shows something else), the quick edits — start counting here in digits or Roman numerals, say what is printed on this page, mark the page as having no number (the last two alone where numbers are detected) — and the way into the full Page Numbering sheet.
 struct PageNumberMenu: View {
     let page: Page
     let document: Document
@@ -289,7 +289,7 @@ struct PageNumberMenu: View {
 
     var body: some View {
         let label = page.displayLabel
-        let isNumbered = document.printedNumberingData != nil
+        let isNumbered = document.hasPrintedNumbering
 
         Menu {
             if isNumbered {
@@ -299,16 +299,19 @@ struct PageNumberMenu: View {
             }
 
             Section {
-                Button {
-                    PageNumbering.startNumbering(at: page, style: .arabic, in: document)
-                } label: {
-                    Label("Start Numbers Here (1, 2, 3)", systemImage: "number")
-                }
+                // Counting on from a page is what ranges do. Where numbers are detected, each page has its own.
+                if !document.usesDetectedPageNumbers {
+                    Button {
+                        PageNumbering.startNumbering(at: page, style: .arabic, in: document)
+                    } label: {
+                        Label("Start Numbers Here (1, 2, 3)", systemImage: "number")
+                    }
 
-                Button {
-                    PageNumbering.startNumbering(at: page, style: .roman, in: document)
-                } label: {
-                    Label("Start Roman Numerals Here (i, ii, iii)", systemImage: "textformat")
+                    Button {
+                        PageNumbering.startNumbering(at: page, style: .roman, in: document)
+                    } label: {
+                        Label("Start Roman Numerals Here (i, ii, iii)", systemImage: "textformat")
+                    }
                 }
 
                 Button(action: onSetPrintedNumber) {
@@ -357,18 +360,27 @@ private struct PrintedPageNumberEditor: ViewModifier {
             TextField("Number", text: $requests.printedNumberDraft)
             Button("Set") {
                 if let document = page.document {
+                    requests.isRefusedNumberDetected = document.usesDetectedPageNumbers
                     requests.isPrintedNumberRefused = !PageNumbering.setPrintedLabel(requests.printedNumberDraft, for: page, in: document)
                 }
             }
             Button("Cancel", role: .cancel) {}
         } message: { page in
             // By its place in the import, whatever it is called now: that may be the very number that is wrong.
-            Text("Enter the number printed on page \(PageDisplayLabel.numeral(page.pageNumber)) of the import. The pages after it count on from there. Use Roman numerals (xii) for front matter.", comment: "Message of the Printed Page Number alert; the placeholder is the page's place in the import")
+            if page.document?.usesDetectedPageNumbers == true {
+                Text("Enter the number printed on page \(PageDisplayLabel.numeral(page.pageNumber)) of the import. Numbers found on other pages don’t change.", comment: "Message of the Printed Page Number alert in a project whose page numbers were detected; the placeholder is the page's place in the import")
+            } else {
+                Text("Enter the number printed on page \(PageDisplayLabel.numeral(page.pageNumber)) of the import. The pages after it count on from there. Use Roman numerals (xii) for front matter.", comment: "Message of the Printed Page Number alert; the placeholder is the page's place in the import")
+            }
         }
         .alert("Page Number Not Set", isPresented: $requests.isPrintedNumberRefused) {
             Button("OK") {}
         } message: {
-            Text("Enter a number (41) or a Roman numeral (xii). MultiScan can’t count on from other forms, such as A-3 or 12a.")
+            if requests.isRefusedNumberDetected {
+                Text("Enter a page number, such as 41, xii, or A-3.")
+            } else {
+                Text("Enter a number (41) or a Roman numeral (xii). MultiScan can’t count on from other forms, such as A-3 or 12a.")
+            }
         }
     }
 }
@@ -500,6 +512,8 @@ final class PageMenuRequests {
 
     /// What was entered can't be counted on from, and the alert that says so is up. Here and not inside the modifier that shows it, because on iPhone `ReviewView` has to keep its text sheet out of the way for this alert too (`isShowingDialog`). When it didn't, the sheet and the alert were asked for at once and neither came up (a small copy of these views in the simulator, iOS 27).
     var isPrintedNumberRefused = false
+    /// …in a project whose numbers are detected, where more can be entered.
+    var isRefusedNumberDetected = false
 
     /// Text on its way to the share sheet.
     var shareItem: ExportShareItem?
@@ -530,6 +544,12 @@ struct PageContextMenuItems: View {
     var body: some View {
         let selected = navigationState.selectedPages
         if selected.count > 1, selected.contains(where: { $0 === page }) {
+            #if os(macOS)
+            // Here, because only this menu knows which of the pages it was opened on.
+            Section {
+                PageSelectionStepButton(step: .remove, page: page, navigationState: navigationState)
+            }
+            #endif
             PageSelectionMenuItems(pages: selected, document: document, navigationState: navigationState, actions: actions, requests: requests)
         } else {
             pageItems
@@ -561,13 +581,18 @@ struct PageContextMenuItems: View {
             .disabled(page.recognitionState == .pending)
 
             #if os(iOS)
-            // Into Select mode, starting with this page — the way Files and Mail offer it on a long press. (The Mac selects with ⌘ and ⇧.)
+            // Into Select mode, starting with this page — the way Files and Mail offer it on a long press.
             if !navigationState.selection.isSelecting {
                 Button {
                     withAnimation { navigationState.selection.begin(with: page.persistentModelID) }
                 } label: {
                     Label("Select", systemImage: "checkmark.circle")
                 }
+            }
+            #else
+            // The Mac has no such mode. This is a ⌘-click for whoever can't make one.
+            if let step = PageSelectionStep(isSelected: false, isOnScreen: page === navigationState.currentPage) {
+                PageSelectionStepButton(step: step, page: page, navigationState: navigationState)
             }
             #endif
         }

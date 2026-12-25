@@ -88,6 +88,28 @@ struct PageSplitterTests {
         #expect(VisionDocumentLayout.decode(data) == layout)
     }
 
+    /// A book in Hebrew or Arabic is read from right to left, and so are its facing pages. A few quoted lines don't make it one.
+    @Test(arguments: [
+        ("في البداية كانت الكلمة 12", "ثم جاء الليل، وكان هادئا", true),
+        ("בראשית ברא אלהים", "את השמים ואת הארץ 1:1", true),
+        ("The word is", "written كتاب", false),
+        ("In the beginning", "was the word", false),
+        ("12", "13", false)
+    ])
+    func theRightPageComesFirstInABookReadFromRightToLeft(leftText: String, rightText: String, startsOnTheRight: Bool) {
+        func paragraph(_ text: String, x: Double) -> VisionDocumentLayout.Paragraph {
+            VisionDocumentLayout.Paragraph(text: text, box: NormalizedBox(x: x, y: 0.1, width: 0.38, height: 0.8), lines: column(x: x, width: 0.38, count: 15).map { VisionDocumentLayout.Line(text: text, box: $0) })
+        }
+        let layout = VisionDocumentLayout(imageWidth: 4000, imageHeight: 2800, transcript: "", title: nil, paragraphs: [paragraph(leftText, x: 0.06), paragraph(rightText, x: 0.56)], tables: [], lists: [], languages: [])
+        guard case .split(let first, let second, let gutter) = PageSplitter.decide(layout: layout) else {
+            Issue.record("Expected a split")
+            return
+        }
+        let left = NormalizedBox(x: 0, y: 0, width: gutter, height: 1), right = NormalizedBox(x: gutter, y: 0, width: 1 - gutter, height: 1)
+        #expect(first == (startsOnTheRight ? right : left))
+        #expect(second == (startsOnTheRight ? left : right))
+    }
+
     @Test func normalizedBoxFlipsVisionOrigin() {
         // Vision: lower-left origin. A box at the top of the image (y near 1) becomes y near 0.
         let box = NormalizedBox(flippingVision: CGRect(x: 0.1, y: 0.8, width: 0.2, height: 0.1))

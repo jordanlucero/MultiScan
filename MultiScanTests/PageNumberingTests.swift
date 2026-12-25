@@ -327,6 +327,29 @@ struct PageNumberingTests {
         #expect(document.pageLabels().printed == [1: "i", 2: "ii", 4: "1"])
     }
 
+    /// A page asked by itself, and a list that has the pages in order already, name them like everything else does. Also while the project is larger than what has arrived of it.
+    @Test func aPageIsCalledTheSameWhoeverAsks() {
+        let document = Fixtures.makeProject(texts: ["a", "b", "c"], in: container.mainContext)
+        document.totalPages = 9
+        let pages = Fixtures.sortedPages(of: document)
+        func check() {
+            let labels = document.pageLabels()
+            #expect(document.pageLabels(of: pages) == labels && labels.total == 9)
+            #expect(pages.map(\.displayLabel) == pages.map { labels[$0.pageNumber] })
+        }
+        check()
+        PageNumbering.startNumbering(at: pages[1], style: .arabic, startValue: 5, in: document)
+        check()
+        document.usesDetectedPageNumbers = true
+        pages[0].printedNumber = "xi"
+        pages[2].printedNumber = "13"
+        check()
+        // A plan that can't be read is no numbering.
+        document.usesDetectedPageNumbers = false
+        document.printedNumberingData = Data("no plan".utf8)
+        check()
+    }
+
     /// A page number is a name: 1234, never 1,234 — whatever the language puts between thousands.
     @Test func pageNumbersHaveNoThousandsSeparator() {
         let plain = PageDisplayLabel.plain(number: 1234, total: 1500)
@@ -415,6 +438,63 @@ struct PageNumberingTests {
         draft.isEnabled = false
         #expect(draft.isChanged)
         #expect(draft.planToStore(replacing: stored) == nil)
+    }
+
+    /// A number is typed digit by digit, and the first digits of one that is allowed can be less than is allowed.
+    @Test func aTypedNumberIsBroughtWithinItsLimits() throws {
+        let document = Fixtures.makeProject(texts: Array(repeating: "x", count: 60), in: container.mainContext)
+        let pages = Fixtures.sortedPages(of: document)
+        PageNumbering.startNumbering(at: pages[9], style: .arabic, in: document)
+        PageNumbering.startNumbering(at: pages[29], style: .arabic, in: document)
+        var draft = PageNumberingDraft(document: document)
+        let id = try #require(draft.additionalRanges.first?.id)
+
+        // "4", "41" on the way to page 41: left alone while it is typed.
+        draft.enter(4, for: .rangeStartPage(id))
+        #expect(draft[.rangeStartPage(id)] == 4)
+        draft.enter(41, for: .rangeStartPage(id))
+        draft.endTyping()
+        #expect(draft[.rangeStartPage(id)] == 41)
+        // Left at "4": the first page the range can begin on.
+        draft.enter(4, for: .rangeStartPage(id))
+        draft.endTyping()
+        #expect(draft[.rangeStartPage(id)] == 11)
+
+        // Too large is never let in: the preview counts up from it.
+        draft.enter(.max, for: .startValue)
+        #expect(draft.startValue == PageNumbering.maximumStartValue)
+        draft.enter(0, for: .startValue)
+        #expect(draft.startValue == 1)
+        draft.enter(999, for: .startPage)
+        #expect(draft.startPage == 60)
+        // No page is left for the range then. What wasn't typed stays where it is, for when the start moves back.
+        draft.endTyping()
+        #expect(draft[.rangeStartPage(id)] == 11)
+        draft.enter(70, for: .rangeStartPage(id))
+        draft.endTyping()
+        #expect(draft[.rangeStartPage(id)] == 60)
+        #expect(!draft.isInEffect(draft.additionalRanges[0]))
+    }
+
+    /// Deleting 412 with Backspace goes by way of 41 and 4. An empty field is no number, and those weren't meant.
+    @Test func anEmptiedFieldHasTheNumberItHadBefore() {
+        let document = Fixtures.makeProject(texts: Array(repeating: "x", count: 60), in: container.mainContext)
+        PageNumbering.startNumbering(at: Fixtures.sortedPages(of: document)[11], style: .arabic, in: document)
+        var draft = PageNumberingDraft(document: document)
+        #expect(draft.startPage == 12)
+        draft.enter(1, for: .startPage)
+        draft.clear(.startPage)
+        #expect(draft.startPage == 12)
+        // Emptied on the way to another number.
+        draft.enter(1, for: .startPage)
+        draft.clear(.startPage)
+        draft.enter(3, for: .startPage)
+        draft.enter(30, for: .startPage)
+        draft.endTyping()
+        #expect(draft.startPage == 30)
+        // What was typed before counts once the typing has ended.
+        draft.clear(.startPage)
+        #expect(draft.startPage == 30)
     }
 
     /// A range the start of counting has moved past is marked as not in effect in the sheet, exactly when Save leaves it out.

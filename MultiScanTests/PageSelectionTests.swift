@@ -107,6 +107,34 @@ struct PageSelectionTests {
         #expect(state.actionPages.map(\.plainText) == ["D"])
     }
 
+    /// What the menu and the accessibility actions offer in place of a ⌘-click. Not for the page on screen by itself, where a ⌘-click does nothing.
+    @Test func aPageOffersTheStepACommandClickWouldTake() {
+        #if os(macOS)
+        #expect(PageSelectionStep(isSelected: false, isOnScreen: false) == .add)
+        #expect(PageSelectionStep(isSelected: true, isOnScreen: false) == .remove)
+        #expect(PageSelectionStep(isSelected: true, isOnScreen: true) == .remove)
+        #expect(PageSelectionStep(isSelected: false, isOnScreen: true) == nil)
+        #endif
+        let (state, _, pages) = makeState(["A", "B"])
+        state.choosePage(pages[0], modifiers: .command)
+        #expect(state.selection.isEmpty && state.currentPage === pages[0])
+    }
+
+    /// The actions of a page in a list: a selected page moves with the others, any other by itself, and the ends of the project go nowhere.
+    @Test func thePageListOffersTheMovesThatCanBeMade() {
+        let (state, _, pages) = makeState(["A", "B", "C", "D"])
+        func moves() -> [String] {
+            let list = PageListActions(navigationState: state, sortedPages: pages)
+            return pages.map { page in
+                let actions = list.actions(for: page)
+                return (actions.movesSelection ? "s" : "") + (actions.canMoveUp ? "u" : "") + (actions.canMoveDown ? "d" : "")
+            }
+        }
+        #expect(moves() == ["d", "ud", "ud", "u"])
+        state.selectPages([pages[0], pages[1]].map(\.persistentModelID))
+        #expect(moves() == ["sd", "sd", "ud", "u"])
+    }
+
     @Test func aShiftClickSelectsTheRangeAndAPlainClickEndsIt() {
         let (state, _, pages) = makeState(["A", "B", "C", "D", "E"])
         state.choosePage(pages[1])
@@ -189,6 +217,79 @@ struct PageSelectionTests {
         pages[3].isDone = true
         state.pruneSelection(toVisible: Set(state.listedPageIDs))
         #expect(state.selectedPages.map(\.plainText) == ["A", "C"])
+    }
+
+    // MARK: The arrow keys
+
+    @Test func anArrowKeyWithShiftMovesTheFreeEndOfTheRange() {
+        let (state, _, pages) = makeState(["A", "B", "C", "D", "E"])
+        func press(_ offset: Int) -> [String] {
+            state.stepThroughList(by: offset, extendingSelection: true)
+            return state.selectedPages.map(\.plainText)
+        }
+        state.choosePage(pages[1])
+        #expect(press(1) == ["B", "C"])
+        #expect(press(1) == ["B", "C", "D"])
+        // The page the key is about is the one on screen.
+        #expect(state.currentPage === pages[3])
+
+        // Back to the page the range started at, which is then simply the page on screen, and out on its other side.
+        #expect(press(-1) == ["B", "C"])
+        #expect(press(-1) == [])
+        #expect(state.currentPage === pages[1] && state.actionPages.map(\.plainText) == ["B"])
+        #expect(press(-1) == ["A", "B"])
+        #expect(press(-1) == ["A", "B"])
+        #expect(state.currentPage === pages[0])
+
+        // Without Shift the selection ends, and the next range starts at the page that key led to.
+        state.stepThroughList(by: 1)
+        #expect(state.selection.isEmpty && state.currentPage === pages[1])
+        state.stepThroughList(by: 1)
+        #expect(press(1) == ["C", "D"])
+    }
+
+    /// The keys go on with what the pointer began.
+    @Test func anArrowKeyWithShiftContinuesAClickedRange() {
+        let (state, _, pages) = makeState(["A", "B", "C", "D", "E"])
+        state.choosePage(pages[1])
+        state.choosePage(pages[3], modifiers: .shift)
+        state.stepThroughList(by: 1, extendingSelection: true)
+        #expect(state.selectedPages.map(\.plainText) == ["B", "C", "D", "E"])
+        #expect(state.currentPage === pages[4])
+
+        // Pages picked one by one are no range: a new one starts at the last of them.
+        state.choosePage(pages[0])
+        state.choosePage(pages[2], modifiers: .command)
+        state.stepThroughList(by: 1, extendingSelection: true)
+        #expect(state.selectedPages.map(\.plainText) == ["C", "D"])
+    }
+
+    @Test func anArrowKeyWithShiftSelectsOnlyWhatIsListed() {
+        let (state, _, pages) = makeState(["A", "B", "C", "D", "E"])
+        pages[1].sectionTitle = "Folded"
+        pages[3].sectionTitle = "Open"
+        state.setChapter(pages[1].persistentModelID, collapsed: true)
+        state.stepThroughList(by: 1, extendingSelection: true)
+        #expect(state.selectedPages.map(\.plainText) == ["A", "D"])
+
+        // With the page on screen out of the list there is nothing to start a range from: an ordinary step.
+        state.goToPage(pageNumber: 3)
+        state.stepThroughList(by: 1, extendingSelection: true)
+        #expect(state.selection.isEmpty && state.currentPage === pages[3])
+    }
+
+    /// Select mode (iOS): without Shift the arrows look at pages and leave the selection alone.
+    @Test func anArrowKeyLeavesASelectionMadeInSelectModeAlone() {
+        let (state, _, pages) = makeState(["A", "B", "C", "D"])
+        state.selection.begin()
+        state.choosePage(pages[3])
+        state.stepThroughList(by: 1)
+        #expect(state.currentPage === pages[1])
+        #expect(state.selectedPages.map(\.plainText) == ["D"])
+        // With Shift the range goes on from the page tapped last.
+        state.stepThroughList(by: -1, extendingSelection: true)
+        #expect(state.selectedPages.map(\.plainText) == ["C", "D"])
+        #expect(state.selection.isSelecting)
     }
 
     // MARK: Moving

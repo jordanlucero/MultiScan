@@ -6,13 +6,16 @@
 //
 //  ## How the list is put together
 //  The scrolling list is a `LazyVStack` of chapter `Section`s inside one reorder container (`ThumbnailPageList`). Three rules keep it cheap and stable:
-//  - **Only pages are rows.** Everything that isn't a page is pinned outside the scroll view with `safeAreaInset`: the Import Status entry and (on iOS) the filter bar at the top, the "Adding pages…" spinner and (on the Mac) the filter bar at the bottom. A non-page row inside the lazy, reorderable stack would have to be excluded from reordering, sectioning, and scroll-to-page one by one.
-//  - **A cell does no work beyond showing its page.** Its inputs are values the list resolved once (label, selection, whether the page has draft illustrations); its thumbnail is decoded off the main actor and cached (`PageThumbnailImage`); its context menu is a view whose body runs only when the menu opens, and the dialogs the menu leads to are declared once for the list (`pageMenuDialogs`).
+//  - **Only pages are rows.** Everything that isn't a page is pinned outside the scroll view with `safeAreaInset`: the Import Status entry and (on iOS) the filter bar at the top, the "Adding pages…" spinner and (on the Mac) the filter bar at the bottom. What is shown when a filter leaves no page (`NoMatchingPagesView`) comes after the stack, not in it. A non-page row inside the lazy, reorderable stack would have to be excluded from reordering, sectioning, and scroll-to-page one by one.
+//  - **A cell does no work beyond showing its page.** Its inputs are values the list resolved once (label, selection, whether the page has draft illustrations, what assistive apps can do with it: `PageListActions`); its thumbnail is decoded off the main actor and cached (`PageThumbnailImage`); its context menu is a view whose body runs only when the menu opens, and the dialogs the menu leads to are declared once for the list (`pageMenuDialogs`).
 //  - **What changes often is read where it is shown.** The spinner beside a page's label reads the import's activity itself (`PageReadingIndicator`), so a page being read re-evaluates a few indicators, not the list.
 //
 //  ## Selecting several pages
 //  The selection is `NavigationState.selection` (`PageSelection.swift` says how it is made on each platform: ⌘- and ⇧-click on the Mac, a Select mode on iOS). The list only shows it and passes clicks on: selected pages are tinted, in Select mode every page carries a selection circle and the list pins a bar with what can be done (`PageSelectionBar`), and a selected page's context menu is the selection's menu.
 //  **Dragging a selected page drags the selection** — as one stack with a count, drawn by the system. That is `dragContainer` + `dragContainerSelection` on the reorder container: the reorder container by itself moves the one page under the pointer (checked on macOS 27; with the two modifiers `ReorderDifference.sources` holds every selected page). On iOS a page that is being dragged also takes on others that are tapped meanwhile, which is the system's doing and needs nothing here.
+//
+//  ## The arrow keys
+//  Up and Down go through the pages as they are listed (`NavigationState.stepThroughList`), with ⇧ they extend the selection. **The keyboard's focus stays on one element for the whole list** (`PageListKeys`), and the page on screen is the position in it, as the selected row is in a table. It is not moved from thumbnail to thumbnail: in a lazy stack the next one may not exist yet, and asked to focus it SwiftUI hands the keys to nobody.
 //
 //  ## Chapter headers
 //  A chapter's header (`ChapterSectionHeader`, shared with the iPhone page grid) is its title with the platform's disclosure control and, at its trailing end, how the chapter's review stands (`ChapterReviewBadge`). **A chapter is named in place**: Mark Chapter Start — from a page's menu, the toolbar, or Edit ▸ Mark Chapter Start — marks the page as "Chapter N" at once and turns the header's title into a text field (`NavigationState.beginTitlingChapter`, `ChapterTitleField`); there is no alert. While the field is open the on-device model's names for the chapter arrive above it, one capsule each (`ChapterTitleSuggester`, drawn by `renameSuggestionsOverlay()` on the scroll view — the same capsules as beside a project's name on Home). On the Mac a Force click on a title starts editing it.
@@ -20,6 +23,9 @@
 
 import SwiftUI
 import SwiftData
+#if os(iOS)
+import GameController
+#endif
 
 #if os(macOS)
 private let searchBarEdge: VerticalEdge = .bottom
@@ -37,29 +43,203 @@ struct ThumbnailSidebar: View {
     /// What the page context menu can ask the review view to do (insert pages, separate / rejoin, read the text again).
     var actions = PageActions()
 
-    @State private var textFilterAnnounceTask: Task<Void, Never>?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// What the page context menus of this list have asked for (delete confirmation, printed-number alert, share).
     @State private var menuRequests = PageMenuRequests()
 
+    /// Asks for the keyboard when a page is clicked.
+    @State private var keyboard = PageListKeyboard()
+
+    /// When the list last went to another page, for pages turned in quick succession. Not read in `body` either.
+    @State private var lastTurn = ContinuousClock.now
+
     private let pipeline = ProjectImportPipeline.shared
 
-    /// The project's status filter. Kept in `NavigationState`, like the chapter filter: it is this project's, not the app's.
-    private var filterOption: PageFilterOption {
-        navigationState.activeStatusFilter
+    var body: some View {
+        // Sorted, named and filtered once per body evaluation, for the list, the visible-page count, and the scroll-to handler. What is handed to the list can't be out of date: whatever it is made from is read here, so a change to it comes back here.
+        let sortedPages = document.sortedPages
+        let labels = document.pageLabels(of: sortedPages)
+        let sections = navigationState.listedSections(of: document, sortedPages: sortedPages, labels: labels)
+        let pages = sections.flatMap(\.pages)
+        let activity = pipeline.activity(for: document)
+
+        ScrollViewReader { proxy in
+            ScrollView {
+                ThumbnailPageList(
+                    sections: sections,
+                    sortedPages: sortedPages,
+                    labels: labels,
+                    document: document,
+                    navigationState: navigationState,
+                    // The import owns the page structure while it runs (see `NavigationState.isStructureLocked`).
+                    isReorderEnabled: !navigationState.isFilterActive && activity == nil,
+                    activity: activity,
+                    actions: actions,
+                    menuRequests: menuRequests,
+                    onClick: { [keyboard] in keyboard.pageWasClicked() }
+                )
+                // Not among the rows, where everything is a page. Not in a project whose pages are still on their way in, either: nothing is being left out of it.
+                if pages.isEmpty, navigationState.isFilterActive {
+                    NoMatchingPagesView(navigationState: navigationState)
+                        .padding(.top, 40)
+                }
+            }
+            // Inside of everything that is pinned to the list: the search field keeps its arrow keys.
+            .modifier(PageListKeys(navigationState: navigationState, sections: sections, keyboard: keyboard))
+            // The names suggested for a chapter title being typed (`ChapterTitleField`), above the list so the next rows don't cover them.
+            .renameSuggestionsOverlay()
+            .pageMenuDialogs(menuRequests, navigationState: navigationState)
+            // A selected page the list stops showing (a filter, a search, a deletion, its chapter folded) stops being selected.
+            .onChange(of: navigationState.listedPageIDs(in: sections)) { _, visible in
+                navigationState.pruneSelection(toVisible: Set(visible))
+            }
+            .onDisappear {
+                // A selection nobody can see must not be what a command acts on.
+                navigationState.selection.end()
+            }
+            #if os(iOS)
+            // Select mode's own bar, for as long as the mode is on.
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if navigationState.selection.isSelecting {
+                    PageSelectionBar(document: document, navigationState: navigationState, actions: actions, requests: menuRequests)
+                        .transition(.pinnedBar(from: .bottom, reduceMotion: reduceMotion))
+                }
+            }
+            .animation(.default, value: navigationState.selection.isSelecting)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    PageSelectModeButton(navigationState: navigationState)
+                }
+            }
+            #endif
+            .onChange(of: navigationState.chapterBeingTitled, initial: true) { _, chapter in
+                guard let chapter else { return }
+                // The page isn't in this project any more. (One that a filter hides is listed while its chapter is being named, see `NavigationState.filteredPages`.)
+                guard pages.contains(where: { $0.persistentModelID == chapter }) else {
+                    navigationState.endTitlingChapter()
+                    return
+                }
+                // The header sits right above the chapter's first page. (Not when the typing began on the header itself: it is in view.)
+                if navigationState.revealsChapterBeingTitled {
+                    withAnimation(reduceMotion ? nil : .default) { proxy.scrollTo(chapter, anchor: .center) }
+                }
+            }
+            // A list that comes up with a page already on screen (the iPad's window was made wider, the sidebar is shown again): nothing changes then that the next modifier could see, and the list would stand at its beginning. A chapter being named, just above, comes first.
+            .onAppear {
+                guard navigationState.chapterBeingTitled == nil, let page = navigationState.currentPage?.persistentModelID else { return }
+                navigationState.revealCurrentPage()
+                // A moment later: the rows of a chapter that has just been unfolded aren't there yet.
+                Task { proxy.scrollTo(page, anchor: .center) }
+            }
+            .onChange(of: PagePlace(page: navigationState.currentPage?.persistentModelID, number: navigationState.currentPageNumber)) { old, place in
+                // While a chapter's title is typed the list stays where the field is, unless someone went to another page: a header scrolled out of the lazy stack takes its field, and the typing, with it. A new number (an import separated a scan in front) and Import Status giving way to the page are nobody going anywhere. Unfolding a chapter pushes the field away just as scrolling does.
+                let wentElsewhere = old.page != nil && place.page != nil && old.page != place.page
+                guard wentElsewhere || navigationState.chapterBeingTitled == nil else { return }
+                // The page on screen must never sit inside a folded chapter.
+                navigationState.revealCurrentPage()
+                // An arrow key (or ⌘]) that is held down turns pages faster than the list can glide after them: animated, the page on screen was out of view until the key was let go.
+                let isTurningQuickly = lastTurn.duration(to: .now) < .milliseconds(250)
+                lastTurn = .now
+                if let page = place.page {
+                    withAnimation(reduceMotion || isTurningQuickly ? nil : .default) { proxy.scrollTo(page, anchor: .center) }
+                }
+            }
+            // Pages that come in front of a chapter being named push its header down. The list goes along, so that the field stays where it is (SwiftUI by itself leaves it at the very edge). Not animated: during an animated scroll the lazy stack dropped the header when two pages came together. More than two at a time (Insert Pages, iCloud) push it out before anything can scroll. `scrollPosition` and `defaultScrollAnchor` don't prevent that. The typing then ends, and the field keeps what was typed as it goes.
+            .onChange(of: pages.first { $0.persistentModelID == navigationState.chapterBeingTitled }.map { PagePlace(page: $0.persistentModelID, number: $0.pageNumber) }) { old, place in
+                if let page = place?.page, page == old?.page {
+                    proxy.scrollTo(page, anchor: .center)
+                }
+            }
+            // Declared before the filter bar's inset so that on the Mac, where both are at the bottom, the spinner sits above the bar rather than under it.
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if isAddingPages {
+                    AddingPagesIndicator()
+                        .transition(.pinnedBar(from: .bottom, reduceMotion: reduceMotion))
+                }
+            }
+            .animation(.default, value: isAddingPages)
+            .safeAreaInset(edge: searchBarEdge, spacing: 0) {
+                ThumbnailFilterBar(
+                    filterOption: Bindable(navigationState).activeStatusFilter,
+                    searchText: Bindable(navigationState).activeSearchText,
+                    visiblePageCount: pages.count,
+                    totalPageCount: sortedPages.count,
+                    navigationState: navigationState
+                )
+            }
+            // Import Status: pinned above the list for as long as the project is being imported into. Declared last, so it is the outermost inset — above the filter bar where that is at the top too (iOS).
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if activity != nil {
+                    ImportStatusRow(isSelected: navigationState.showsImportStatus) {
+                        navigationState.showImportStatus()
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+                    .padding(.bottom, 4)
+                    .transition(.pinnedBar(from: .top, reduceMotion: reduceMotion))
+                }
+            }
+            .animation(.default, value: activity == nil)
+            // The filters and the search live in NavigationState; only the announcement is left to do.
+            .announcesFilterChanges(of: document, navigationState: navigationState)
+        }
+    }
+}
+
+extension AnyTransition {
+    /// How a bar pinned to a page list comes and goes: it slides in from the edge it is pinned to, or, with Reduce Motion, only fades.
+    static func pinnedBar(from edge: Edge, reduceMotion: Bool) -> AnyTransition {
+        reduceMotion ? .opacity : .move(edge: edge).combined(with: .opacity)
+    }
+}
+
+// MARK: - What a filter leaves
+
+/// Tells VoiceOver what a search or a filter left of the pages. On both page lists, of which only one is ever on screen: the sidebar, and the iPhone's page grid.
+private struct FilterChangeAnnouncer: ViewModifier {
+    let document: Document
+    let navigationState: NavigationState
+
+    @State private var announceTask: Task<Void, Never>?
+
+    /// All three in one value, so that View ▸ Clear Filters, which ends them together, is announced once.
+    private struct Filters: Equatable {
+        var status: PageFilterOption
+        var chapters: Set<ChapterFilterKey>
+        var text: String
     }
 
-    /// Total number of pages in the document
-    private var totalPageCount: Int {
-        document.unwrappedPages.count
+    func body(content: Content) -> some View {
+        let filters = Filters(status: navigationState.activeStatusFilter, chapters: navigationState.chapterFilter, text: navigationState.activeSearchText)
+        content
+            .onChange(of: filters) { old, new in
+                announceTask?.cancel()
+                guard old.status == new.status, old.chapters == new.chapters else {
+                    announceFilterChange()
+                    return
+                }
+                // Debounce text filter announcements to avoid announcing on every keystroke
+                announceTask = Task {
+                    do {
+                        // Wait for typing to stop (0.8 seconds)
+                        try await Task.sleep(for: .milliseconds(800))
+                        guard document.isLive else { return }
+                        announceFilterChange()
+                    } catch {
+                        // Task was cancelled, no announcement needed
+                    }
+                }
+            }
+            .onDisappear { announceTask?.cancel() }
     }
 
     /// Builds a descriptive string for the current filter state
     private var filterDescription: String {
         var parts: [String] = []
 
-        if filterOption != .all {
-            parts.append(String(localized: "status: \(String(localized: filterOption.label))", comment: "Part of a VoiceOver filter announcement"))
+        if navigationState.activeStatusFilter != .all {
+            parts.append(String(localized: "status: \(String(localized: navigationState.activeStatusFilter.label))", comment: "Part of a VoiceOver filter announcement"))
         }
 
         if let chapters = navigationState.chapterFilterSummary.description {
@@ -80,7 +260,7 @@ struct ThumbnailSidebar: View {
     /// Announces filter changes to VoiceOver users
     private func announceFilterChange() {
         let visible = navigationState.filteredPages(of: document).count
-        let total = totalPageCount
+        let total = document.unwrappedPages.count
 
         if !navigationState.isFilterActive {
             AccessibilityNotification.Announcement(String(localized: "Filter cleared. Showing all \(total) pages.")).post()
@@ -89,132 +269,33 @@ struct ThumbnailSidebar: View {
             AccessibilityNotification.Announcement(String(localized: "\(description). Showing \(visible) of \(total) pages.")).post()
         }
     }
+}
+
+extension View {
+    /// Announces changes of the project's filters and search for as long as this page list is on screen.
+    func announcesFilterChanges(of document: Document, navigationState: NavigationState) -> some View {
+        modifier(FilterChangeAnnouncer(document: document, navigationState: navigationState))
+    }
+}
+
+/// In a page list, in place of the pages, when the search or a filter leaves none: an empty list looks as if the pages were gone.
+struct NoMatchingPagesView: View {
+    let navigationState: NavigationState
 
     var body: some View {
-        // Filtered once per body evaluation, for the list, the visible-page count, and the scroll-to handler.
-        let sections = navigationState.listedSections(of: document)
-        let pages = sections.flatMap(\.pages)
-        let activity = pipeline.activity(for: document)
-
-        ScrollViewReader { proxy in
-            ScrollView {
-                ThumbnailPageList(
-                    sections: sections,
-                    document: document,
-                    navigationState: navigationState,
-                    // The import owns the page structure while it runs (see `NavigationState.isStructureLocked`).
-                    isReorderEnabled: !navigationState.isFilterActive && activity == nil,
-                    activity: activity,
-                    actions: actions,
-                    menuRequests: menuRequests
-                )
-            }
-            // The names suggested for a chapter title being typed (`ChapterTitleField`), above the list so the next rows don't cover them.
-            .renameSuggestionsOverlay()
-            .pageMenuDialogs(menuRequests, navigationState: navigationState)
-            // A selected page the list stops showing (a filter, a search, a deletion, its chapter folded) stops being selected.
-            .onChange(of: navigationState.listedPageIDs(in: sections)) { _, visible in
-                navigationState.pruneSelection(toVisible: Set(visible))
-            }
-            .onDisappear {
-                // A selection nobody can see must not be what a command acts on.
-                navigationState.selection.end()
-                textFilterAnnounceTask?.cancel()
-            }
-            #if os(iOS)
-            // Select mode's own bar, for as long as the mode is on.
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if navigationState.selection.isSelecting {
-                    PageSelectionBar(document: document, navigationState: navigationState, actions: actions, requests: menuRequests)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+        if navigationState.activeSearchText.isEmpty {
+            // The system's own view for this is about searching, and nothing was searched for.
+            ContentUnavailableView {
+                Label {
+                    Text("No Matches", comment: "Shown in place of a list when a search or a filter leaves nothing of it: no chapter in the chapter filter panel, no page in the page lists")
+                } icon: {
+                    Image(systemName: "line.3.horizontal.decrease")
                 }
+            } actions: {
+                Button("Clear Filters") { navigationState.clearFilters() }
             }
-            .animation(.default, value: navigationState.selection.isSelecting)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    PageSelectModeButton(navigationState: navigationState)
-                }
-            }
-            #endif
-            .onChange(of: navigationState.chapterBeingTitled, initial: true) { _, chapter in
-                guard let chapter else { return }
-                // The page isn't in this project any more. (One that a filter hides is listed while its chapter is being named, see `NavigationState.filteredPages`.)
-                guard pages.contains(where: { $0.persistentModelID == chapter }) else {
-                    navigationState.endTitlingChapter()
-                    return
-                }
-                // The header sits right above the chapter's first page. (Not when the typing began on the header itself: it is in view.)
-                if navigationState.revealsChapterBeingTitled {
-                    withAnimation { proxy.scrollTo(chapter, anchor: .center) }
-                }
-            }
-            .onChange(of: PagePlace(page: navigationState.currentPage?.persistentModelID, number: navigationState.currentPageNumber)) { old, place in
-                // While a chapter's title is typed the list stays where the field is, unless someone went to another page: a header scrolled out of the lazy stack takes its field, and the typing, with it. A new number (an import separated a scan in front) and Import Status giving way to the page are nobody going anywhere. Unfolding a chapter pushes the field away just as scrolling does.
-                let wentElsewhere = old.page != nil && place.page != nil && old.page != place.page
-                guard wentElsewhere || navigationState.chapterBeingTitled == nil else { return }
-                // The page on screen must never sit inside a folded chapter.
-                navigationState.revealCurrentPage()
-                if let page = place.page {
-                    withAnimation { proxy.scrollTo(page, anchor: .center) }
-                }
-            }
-            // Pages that come in front of a chapter being named push its header down. The list goes along, so that the field stays where it is (SwiftUI by itself leaves it at the very edge). Not animated: during an animated scroll the lazy stack dropped the header when two pages came together. More than two at a time (Insert Pages, iCloud) push it out before anything can scroll. `scrollPosition` and `defaultScrollAnchor` don't prevent that. The typing then ends, and the field keeps what was typed as it goes.
-            .onChange(of: pages.first { $0.persistentModelID == navigationState.chapterBeingTitled }.map { PagePlace(page: $0.persistentModelID, number: $0.pageNumber) }) { old, place in
-                if let page = place?.page, page == old?.page {
-                    proxy.scrollTo(page, anchor: .center)
-                }
-            }
-            // Declared before the filter bar's inset so that on the Mac, where both are at the bottom, the spinner sits above the bar rather than under it.
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if isAddingPages {
-                    AddingPagesIndicator()
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-            }
-            .animation(.default, value: isAddingPages)
-            .safeAreaInset(edge: searchBarEdge, spacing: 0) {
-                ThumbnailFilterBar(
-                    filterOption: Bindable(navigationState).activeStatusFilter,
-                    searchText: Bindable(navigationState).activeSearchText,
-                    visiblePageCount: pages.count,
-                    totalPageCount: totalPageCount,
-                    navigationState: navigationState
-                )
-            }
-            // Import Status: pinned above the list for as long as the project is being imported into. Declared last, so it is the outermost inset — above the filter bar where that is at the top too (iOS).
-            .safeAreaInset(edge: .top, spacing: 0) {
-                if activity != nil {
-                    ImportStatusRow(isSelected: navigationState.showsImportStatus) {
-                        navigationState.showImportStatus()
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.top, 8)
-                    .padding(.bottom, 4)
-                    .transition(.move(edge: .top).combined(with: .opacity))
-                }
-            }
-            .animation(.default, value: activity == nil)
-            // The filters and the search live in NavigationState; only the announcement is left to do.
-            .onChange(of: navigationState.activeStatusFilter) { _, _ in
-                announceFilterChange()
-            }
-            .onChange(of: navigationState.chapterFilter) { _, _ in
-                announceFilterChange()
-            }
-            .onChange(of: navigationState.activeSearchText) {
-                // Debounce text filter announcements to avoid announcing on every keystroke
-                textFilterAnnounceTask?.cancel()
-                textFilterAnnounceTask = Task {
-                    do {
-                        // Wait for typing to stop (0.8 seconds)
-                        try await Task.sleep(for: .milliseconds(800))
-                        guard document.isLive else { return }
-                        announceFilterChange()
-                    } catch {
-                        // Task was cancelled, no announcement needed
-                    }
-                }
-            }
+        } else {
+            ContentUnavailableView.search(text: navigationState.activeSearchText)
         }
     }
 }
@@ -460,7 +541,7 @@ struct ChapterTitleField: View {
             .onChange(of: isFocused) { _, focused in
                 if !focused { finish() }
             }
-            // On iOS a tap on a page doesn't move focus; going to another page ends the typing there too. The page itself is watched and not its number, which an import changes when it separates a scan in front of it. Nor does Import Status giving way to the page end it: nobody went anywhere.
+            // On iOS a tap on a page doesn't move focus (only with a keyboard attached: `PageListKeyboard`); going to another page ends the typing there too. The page itself is watched and not its number, which an import changes when it separates a scan in front of it. Nor does Import Status giving way to the page end it: nobody went anywhere.
             .onChange(of: navigationState.currentPage) { old, new in
                 if let old, let new, old !== new { finish() }
             }
@@ -505,6 +586,9 @@ struct ChapterTitleField: View {
                 return RenameSuggestions(field: field, titles: suggestions, prefersAbove: true, style: .pageList, choose: choose)
             }
             .accessibilityLabel("Chapter title")
+            // The names above the field are gone as soon as the keyboard's focus leaves it, so they are also chosen from here.
+            // Without a pointer: the arrow keys and VoiceOver's actions (RenameSuggestions.swift).
+            .renameSuggestionKeys(suggestions, text: $draft, choose: choose)
     }
 
     /// Asks for names when the typing begins. Where there is nobody to ask — the setting is off, Apple Intelligence isn't available, the page hasn't been read yet — this simply does nothing.
@@ -523,6 +607,7 @@ struct ChapterTitleField: View {
             // The model tends to hand over its names in one burst; a beat between them lets each arrive on its own.
             try? await Task.sleep(for: .milliseconds(140))
         }
+        RenameSuggestions.announce(suggestions)
     }
 
     /// A suggestion was chosen: it is the title, as if it had been typed and confirmed.
@@ -549,6 +634,126 @@ struct ChapterTitleField: View {
     }
 }
 
+// MARK: - Arrow keys
+
+/// How a click on a page gives its list the keyboard. The focus itself is kept in `PageListKeys`: a `@FocusState` of the list would run the whole list each time the focus comes or goes.
+@Observable
+final class PageListKeyboard {
+    fileprivate var requests = 0
+
+    /// What the list shows, for the arrow keys: see `PageListKeys` for why they don't hold it themselves.
+    @ObservationIgnored fileprivate var sections: [ChapterSection] = []
+
+    /// A page was chosen in the list. Asks for the keyboard if that was a click.
+    ///
+    /// Mac: not when VoiceOver or Voice Control pressed the thumbnail, or Space did. Whatever they are on would lose the focus. The last event is then an old one, or a key.
+    ///
+    /// iPad: only with a keyboard attached. Without one a tap would do nothing but put away the software keyboard of someone writing in the text beside the list.
+    func pageWasClicked() {
+        #if os(macOS)
+        guard let event = NSApp.currentEvent, event.type == .leftMouseUp, ProcessInfo.processInfo.systemUptime - event.timestamp < 1 else { return }
+        #else
+        guard GCKeyboard.coalesced != nil else { return }
+        #endif
+        requests += 1
+    }
+}
+
+/// Gives a page list the keyboard: Up and Down go to the previous and the next page as listed, with ⇧ they extend the selection, Space and Return do what a click on the page on screen does. `sections` is what the list shows.
+///
+/// ## What has the focus
+/// An empty element behind the list, from when a page is clicked, or Tab gets there, until something else takes the keyboard. Not the scroll view itself: around it, "focused" also means that a thumbnail inside has the focus, so there would be no way to take the keys over from one that Tab went to and that is scrolled away by the first arrow key. And its focus ring could not be turned off without that of the thumbnails.
+///
+/// With Keyboard Navigation on (System Settings), Tab goes on from here to the thumbnails. An arrow key pressed on one of those takes the keyboard back to the list: a key goes up from whatever has the focus, and the handler is around them all. Space and Return are left to the thumbnail there.
+///
+/// Tried outside the app: 500 pages in a lazy stack with sections, a folded chapter between, 250 steps down and back at 30 a second (macOS 27.4), 30 on an iPad (27.3). No key was lost.
+///
+/// ## What the handlers hold
+/// Nothing but weak references. SwiftUI keeps the closures of `onKeyPress` after the view has gone (macOS 27.4), and with them went the closed project: `ClosedProjectTests` found it. So they aren't methods of this modifier, and the sections, which are the project's pages, are kept by `keyboard`.
+///
+/// ## iPad
+/// Tab goes from one text to the next there and passes over the list, so it is a tap that gives it the keyboard. (Full Keyboard Access has its own way of going through the thumbnails.) The page grid has none of this: a tap on a page closes it.
+struct PageListKeys: ViewModifier {
+    let navigationState: NavigationState
+    let sections: [ChapterSection]
+    let keyboard: PageListKeyboard
+
+    @FocusState private var isFocused: Bool
+
+    #if os(macOS)
+    /// The keyboard came by the keyboard. After a click the outlined page is enough, as in any sidebar.
+    @State private var showsFocusRing = false
+    #endif
+
+    func body(content: Content) -> some View {
+        // Not observed, so setting it here has nothing run again. It is what the list shows from this update on.
+        keyboard.sections = sections
+        return content
+            .background {
+                Color.clear
+                    .focusable()
+                    #if os(macOS)
+                    .focusEffectDisabled(!showsFocusRing)
+                    #endif
+                    .focused($isFocused)
+                    .onKeyPress(keys: [.space, .return], phases: .down) { [weak navigationState] press in
+                        guard press.modifiers.isDisjoint(with: Self.commandModifiers), let navigationState, let page = navigationState.currentPage else { return .ignored }
+                        navigationState.choosePage(page)
+                        return .handled
+                    }
+                    #if os(macOS)
+                    // VoiceOver goes where the keyboard goes, and says this. What the arrows lead to is announced by the review view, as for any page that is turned.
+                    .accessibilityElement()
+                    .accessibilityLabel("Pages")
+                    .accessibilityHint(Text("Use the Up Arrow and Down Arrow keys to go to another page", comment: "VoiceOver hint of the page list while it has the keyboard focus"))
+                    #else
+                    .accessibilityHidden(true)
+                    #endif
+            }
+            .onKeyPress(keys: [.upArrow, .downArrow], phases: [.down, .repeat]) { [weak navigationState, weak keyboard, isFocused = $isFocused] press in
+                guard let navigationState, let keyboard, Self.step(press, in: keyboard.sections, of: navigationState) else { return .ignored }
+                isFocused.wrappedValue = true
+                return .handled
+            }
+            .onChange(of: keyboard.requests) { isFocused = true }
+            #if os(macOS)
+            .onChange(of: isFocused) { _, isFocused in
+                if isFocused { showsFocusRing = NSApp.currentEvent?.type == .keyDown }
+            }
+            #else
+            // From a text that is being edited the focus doesn't come over at the first try: the text lets go of it, and nobody has it (iPadOS 27.3).
+            .task(id: keyboard.requests) {
+                guard keyboard.requests > 0 else { return }
+                for _ in 0..<5 {
+                    guard (try? await Task.sleep(for: .milliseconds(60))) != nil, !isFocused else { return }
+                    isFocused = true
+                }
+            }
+            // The first time anybody asks, the answer is that there is no keyboard: GameController begins looking then.
+            .onAppear { _ = GCKeyboard.coalesced }
+            #endif
+    }
+
+    /// - Returns: `false` for a key that is somebody else's.
+    private static func step(_ press: KeyPress, in sections: [ChapterSection], of navigationState: NavigationState) -> Bool {
+        // In a chapter's title they are the text field's. With ⌘, ⌥ or ⌃ they are somebody else's: ⌥⌘ moves the page, also while the command isn't available.
+        guard navigationState.chapterBeingTitled == nil, press.modifiers.isDisjoint(with: commandModifiers) else { return false }
+        #if os(macOS)
+        // The key is held down and the pages can't keep up. The presses that wait would go on turning pages after it was let go.
+        if press.phase == .repeat, let event = NSApp.currentEvent, ProcessInfo.processInfo.systemUptime - event.timestamp > 0.1 { return true }
+        #endif
+        let isExtending = press.modifiers.contains(.shift)
+        #if os(iOS)
+        // A selection lives in Select mode here (`PageSelection.swift`).
+        if isExtending { navigationState.selection.begin() }
+        #endif
+        navigationState.stepThroughList(by: press.key == .downArrow ? 1 : -1, extendingSelection: isExtending, in: sections)
+        return true
+    }
+
+    private static let commandModifiers: EventModifiers = [.command, .option, .control]
+}
+
 // MARK: - Page List
 
 /// The scrolling thumbnail column, in chapter sections. Takes the sections with their pages already filtered (`NavigationState.listedSections`) so the filter doesn't re-run here, and keeps the reorder plumbing out of the sidebar's own body.
@@ -557,6 +762,10 @@ struct ChapterTitleField: View {
 /// The documented shape for a sectioned reorderable list: every section's `ForEach` is `.reorderable(collectionID:)` with the section's identity, inside one `.reorderContainer(for:in:isEnabled:move:)`. (The plain `.reorderable()` for a single collection can't tell "the end of this chapter" from "the top of the next".) A drop therefore says which *chapter* it landed in as well as which page it landed before, and `NavigationState.applyReorder` moves the pages into that chapter (see `ChapterSections` for why chapters are containers). A folded chapter contributes no rows, so dragging past it is a short trip; drop on either side of its header to put a page before or after the chapter.
 struct ThumbnailPageList: View {
     let sections: [ChapterSection]
+    /// Every page of the project, in order, whatever `sections` shows of them.
+    let sortedPages: [Page]
+    /// What the pages are called (`Document.pageLabels`).
+    let labels: PageLabels
     let document: Document
     let navigationState: NavigationState
     let isReorderEnabled: Bool
@@ -564,9 +773,13 @@ struct ThumbnailPageList: View {
     var activity: ImportActivity?
     var actions = PageActions()
     let menuRequests: PageMenuRequests
+    /// A page was clicked or tapped, whatever that did to it.
+    var onClick: () -> Void = {}
 
     /// Every draft illustration, in one query, instead of each cell faulting in its page's captures to look for one.
     @Query(filter: #Predicate<PageCapture> { $0.isDraft }) private var draftCaptures: [PageCapture]
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let currentPageNumber = navigationState.currentPageNumber
@@ -574,11 +787,10 @@ struct ThumbnailPageList: View {
         // Read once for the list, like the current page: a cell is told whether it is selected.
         let selectedIDs = navigationState.selection.ids
         let isSelecting = navigationState.selection.isSelecting
-        // One resolution of the numbering plan for the whole list (see `Document.pageLabels`).
-        let labels = document.pageLabels()
+        let cellActions = PageListActions(navigationState: navigationState, sortedPages: sortedPages)
         let pagesWithDrafts = Set(draftCaptures.compactMap { $0.page?.persistentModelID })
         // Counted over the whole project: a filter must not make a chapter look reviewed.
-        let reviewProgress = ChapterSections.reviewProgress(for: document.sortedPages)
+        let reviewProgress = ChapterSections.reviewProgress(for: sortedPages)
 
         LazyVStack(spacing: 10) {
             ForEach(sections) { section in
@@ -592,7 +804,8 @@ struct ThumbnailPageList: View {
                                 hasDraftCaptures: pagesWithDrafts.contains(page.persistentModelID),
                                 activity: activity,
                                 isInSelection: selectedIDs.contains(page.persistentModelID),
-                                showsSelectionMark: isSelecting
+                                showsSelectionMark: isSelecting,
+                                cellActions: cellActions.actions(for: page)
                             ) {
                                 #if os(macOS)
                                 // The click is about pages now, so ⌘⌫ is too: it must not go on editing the text (`TextEditingFocus`).
@@ -600,6 +813,7 @@ struct ThumbnailPageList: View {
                                 #endif
                                 // Shows the page — or, with ⌘ or ⇧ held (the Mac) or in Select mode (iOS), selects it.
                                 navigationState.choosePage(page, modifiers: .current)
+                                onClick()
                             }
                             .pageContextMenu(for: page, in: document, navigationState: navigationState, actions: actions, requests: menuRequests)
                             .id(page.persistentModelID)  // Use stable model ID for animation
@@ -618,8 +832,8 @@ struct ThumbnailPageList: View {
             }
         }
         .padding()
-        .animation(.easeInOut(duration: 0.3), value: navigationState.pageOrderVersion)
-        .animation(.snappy(duration: 0.25), value: collapsed)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: navigationState.pageOrderVersion)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: collapsed)
         // ⚠️ `weak`, and nothing else of this view in here. In a `NavigationSplitView`, SwiftUI never lets go of a reorder container (macOS and iOS 27; also in an app of twenty lines). On iPad it holds on to this closure too, and every project someone closed stayed in memory with it.
         .reorderContainer(for: Page.self, in: PersistentIdentifier.self, isEnabled: isReorderEnabled) { [weak navigationState] difference in
             let targetID: PersistentIdentifier?
@@ -678,6 +892,7 @@ struct ThumbnailFilterBar: View {
             TextField("Search project", text: $searchText)
                 .textFieldStyle(.plain)
                 .focused($isSearchFieldFocused)
+                .modifier(SearchFieldRequest(navigationState: navigationState, isFocused: $isSearchFieldFocused))
                 // Escape ends the search: the term goes and the field lets go of focus, so the whole list is back.
             #if os(macOS)
                 .onExitCommand { endSearch() }
@@ -697,23 +912,60 @@ struct ThumbnailFilterBar: View {
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
+                    #if os(iOS)
+                        // The end of the bar, all of it: beside the symbol a finger would land in the text field.
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(.rect)
+                    #endif
                 }
                 .buttonStyle(.plain)
+                #if os(macOS)
                 .padding(.leading, 8)
+                #endif
                 .accessibilityLabel("Clear text filter")
                 .help("Clear search filter")
             }
         }
-        .padding(.trailing, 8)
+        .padding(.trailing, trailingPadding)
         // The field is as tall as its tallest part wants to be; the menu's capsule fills that height.
         .fixedSize(horizontal: false, vertical: true)
         .glassEffect()
         .padding(8)
     }
 
+    /// On iOS the button that ends the search brings its own space.
+    private var trailingPadding: CGFloat {
+        #if os(iOS)
+        searchText.isEmpty ? 8 : 0
+        #else
+        8
+        #endif
+    }
+
     private func endSearch() {
         searchText = ""
         isSearchFieldFocused = false
+    }
+}
+
+/// Puts the insertion point in a page list's search field when Edit ▸ Search asks for it (`NavigationState.isSearchFieldRequested`). On both page lists' fields.
+///
+/// The command may have to bring the list on screen first. The request waits for the field, which does what is asked from the moment it appears, and until it really has the focus: one that is still sliding in, or whose sheet is, doesn't always take it.
+struct SearchFieldRequest: ViewModifier {
+    /// `nil` in previews of the filter bar alone.
+    let navigationState: NavigationState?
+    @FocusState.Binding var isFocused: Bool
+
+    func body(content: Content) -> some View {
+        content.task(id: navigationState?.isSearchFieldRequested) {
+            guard let navigationState, navigationState.isSearchFieldRequested else { return }
+            for _ in 0..<40 {
+                isFocused = true
+                guard (try? await Task.sleep(for: .milliseconds(50))) != nil else { return }
+                if isFocused { break }
+            }
+            navigationState.isSearchFieldRequested = false
+        }
     }
 }
 
@@ -742,25 +994,36 @@ struct AddingPagesIndicator: View {
 
 // MARK: - Page label
 
-/// What a page is called, under its thumbnail: "Page 5", the printed number once the project has numbering ("Page iv"), or "Import Page 5 of 180" for a page the numbering leaves out — with a spinner to its left while the page is waiting to be read. Shared by the sidebar and the compact grid.
+/// What a page is called, under its thumbnail: "Page 5", the printed number once the project has numbering ("Page iv"), or "Import Page 5 of 180" for a page the numbering leaves out — with a spinner to its left while the page is waiting to be read. During an import that looks for page numbers the number comes with the page's text, and "Page" has the spinner in its place until then. Shared by the sidebar and the compact grid.
 struct PageLabelText: View {
     let page: Page
     let isSelected: Bool
-    /// Resolved once for the whole list by the caller (`Document.pageLabels()`), not per cell.
+    /// Resolved once for the whole list by the caller (`Document.pageLabels`), not per cell.
     let label: PageDisplayLabel
     var activity: ImportActivity?
     var font: Font = .caption
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     var body: some View {
         HStack(spacing: 4) {
-            PageReadingIndicator(page: page, activity: activity)
-            Text(label.short)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .accessibilityHidden(true)
+            if let name = ImportActivity.name(of: page, otherwise: label, in: activity) {
+                PageReadingIndicator(page: page, activity: activity)
+                Text(name.short)
+                    // At the accessibility sizes a thumbnail is narrower than "Page 123", and what is cut out of the middle is the number.
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                    .truncationMode(.middle)
+                    .multilineTextAlignment(.center)
+            } else {
+                Text("Page")
+                ProgressView()
+                    .controlSize(.mini)
+            }
         }
         .font(font)
         .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+        // The page above it says all of this, the spinner included (`spokenPageName`, `SpokenPageState`).
+        .accessibilityHidden(true)
     }
 }
 
@@ -836,7 +1099,7 @@ struct DraftIllustrationsFlag: View {
 
 extension Page {
     /// What VoiceOver says about a page in a list, after its name. A cell has a label of its own, which replaces whatever the marks drawn on it say, so everything they show has to be in here.
-    /// - Parameter reading: where the page stands in an import, for a cell that includes the `PageReadingIndicator`.
+    /// - Parameter reading: where the page stands in an import (`ImportActivity.status(of:in:)`). A cell doesn't ask for it itself, see `SpokenPageState`.
     func spokenState(hasDraftCaptures: Bool, reading: ImportActivity.PageStatus? = nil) -> String {
         var parts = [isDone
             ? String(localized: "Reviewed", comment: "Accessibility value for reviewed page")
@@ -848,6 +1111,17 @@ extension Page {
         case nil: break
         }
         return parts.formatted(.list(type: .and, width: .narrow))
+    }
+}
+
+/// What VoiceOver says about a page of a list after its name, wherever an import stands with it. A type of its own, so that it, and not the cell, is what an import that goes on to the next page re-evaluates.
+struct SpokenPageState: ViewModifier {
+    let page: Page
+    let hasDraftCaptures: Bool
+    let activity: ImportActivity?
+
+    func body(content: Content) -> some View {
+        content.accessibilityValue(page.spokenState(hasDraftCaptures: hasDraftCaptures, reading: ImportActivity.status(of: page, in: activity)))
     }
 }
 
@@ -866,6 +1140,7 @@ struct ThumbnailView: View {
     var isInSelection = false
     /// Select mode (iOS): every page carries a selection circle, and a tap selects.
     var showsSelectionMark = false
+    let cellActions: PageCellActions
     let action: () -> Void
 
     var body: some View {
@@ -912,9 +1187,11 @@ struct ThumbnailView: View {
                 }
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(label.short)
-            .accessibilityValue(page.spokenState(hasDraftCaptures: hasDraftCaptures))
-            .accessibilityAddTraits(isSelected || isInSelection ? .isSelected : [])
+            .spokenPageName(of: page, label: label, activity: activity)
+            .modifier(SpokenPageState(page: page, hasDraftCaptures: hasDraftCaptures, activity: activity))
+            // In Select mode only what the circle shows: the page on screen is outlined there too, but no command acts on it unless it is chosen.
+            .accessibilityAddTraits(isInSelection || (isSelected && !showsSelectionMark) ? .isSelected : [])
+            .modifier(cellActions)
             .accessibilityHint(showsSelectionMark
                 ? String(localized: "Selects this page", comment: "Accessibility hint for a page thumbnail while selecting pages")
                 : String(localized: "Opens this page", comment: "Accessibility hint for page thumbnail button"))
@@ -1053,14 +1330,14 @@ struct ThumbnailView: View {
     .frame(width: 220)
 }
 
-/// A project that is still importing: Import Status pinned on top (selected), the first page read, the second being read, the rest queued.
+/// A project that is still importing: Import Status pinned on top (selected), two pages read, the third being read, the rest queued. The first shows its page number; the second shows none, and may get it from the pages to come.
 #Preview("Importing") {
     let container = previewContainer()
-    let document = Document(name: "Sample Document", totalPages: 4)
+    let document = Document(name: "Sample Document", totalPages: 5)
     container.mainContext.insert(document)
-    let first = Page(pageNumber: 1, text: "Here's to the crazy ones.", imageData: nil, originalFileName: "page1.jpg")
-    let waiting = (2...4).map { Page(pending: $0, imageData: nil, originalFileName: "page\($0).jpg") }
-    let pages = [first] + waiting
+    let read = (1...2).map { Page(pageNumber: $0, text: "Here's to the crazy ones.", imageData: nil, originalFileName: "page\($0).jpg") }
+    let waiting = (3...5).map { Page(pending: $0, imageData: nil, originalFileName: "page\($0).jpg") }
+    let pages = read + waiting
     for page in pages { page.document = document }
     document.pages = pages
     try? container.mainContext.save()
@@ -1076,13 +1353,16 @@ struct ThumbnailView: View {
         phase: .reading,
         queuedPageIDs: Set(waiting.map(\.persistentModelID)),
         currentPageID: waiting[0].persistentModelID,
-        completedCount: 1,
-        totalCount: 4
+        completedCount: 2,
+        totalCount: 5
     )
+    activity.seenPageNumbers = [read[0].uuid!: "xii"]
 
     return ScrollView {
         ThumbnailPageList(
             sections: ChapterSections.sections(for: document.sortedPages),
+            sortedPages: document.sortedPages,
+            labels: document.pageLabels(),
             document: document,
             navigationState: navigationState,
             isReorderEnabled: false,

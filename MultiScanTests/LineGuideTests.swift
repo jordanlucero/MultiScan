@@ -580,6 +580,30 @@ struct LineGuideTests {
         withExtendedLifetime(controller) {}
     }
 
+    @Test("Without a band there is still a place for the Line Guide on the page, and it can be put on a line from there")
+    func theGuideCanBeReachedWithoutABand() async throws {
+        // Nothing of the page's text is in the layout: the editor is nowhere on the page.
+        let (page, picture) = try makeStoredPage(storedLayout(["Something else altogether", "and one line more"]))
+        let controller = PageTextController(page: page)
+        let session = LineGuideSession(page: page, controller: controller)
+        #expect(session.firstLineBounds == nil)
+        session.prepare(for: picture)
+        #expect(!session.isGuideVisible)
+        let place = try #require(session.firstLineBounds)
+        #expect(place.contains(CGPoint(x: Self.box(0).midX, y: Self.box(0).midY)))
+
+        session.step(by: 1)
+        #expect(session.isGuideVisible)
+        #expect(session.guide?.lines == 0...0)
+        #expect(bounds(session) == place)
+
+        // Another page's lines are not this one's.
+        let (other, _) = try makeStoredPage(nil)
+        session.follow(other, controller: nil)
+        #expect(session.firstLineBounds == nil)
+        withExtendedLifetime(controller) {}
+    }
+
     @Test("The band takes the shape its line has in a new layout, also when the line's number is the same")
     func theBandIsReshapedByANewLayout() async throws {
         let texts = Array(Self.prose[0..<4])

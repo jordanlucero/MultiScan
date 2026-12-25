@@ -2,7 +2,7 @@
 //  SearchResultsView.swift
 //  MultiScan
 //
-//  App-wide search results (projects by name, pages by recognized text) shown in place of the Home grid while the search field has a query. Queries run on `ProjectStore` (off the main thread, SQLite `#Predicate` over the stored `Page.plainText` column) and are debounced per keystroke.
+//  App-wide search results (projects by name, pages by recognized text) shown in place of the Home grid while the search field has a query. Queries run on `ProjectStore` (off the main thread, SQLite `#Predicate` over the stored `Page.plainText` column) and are debounced per keystroke. Once the typing has rested, VoiceOver says what was found (`SearchResults.announcement`): the grid gives way to the results while focus stays in the search field.
 //
 
 import SwiftUI
@@ -38,9 +38,29 @@ struct SearchResultsView: View {
             guard !Task.isCancelled else { return }
             results = hits
             isSearching = false
+            // Longer than the pause before the query, or VoiceOver would talk between two words. The next keystroke cancels this.
+            try? await Task.sleep(for: .milliseconds(550))
+            guard !Task.isCancelled else { return }
+            AccessibilityNotification.Announcement(hits.announcement).post()
         }
     }
 
+}
+
+extension SearchResults {
+    /// What the search found, in a few words: "2 projects and 14 pages".
+    var announcement: String {
+        var parts: [String] = []
+        if !projects.isEmpty { parts.append(String(localized: "\(projects.count) projects")) }
+        if hasMorePages {
+            // Only so many are listed.
+            parts.append(String(localized: "more than \(pages.count) pages", comment: "VoiceOver, after a search on Home: more pages match than are listed; the number is always large. Can follow a count of projects, as in “2 projects and more than 200 pages”"))
+        } else if !pages.isEmpty {
+            parts.append(String(localized: "\(pages.count) pages"))
+        }
+        guard !parts.isEmpty else { return String(localized: "No results", comment: "VoiceOver, after a search on Home that found nothing") }
+        return parts.formatted(.list(type: .and))
+    }
 }
 
 // MARK: - Results List
@@ -101,15 +121,19 @@ struct ProjectSearchRow: View {
     let hit: ProjectSearchHit
     let term: String
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     var body: some View {
         HStack(spacing: 12) {
             Text(hit.emoji ?? "📄")
                 .font(.title2)
-                .frame(width: 32)
+                .frame(minWidth: 32)
+                // It stands for a project without an emoji, and says nothing.
+                .accessibilityHidden(hit.emoji == nil)
             VStack(alignment: .leading, spacing: 2) {
                 Text(highlighted(hit.name, matching: term))
                     .font(.headline)
-                    .lineLimit(1)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                 Text(hit.pageCount == 1 ? "1 page" : "\(hit.pageCount) pages")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -126,6 +150,8 @@ struct PageSearchRow: View {
     let hit: PageSearchHit
     let term: String
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     private var projectTitle: String {
         let emoji = hit.projectEmoji ?? ""
         return emoji.isEmpty ? hit.projectName : "\(emoji) \(hit.projectName)"
@@ -133,15 +159,23 @@ struct PageSearchRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
+            // The project under the page where the largest text sizes leave its name a few letters.
+            let isStacked = dynamicTypeSize.isAccessibilitySize
+            let layout = isStacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2)) : AnyLayout(HStackLayout(spacing: 6))
+            layout {
                 Text(hit.label)
                     .font(.headline)
-                Text(verbatim: "·")
-                    .foregroundStyle(.secondary)
+                if !isStacked {
+                    Text(verbatim: "·")
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
                 Text(projectTitle)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .lineLimit(isStacked ? nil : 1)
+                    // The row had the height for all of the name, and still showed one line of it.
+                    .fixedSize(horizontal: false, vertical: isStacked)
             }
             Text(highlighted(hit.snippet, matching: term))
                 .font(.callout)

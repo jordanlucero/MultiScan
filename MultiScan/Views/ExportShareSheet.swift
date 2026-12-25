@@ -113,7 +113,7 @@ nonisolated enum ExportFile {
         return candidate
     }
 
-    /// Removes the folder a shared file was written into.
+    /// Removes the folder a shared file was written into. Not for the end of a share: see `removeStale`.
     static func remove(_ url: URL?) {
         guard let url else { return }
         try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
@@ -200,13 +200,14 @@ private final class ShareCoordinator: NSObject, NSSharingServicePickerDelegate {
     func sharingServicePicker(_ sharingServicePicker: NSSharingServicePicker, sharingServicesForItems items: [Any], proposedSharingServices proposedServices: [NSSharingService]) -> [NSSharingService] {
         let richTexts = richTexts
         guard let richText = richTexts.first else { return proposedServices }
-        let texts = richTexts.map(Self.attributedString(for:))
+        // Something for each service to look at, as many as there are texts. The texts themselves are only decoded for the one that is chosen: a book's RTF takes long enough that the menu would keep the user waiting for it.
+        let placeholders = richTexts.map { _ in NSAttributedString(string: "Text") }
 
         var services = proposedServices.map { service -> NSSharingService in
-            guard Self.textServiceTitles.contains(service.title), service.canPerform(withItems: texts) else { return service }
+            guard Self.textServiceTitles.contains(service.title), service.canPerform(withItems: placeholders) else { return service }
             // Same name and icon; performs the real service with the text instead of the file.
             return NSSharingService(title: service.title, image: service.image, alternateImage: service.alternateImage) {
-                service.perform(withItems: texts)
+                service.perform(withItems: richTexts.map(Self.attributedString(for:)))
             }
         }
 
@@ -361,7 +362,7 @@ private final class ShareCoordinator {
             if completed, activityType == .copyToPasteboard, sources.count == 1 {
                 sources[0].richText.copyToPasteboard()
             }
-            for source in sources { ExportFile.remove(source.fileURL) }
+            // The files stay (see `ExportFile.removeStale`). This is also called for a destination that was cancelled, with the sheet still up to choose another, and while an AirDrop is still reading.
         }
         // iPad presents the sheet as a popover and needs to know where from.
         controller.popoverPresentationController?.sourceView = view

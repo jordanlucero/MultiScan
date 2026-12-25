@@ -37,12 +37,14 @@ struct TitleRequestDebugSection: View {
                 TextEditor(text: $request.instructions)
                     .font(.caption.monospaced())
                     .frame(minHeight: feature == .automaticTitle ? 64 : 120)
+                    .accessibilityLabel("Instructions")
             }
             VStack(alignment: .leading, spacing: 4) {
                 Text("Request (after the evidence)")
                 TextEditor(text: $request.closingInstruction)
                     .font(.caption.monospaced())
                     .frame(minHeight: 64)
+                    .accessibilityLabel("Request (after the evidence)")
             }
 
             AppleIntelligenceRequestControls(options: $request.options)
@@ -53,6 +55,7 @@ struct TitleRequestDebugSection: View {
                     TextField("", value: $request.minimumConfidence, format: .number)
                         .frame(width: 60)
                         .multilineTextAlignment(.trailing)
+                        .accessibilityLabel("Minimum confidence")
                     Text("of 100")
                 }
             }

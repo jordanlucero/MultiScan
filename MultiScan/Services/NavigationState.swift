@@ -35,6 +35,9 @@ final class NavigationState {
     /// The lists can be out of sight: the iPhone's Pages button and the subtitle of the Mac's window say that something is filtered, and View ▸ Clear Filters ends it.
     var activeSearchText: String = ""
 
+    /// Edit ▸ Search was chosen, and the search field of the page list hasn't got the insertion point yet. Set after the list was asked to come on screen; its field withdraws it (`SearchFieldRequest`).
+    var isSearchFieldRequested = false
+
     /// The chapters the page lists are narrowed to; empty = every chapter (see `PageFilter.swift`). Kept here rather than synced in: it names chapters of this project, so it is session state like `collapsedChapters`, shared by the thumbnail sidebar, the page grid and Previous/Next. Changed through `setChapters(_:shown:)` / `clearChapterFilter()`.
     ///
     /// A key can outlive its chapter (the mark removed by hand). That is harmless — `ChapterFilter` ignores what names no chapter — and such keys go the next time the filter is changed.
@@ -260,7 +263,8 @@ final class NavigationState {
         guard !collapsedChapters.isEmpty, let document = selectedDocument, let current = currentPageNumber else { return }
         let pages = document.sortedPages
         guard let section = ChapterSections.sections(for: pages).last(where: { ($0.pages.first?.pageNumber ?? .max) <= current }) else { return }
-        collapsedChapters.remove(section.id)
+        // Written only when there is something to unfold: the lists are told of every assignment, and would run twice for each page turned while another chapter is folded.
+        if collapsedChapters.contains(section.id) { collapsedChapters.remove(section.id) }
     }
 
     // MARK: - Selecting several pages
@@ -369,6 +373,54 @@ final class NavigationState {
         settleSelection(preferring: nil)
     }
 
+    // MARK: Going through the list with the arrow keys
+
+    /// Up (`offset` -1) or Down (1) in a page list: shows the previous or the next page **as the list has it**. That is what an arrow means in a list, so it goes in page order in shuffled order too, and only to pages that are listed, whatever Previous and Next are set to (`nextPage`, `previousPage`). Like a click it ends a selection made with ⌘ or ⇧ and is where the next range starts. At either end nothing happens.
+    ///
+    /// From a page that isn't listed (its chapter folded, a filter) it goes to the nearest listed one on that side. Import Status is above the first page, so from there Down leads to it.
+    ///
+    /// With `extendingSelection` (⇧) the page at the moving end of the range is the one on screen: it is the page the key is about, and the list scrolls to it. With no page to start a range from, it is an ordinary step.
+    /// - Parameter sections: What the list shows, from the list, which has it: working it out looks through the whole project, and a key that is held down asks thirty times a second.
+    func stepThroughList(by offset: Int, extendingSelection: Bool = false, in sections: [ChapterSection]? = nil) {
+        guard let document = selectedDocument else { return }
+        let listed = (sections ?? listedSections(of: document))
+            .filter { !$0.isFolded(in: collapsedChapters) }
+            .flatMap(\.pages)
+        if extendingSelection, extendSelection(by: offset, in: listed) { return }
+
+        let target: Page?
+        if let number = currentPage?.pageNumber {
+            target = offset > 0 ? listed.first { $0.pageNumber > number } : listed.last { $0.pageNumber < number }
+        } else {
+            target = offset > 0 ? listed.first : nil
+        }
+        guard let target else { return }
+        goToPage(pageNumber: target.pageNumber)
+        if !selection.isSelecting { selection.setAnchor(target.persistentModelID) }
+    }
+
+    /// Moves the free end of the selected range by one page, with the rules of a ⇧-click.
+    /// - Returns: `false` when no listed page can start a range.
+    private func extendSelection(by offset: Int, in listed: [Page]) -> Bool {
+        let order = listed.map(\.persistentModelID)
+        // With nothing selected the range starts at the page on screen. An anchor can then be left from a page that was just taken out.
+        let candidates = selection.isEmpty ? [currentPage?.persistentModelID] : [selection.anchor, currentPage?.persistentModelID]
+        guard let start = candidates.compactMap({ $0 }).first(where: { order.contains($0) }), let from = order.firstIndex(of: start) else { return false }
+
+        // The free end is the other end of the range. Pages picked one by one are no range: a new one begins at the anchor, as with a ⇧-click.
+        var end = from
+        let selected = order.indices.filter { selection.contains(order[$0]) }
+        if let first = selected.first, let last = selected.last, last - first == selected.count - 1 {
+            if from == first { end = last } else if from == last { end = first }
+        }
+        guard order.indices.contains(end + offset) else { return true }
+        selection.setAnchor(start)
+        selection.selectRange(to: order[end + offset], in: order)
+        show(pageNumber: listed[end + offset].pageNumber)
+        settleSelection(preferring: nil)
+        return true
+    }
+
     // MARK: - Current Page
 
     /// The page on screen. By identity: another window or another device can renumber the pages, and until navigation has caught up (`pagesDidChange`) the number belongs to a different page, which the viewer and the text editor would switch to.
@@ -397,14 +449,18 @@ final class NavigationState {
     /// The pages of `document`, the project that is open, that pass the filters and the search, in order. For the page lists and for Previous/Next alike.
     ///
     /// While a chapter's title is being typed, the page that opens the chapter is among them whatever the filters say: the field is in the header above that page. Otherwise Edit Chapter Title did nothing on a page that had just been marked reviewed with only the others showing.
-    func filteredPages(of document: Document) -> [Page] {
-        let pages = document.unwrappedPages
+    /// - Parameters:
+    ///   - sortedPages: `document.sortedPages`, from a caller that has them.
+    ///   - labels: `document.pageLabels()`, likewise.
+    func filteredPages(of document: Document, sortedPages: [Page]? = nil, labels: PageLabels? = nil) -> [Page] {
+        let pages = sortedPages ?? document.sortedPages
         let filtered = PageFilter.apply(
             to: pages,
+            isSorted: true,
             option: activeStatusFilter,
             chapters: chapterFilter,
             searchText: activeSearchText,
-            labels: document.pageLabels(),
+            labels: labels ?? document.pageLabels(of: pages),
             textSearch: textSearch
         )
         guard let chapterBeingTitled, filtered.count < pages.count,
@@ -413,11 +469,12 @@ final class NavigationState {
         return (filtered + [opening]).inPageOrder()
     }
 
-    /// What the page lists show of `document`: those pages, in their chapters. (A folded chapter is among them, with its pages; see `listedPageIDs`.)
-    func listedSections(of document: Document) -> [ChapterSection] {
+    /// What the page lists show of `document`: those pages, in their chapters. (A folded chapter is among them, with its pages; see `listedPageIDs`.) The parameters are those of `filteredPages`.
+    func listedSections(of document: Document, sortedPages: [Page]? = nil, labels: PageLabels? = nil) -> [ChapterSection] {
         // Read so that a list is updated when the page order changes.
         _ = pageOrderVersion
-        return ChapterSections.sections(for: document.sortedPages, showing: filteredPages(of: document))
+        let pages = sortedPages ?? document.sortedPages
+        return ChapterSections.sections(for: pages, showing: filteredPages(of: document, sortedPages: pages, labels: labels))
     }
 
     /// Page numbers that match the current filter, sorted
@@ -697,14 +754,14 @@ final class NavigationState {
     }
 
     private func announceFilterBoundary(direction: NavigationDirection) {
-        let message: String
+        AccessibilityNotification.Announcement(boundaryMessage(for: direction)).post()
+    }
+
+    private func boundaryMessage(for direction: NavigationDirection) -> String {
         switch direction {
-        case .next:
-            message = String(localized: "No more matching pages ahead")
-        case .previous:
-            message = String(localized: "No more matching pages behind")
+        case .next: String(localized: "No more matching pages ahead")
+        case .previous: String(localized: "No more matching pages behind")
         }
-        AccessibilityNotification.Announcement(message).post()
     }
 
     // MARK: - Direct Navigation
@@ -777,6 +834,8 @@ final class NavigationState {
             }
         }
         updateCurrentPageNumber()
+        // The page stays the same, so nothing else says that the order is another one.
+        AccessibilityNotification.Announcement(isRandomized ? String(localized: "Shuffled") : String(localized: "Sequential")).post()
     }
 
     // MARK: - Page State
@@ -796,18 +855,47 @@ final class NavigationState {
     }
 
     /// Marks `pages` reviewed — or, when every one of them already is, not reviewed. For several pages at once it can be undone; the single page's toggle (⌘D, pressed once per page all through a review) stays out of the undo history.
+    ///
+    /// Marking the page on screen reviewed then goes to the next page, if the user wants that (`NavigationSettings.advancesAfterReview`). It is `nextPage()`, so the page order and the filters decide which page that is, and at the end it stays where it is. Taking the mark off, marking several pages, and marking in Select mode, where pages are being chosen and not read, stay on the page.
+    ///
+    /// VoiceOver is told which of the two it was: ⌘D is pressed in the text, away from everything that shows the mark, and pressing it again to be sure would undo it. Not when that goes to the next page. Then the name of that page is announced (`ReviewView`), which says as much, and one announcement cuts the other off.
     func toggleReviewed(_ pages: [Page]) {
         guard !pages.isEmpty else { return }
         // Decided before the pages are looked up again: what the button said, also when another device has marked a page meanwhile.
-        setFlag(.reviewed, to: !pages.allSatisfy(\.isDone), for: pages, registersUndo: pages.count > 1)
+        let marksReviewed = !pages.allSatisfy(\.isDone)
+        let advances = navigationSettings.advancesAfterReview && marksReviewed && !selection.isSelecting
+            && pages.count == 1 && pages.first === currentPage
+        let marked = setFlag(.reviewed, to: marksReviewed, for: pages, registersUndo: pages.count > 1)
+        guard !marked.isEmpty else {
+            // The page is gone. That is no reason to stay on it.
+            if advances { nextPage() }
+            return
+        }
+        var spoken = [marked.count == 1
+            ? (marksReviewed
+                ? String(localized: "Reviewed", comment: "Accessibility value for reviewed page")
+                : String(localized: "Not reviewed", comment: "Accessibility value for unreviewed page"))
+            : String(localized: marksReviewed ? PageFilterOption.done.label : PageFilterOption.notDone.label)]
+        if advances {
+            // After the mark: a "Not Reviewed" filter and shuffled order both look for pages without it.
+            if hasNext {
+                nextPage()
+                return
+            }
+            // `nextPage` would only say this, over the mark.
+            if isFilteredNavigationActive { spoken.append(boundaryMessage(for: .next)) }
+        }
+        AccessibilityNotification.Announcement(spoken.formatted(.list(type: .and, width: .narrow))).post()
     }
 
     /// Turns the pictures of `pages` by `degrees` clockwise (`Page.rotateDisplay`, which takes the capture rectangles along) and registers the opposite turn with `undoManager`, as one action, so ⌘Z/⇧⌘Z turn them back and forth. Undo finds the pages by identity at fire time and leaves out those deleted since.
     func rotatePages(_ pages: [Page], by degrees: Int) {
         guard !pages.isEmpty else { return }
-        rotate(pages, by: degrees, actionName: degrees % 360 == 90
+        let actionName = degrees % 360 == 90
             ? String(localized: "Rotate Clockwise")
-            : String(localized: "Rotate Counterclockwise"))
+            : String(localized: "Rotate Counterclockwise")
+        rotate(pages, by: degrees, actionName: actionName)
+        AccessibilityNotification.Announcement(actionName).post()
     }
 
     /// `actionName` is the command the user chose, kept through undo and redo — undoing a clockwise turn is "Redo Rotate Clockwise", not "Redo Rotate Counterclockwise".
@@ -851,15 +939,19 @@ final class NavigationState {
     }
 
     /// Turns one of a page's on/off states on or off for `pages` (the display adjustments, the review mark), as one action to undo. Undo puts back what each page had — the pages of a selection need not have agreed.
-    func setFlag(_ flag: PageFlag, to isOn: Bool, for pages: [Page], registersUndo: Bool = true) {
+    /// - Returns: the pages that have it now. Not one that another device has deleted.
+    @discardableResult
+    func setFlag(_ flag: PageFlag, to isOn: Bool, for pages: [Page], registersUndo: Bool = true) -> [Page] {
         let pages = lookUpAgain(pages)
         var previous: [PersistentIdentifier: Bool] = [:]
         for page in pages where flag.value(of: page) != isOn {
             previous[page.persistentModelID] = !isOn
             flag.set(isOn, on: page)
         }
-        guard !previous.isEmpty, registersUndo else { return }
-        registerFlagUndo(flag, restoring: previous, actionName: flag.actionName(turningOn: isOn))
+        if !previous.isEmpty, registersUndo {
+            registerFlagUndo(flag, restoring: previous, actionName: flag.actionName(turningOn: isOn))
+        }
+        return pages
     }
 
     private func registerFlagUndo(_ flag: PageFlag, restoring values: [PersistentIdentifier: Bool], actionName: String) {
@@ -890,7 +982,7 @@ final class NavigationState {
             return document.unwrappedPages.contains { $0.pageNumber == page.pageNumber + (offset < 0 ? -1 : 1) }
         }
         let sections = ChapterSections.sections(for: document.sortedPages)
-        return ChapterSections.applyingStep(of: pages.map(\.persistentModelID), by: offset, in: sections) != nil
+        return ChapterSections.canStep(pages.map(\.persistentModelID), by: offset, in: sections)
     }
 
     /// Moves each of `pages` one visual slot up or down, together and as one action to undo — a selection moves the way it does in any list (see `ChapterSections.applyingStep(of:by:in:)`).
@@ -905,12 +997,37 @@ final class NavigationState {
         case (true, false): String(localized: "Move Pages Up")
         case (false, false): String(localized: "Move Pages Down")
         }
+        let numberBefore = pages.count == 1 ? document.unwrappedPages.first { $0.persistentModelID == pages[0].persistentModelID }?.pageNumber : nil
         apply(arrangement, actionName: actionName)
         // A page moved into a folded chapter shouldn't vanish.
         let moved = Set(pages.map(\.persistentModelID))
         for landed in ChapterSections.sections(for: document.sortedPages) where landed.pages.contains(where: { moved.contains($0.persistentModelID) }) {
             collapsedChapters.remove(landed.id)
         }
+        // The project's own: one of `pages` can have been deleted elsewhere.
+        announceMove(of: document.unwrappedPages.filter { moved.contains($0.persistentModelID) }, by: offset, numberBefore: numberBefore)
+    }
+
+    /// Tells VoiceOver where a page has gone: the command is chosen in the text or in a menu, and the page moves in a list somewhere else. Said here and not by the command, because the move may have had to wait for an answer (`mayChangePages`). Undo says nothing.
+    ///
+    /// By its place in the project, which is what has changed. The number printed on it may be the same as before. Over a chapter's header a page keeps its place, too: then the chapter it is in now is said as well.
+    private func announceMove(of pages: [Page], by offset: Int, numberBefore: Int?) {
+        guard let first = pages.first else { return }
+        var message: String
+        if pages.count == 1 {
+            let label = first.displayLabel
+            if case .plain = label { message = label.full } else { message = label.importOrder }
+            if first.pageNumber == numberBefore, let document = selectedDocument,
+               let section = ChapterSections.sections(for: document.sortedPages).first(where: { $0.pages.contains { $0 === first } }) {
+                let chapter = section.title ?? String(localized: "Before First Chapter", comment: "Chapter filter: the pages in front of the project's first chapter")
+                message = [message, chapter].formatted(.list(type: .and, width: .narrow))
+            }
+        } else {
+            message = offset < 0
+                ? String(localized: "\(pages.count) pages moved up", comment: "VoiceOver announcement after Move Pages Up; the count is two or more")
+                : String(localized: "\(pages.count) pages moved down", comment: "VoiceOver announcement after Move Pages Down; the count is two or more")
+        }
+        AccessibilityNotification.Announcement(message).post()
     }
 
     /// Applies a drag reorder from a `reorderContainer` (thumbnail sidebar / page grid): the dragged pages move into the chapter section `chapterID` (the reorder collection the drop landed in), in front of the page with `targetID` (nil = to that section's end).
@@ -1268,6 +1385,8 @@ final class NavigationState {
         let chaptersBefore = chapterOpenings()
 
         if orderChanged {
+            // Not when this is undone or done again, see there.
+            let pageNumbers = undoManager?.isUndoing == true || undoManager?.isRedoing == true ? nil : PageNumberKeeper(document)
             // Old page number -> new page number, for the cache
             var newNumbers: [Int: Int] = [:]
             for (index, page) in orderedPages.enumerated() {
@@ -1277,6 +1396,7 @@ final class NavigationState {
                 page.pageNumber = index + 1
             }
             TextExportCacheService.renumberEntries(newNumbers, in: document)
+            pageNumbers?.settle()
         }
 
         if marksChanged {
@@ -1323,7 +1443,7 @@ final class NavigationState {
         for page in doomed { pageTextWillBeSwapped?(page) }
         var record = PageArchiveService.record(of: doomed, in: document)
         let ids = record.pageIDs
-        removePages(doomed, from: document, modelContext: modelContext)
+        removePages(doomed, from: document, modelContext: modelContext, knownSizes: record.storageBytes)
         PageArchiveService.finish(&record, in: document)
 
         registerStructureChange(
@@ -1352,10 +1472,12 @@ final class NavigationState {
     /// Removes `doomed` (pages of `document`, in page order) from the project: hands on what must outlive them, renumbers the pages that stay, syncs the export cache, deletes the models, and refreshes navigation. When the page on screen is among them, navigation moves to the page that took its place (or the new last page).
     ///
     /// **The single owner of page deletion**, and one pass however many pages go: the cache is written once and the pages are renumbered once. (Deleting a selection page by page rewrote the whole cache and every later page's number for each of them.)
-    private func removePages(_ doomed: [Page], from document: Document, modelContext: ModelContext) {
+    /// - Parameter knownSizes: `Page.storageBytes` of the pages whose record was just taken (`PageStructureRecord.storageBytes`). Counting reads a page's image, which then stays in memory with the page: for many pages at once that is all their scans.
+    private func removePages(_ doomed: [Page], from document: Document, modelContext: ModelContext, knownSizes: [PersistentIdentifier: Int64] = [:]) {
         let doomedIDs = Set(doomed.map(\.persistentModelID))
         let ordered = document.sortedPages
         let chaptersBefore = chapterOpenings()
+        let pageNumbers = PageNumberKeeper(document)
         let survivors = ordered.filter { !doomedIDs.contains($0.persistentModelID) }
 
         // The page navigation points at, by identity. Navigation goes by number, and deleting an *earlier* page moves every later page up one: without this the viewer silently switched to the next page.
@@ -1403,7 +1525,7 @@ final class NavigationState {
         }
 
         // What the project's storage figure loses: these pages, a scan nothing else shows, and their cache entries. Counted here, from these pages alone — recounting the project reads every page's image.
-        var freedBytes = doomed.reduce(Int64(0)) { $0 + $1.storageBytes }
+        var freedBytes = doomed.reduce(Int64(0)) { $0 + (knownSizes[$1.persistentModelID] ?? $1.storageBytes) }
         freedBytes += orphanedScans.reduce(Int64(0)) { $0 + Int64($1.imageData?.count ?? 0) }
         let cacheBytesBefore = Int64(document.textExportCache?.count ?? 0)
         TextExportCacheService.removeEntries(pageNumbers: Set(doomed.map(\.pageNumber)), from: document)
@@ -1427,6 +1549,8 @@ final class NavigationState {
             modelContext.delete(page)
         }
         document.adjustStorageSize(by: -freedBytes)
+        // The pages beside the deleted ones are still the pages they were.
+        pageNumbers?.settle()
 
         // A chapter whose first page went is still the chapter the lists are filtered to.
         chapterFilterFollows(from: chaptersBefore)

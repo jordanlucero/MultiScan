@@ -116,6 +116,82 @@ struct PageListTests {
         #expect(!state.isChapterCollapsed(pages[5].persistentModelID))
     }
 
+    // MARK: The arrow keys
+
+    /// The pages `count` presses of an arrow key lead to.
+    private func steps(_ offset: Int, _ count: Int, _ state: NavigationState) -> [Int?] {
+        (0..<count).map { _ in
+            state.stepThroughList(by: offset)
+            return state.currentPageNumber
+        }
+    }
+
+    /// In the list's order whatever Previous and Next do, and no further than its ends.
+    @Test func theArrowKeysFollowTheListInShuffledOrderToo() {
+        let (state, document, _) = makeState()
+        #expect(steps(-1, 1, state) == [1])
+        #expect(steps(1, 8, state) == [2, 3, 4, 5, 6, 7, 8, 8])
+        #expect(steps(-1, 2, state) == [7, 6])
+
+        state.toggleRandomization()
+        #expect(steps(1, 3, state) == [7, 8, 8])
+        #expect(steps(-1, 8, state) == [7, 6, 5, 4, 3, 2, 1, 1])
+        // Each was a visit, as after a click: Previous goes back through them.
+        state.previousPage()
+        #expect(state.currentPageNumber == 2)
+        // With the sections a list hands over, which say what is listed.
+        state.stepThroughList(by: 1, in: state.listedSections(of: document))
+        #expect(state.currentPageNumber == 3)
+    }
+
+    @Test func theArrowKeysPassOverPagesThatAreNotListed() {
+        let (state, _, pages) = makeState()
+        // Also where Previous and Next don't keep to the filter.
+        state.navigationSettings.usesFilteredNavigation = false
+        state.activeSearchText = "apple"
+        #expect(steps(1, 4, state) == [3, 5, 7, 7])
+        #expect(steps(-1, 3, state) == [5, 3, 3])
+        state.clearFilters()
+
+        // "One" is folded, and stays that way.
+        state.setChapter(pages[2].persistentModelID, collapsed: true)
+        state.goToPage(pageNumber: 1)
+        #expect(steps(1, 3, state) == [2, 6, 7])
+        #expect(steps(-1, 3, state) == [6, 2, 1])
+        #expect(state.isChapterCollapsed(pages[2].persistentModelID))
+    }
+
+    /// The page on screen can be out of the list: folded away since, or no longer matching the filter.
+    @Test func theArrowKeysGoOnFromAPageThatIsNotListed() {
+        let (state, _, pages) = makeState()
+        state.goToPage(pageNumber: 4)
+        state.setChapter(pages[2].persistentModelID, collapsed: true)
+        #expect(steps(1, 1, state) == [6])
+        state.goToPage(pageNumber: 4)
+        #expect(steps(-1, 1, state) == [2])
+        state.setChapter(pages[2].persistentModelID, collapsed: false)
+
+        state.goToPage(pageNumber: 8)
+        state.activeSearchText = "apple"
+        // No match behind it.
+        #expect(steps(1, 1, state) == [8])
+        #expect(steps(-1, 1, state) == [7])
+
+        // Nothing listed at all.
+        state.activeSearchText = "no such text"
+        #expect(steps(1, 1, state) == [7] && steps(-1, 1, state) == [7])
+    }
+
+    /// Import Status is pinned above the first page.
+    @Test func downFromImportStatusLeadsToTheFirstPage() {
+        let (state, _, _) = makeState()
+        state.goToPage(pageNumber: 4)
+        state.showImportStatus()
+        #expect(steps(-1, 1, state) == [nil])
+        #expect(steps(1, 1, state) == [1])
+        #expect(!state.showsImportStatus)
+    }
+
     // MARK: VoiceOver
 
     /// A cell's own label replaces what the marks on it say, so its value has to say all of it.

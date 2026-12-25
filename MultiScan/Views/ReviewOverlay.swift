@@ -11,7 +11,10 @@
 //  - **`ReviewOverlayHost`** — puts an overlay's content over the picture, in the scroll view's own coordinates.
 //  - **`PictureDimming`**, **`View.placed(over:in:)`**, **`PictureAreaOutline`**, **`PictureAreaButton`**, **`SelectionHandles`** — what an overlay is drawn with: the dimming with the areas of interest left bright (and what has left the page's frame dimmed further), the line around an area — tinted lightly while it is the one in question — the capsule button in the middle of one, and the handles of a rectangle made by hand (`SelectionHandle` is their arithmetic).
 //  - **`pictureWarp`** and **`controls(in:)`** — two things an overlay may add: the picture itself shown turned in space while it is up (`PictureWarp`; the viewer turns it back when the overlay goes), and controls of its own at the viewer's edges. `PerspectiveControls.swift` is both, for any overlay that wants them.
-//  - **`ReviewStatus`** / **`ReviewStatusBar`** — the bar at the top of the review view. A page operation's progress and an overlay's prompt are the same bar.
+//  - **`ReviewStatus`** / **`ReviewStatusBar`** — the bar at the top of the review view. A page operation's progress and an overlay's prompt are the same bar. The bar itself tells VoiceOver nothing when it comes up or changes: whoever shows it does, with what the status has for that (`spoken`).
+//
+//  ## Without a pointer
+//  An overlay that is worked with the pointer needs another way in for everyone who has none: `ViewerPointerResponder` hears nothing from VoiceOver, Switch Control or a keyboard. What it offers on the page is there as accessibility elements and as buttons that can be tabbed to, the handles of a selection answer the arrow keys and say where their edge is, and what a click on bare page does is a second button in the status bar (`ReviewStatus.secondaryAction`). ⚠️ `position` and `placed(over:in:)` come after everything that is about the view itself: what follows them applies to a view as large as the viewer. (For VoiceOver, a selection's eight handles once lay on top of each other that way, each covering the whole page.)
 //
 //  ## Adding an overlay
 //  A class that is `@Observable` and conforms to `ReviewOverlay` (and to `ViewerPointerResponder`, if it wants the pointer), with a view for its content; `ReviewView.present(_:)` to start it. Nothing in the viewer or the scroll views knows which overlay is up.
@@ -113,6 +116,18 @@ final class ViewerViewport {
             y: pictureFrame.minY + normalized.minY * pictureFrame.height,
             width: normalized.width * pictureFrame.width,
             height: normalized.height * pictureFrame.height
+        )
+    }
+
+    /// The place on the picture that is in the middle of what is in view, normalized. The middle of the picture, as long as nothing is known.
+    ///
+    /// - Parameter covered: how much of it, from the top, the status bar lies over. Counted up to half of what is in view.
+    func visibleCenter(below covered: CGFloat = 0) -> CGPoint {
+        guard hasPicture, !visibleFrame.isEmpty else { return CGPoint(x: 0.5, y: 0.5) }
+        let middle = visibleFrame.midY + min(max(covered, 0), visibleFrame.height / 2) / 2
+        return CGPoint(
+            x: min(max((visibleFrame.midX - pictureFrame.minX) / pictureFrame.width, 0), 1),
+            y: min(max((middle - pictureFrame.minY) / pictureFrame.height, 0), 1)
         )
     }
 
@@ -328,8 +343,8 @@ struct PictureAreaButton: View {
 
     @Environment(\.overlayLayoutDirection) private var layoutDirection
 
-    /// Roughly what the capsule takes up, for deciding whether an area has room for it.
-    static let footprint = CGSize(width: 96, height: 44)
+    /// Roughly what the capsule takes up at the usual text sizes, for deciding whether an area has room for it. At the larger ones it takes up more (`PictureAreaButtonLayout`).
+    nonisolated static let footprint = CGSize(width: 96, height: 44)
 
     var body: some View {
         Button(action: action) {
@@ -349,14 +364,47 @@ struct PictureAreaButton: View {
         .fixedSize()
     }
 
-    /// Where the capsule goes for an area at `frame`: its middle, or just under it (over it, at the bottom of the viewer) when the area is too small to hold it.
-    static func center(for frame: CGRect, in visible: CGRect) -> CGPoint {
-        if frame.width >= footprint.width + 16, frame.height >= footprint.height + 16 {
-            return CGPoint(x: frame.midX, y: frame.midY)
+    /// Where the capsule goes for an area at `frame`: its middle, or just under it (over it, at the bottom of the viewer) when the area is too small to hold it. All of it stays in the visible part of the viewer for as long as some of the area is there.
+    nonisolated static func center(for frame: CGRect, in visible: CGRect, size: CGSize = footprint) -> CGPoint {
+        var center = CGPoint(x: frame.midX, y: frame.midY)
+        if frame.width < size.width + 16 || frame.height < size.height + 16 {
+            let below = frame.maxY + size.height / 2 + 8
+            center.y = below + size.height / 2 <= visible.maxY || visible.isEmpty ? below : frame.minY - size.height / 2 - 8
         }
-        let below = frame.maxY + footprint.height / 2 + 8
-        let y = below + footprint.height / 2 <= visible.maxY || visible.isEmpty ? below : frame.minY - footprint.height / 2 - 8
-        return CGPoint(x: frame.midX, y: y)
+        guard visible.intersects(frame) else { return center }
+        if visible.width >= size.width {
+            center.x = min(max(center.x, visible.minX + size.width / 2), visible.maxX - size.width / 2)
+        }
+        if visible.height >= size.height {
+            center.y = min(max(center.y, visible.minY + size.height / 2), visible.maxY - size.height / 2)
+        }
+        return center
+    }
+}
+
+extension View {
+    /// Places a `PictureAreaButton` for an area at `frame`, both in the viewer's coordinates.
+    func placedAsButton(for frame: CGRect, in visible: CGRect) -> some View {
+        PictureAreaButtonLayout(area: frame, visible: visible) { self }
+    }
+}
+
+/// A layout, because where the button goes depends on how large it is. At the largest text sizes it is more than twice its `footprint`, and in the middle of a rectangle just opened it covered the handles.
+private nonisolated struct PictureAreaButtonLayout: Layout {
+    let area: CGRect
+    let visible: CGRect
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for button in subviews {
+            let size = button.sizeThatFits(.unspecified)
+            let footprint = PictureAreaButton.footprint
+            let center = PictureAreaButton.center(for: area, in: visible, size: CGSize(width: max(size.width, footprint.width), height: max(size.height, footprint.height)))
+            button.place(at: CGPoint(x: bounds.minX + center.x, y: bounds.minY + center.y), anchor: .center, proposal: .unspecified)
+        }
     }
 }
 
@@ -399,6 +447,28 @@ nonisolated enum SelectionHandle: CaseIterable, Sendable {
     private var movesRight: Bool { self == .topRight || self == .right || self == .bottomRight }
     private var movesTop: Bool { self == .topLeft || self == .top || self == .topRight }
     private var movesBottom: Bool { self == .bottomLeft || self == .bottom || self == .bottomRight }
+
+    /// Where the edges it holds are on the page, for VoiceOver, which reads this after every adjustment: "20% from the left, 35% from the top". One that stays as it was has reached the page's edge, or the smallest size.
+    func accessibilityValue(for rect: CGRect) -> String {
+        func percent(_ value: CGFloat) -> String { Double(value).formatted(.percent.precision(.fractionLength(0))) }
+        let across = movesLeft ? rect.minX : movesRight ? rect.maxX : nil
+        let down = movesTop ? rect.minY : movesBottom ? rect.maxY : nil
+        return [
+            across.map { String(localized: "\(percent($0)) from the left", comment: "VoiceOver, on a handle of a selection on the page: where the edge it moves is. The placeholder is a percentage of the page’s width") },
+            down.map { String(localized: "\(percent($0)) from the top", comment: "VoiceOver, on a handle of a selection on the page: where the edge it moves is. The placeholder is a percentage of the page’s height") }
+        ].compactMap(\.self).formatted(.list(type: .and, width: .narrow))
+    }
+
+    /// How far, as a fraction of the picture, an arrow key takes the edges this handle holds: in the arrow's own direction. `nil` for an arrow that is nothing to it, such as up and down on the left handle.
+    func shift(for key: KeyEquivalent, by step: CGFloat) -> CGSize? {
+        switch key {
+        case .leftArrow where movesLeft || movesRight: CGSize(width: -step, height: 0)
+        case .rightArrow where movesLeft || movesRight: CGSize(width: step, height: 0)
+        case .upArrow where movesTop || movesBottom: CGSize(width: 0, height: -step)
+        case .downArrow where movesTop || movesBottom: CGSize(width: 0, height: step)
+        default: nil
+        }
+    }
 
     /// `rect` with the edges this handle holds put where a normalized drag has taken them from `start` (`rect` itself, if not given: a single step), kept inside the picture and no smaller than `minimumSize`. The other edges stay where they are in `rect` — another finger may be dragging them.
     func resized(_ rect: CGRect, from start: CGRect? = nil, dx: CGFloat, dy: CGFloat, minimumSize: CGFloat = SelectionHandle.minimumSize) -> CGRect {
@@ -510,12 +580,21 @@ private struct SelectionHandleView: View {
             .onChange(of: isDragging) { _, isDragging in
                 if !isDragging { dragStart = nil }
             }
-            .position(handle.position(in: viewport.frame(of: rect)))
+            // The keyboard, as on the rulers (`RulerSlider`).
+            .focusable(interactions: .activate)
+            .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow]) { press in
+                guard let shift = handle.shift(for: press.key, by: press.modifiers.contains(.shift) ? 0.05 : 0.005) else { return .ignored }
+                onResize { handle.resized($0, dx: shift.width, dy: shift.height) }
+                return .handled
+            }
             .accessibilityElement()
             .accessibilityLabel(handle.accessibilityLabel)
+            .accessibilityValue(handle.accessibilityValue(for: rect))
             .accessibilityAdjustableAction { direction in
                 nudge(direction == .increment ? 1 : -1)
             }
+            // Last: from here on the view is as large as the viewer.
+            .position(handle.position(in: viewport.frame(of: rect)))
     }
 
     private var resizeGesture: some Gesture {
@@ -554,13 +633,30 @@ struct ReviewStatus: Equatable {
     /// A spinner: something is being worked on.
     var showsActivity = false
     var action: Action?
+    /// A second button, in front of the first: something to do, where the first one ends it.
+    var secondaryAction: Action?
+    /// What VoiceOver is told instead of the title and the second line, where those are about the pointer. Empty for nothing, where it moves to what has changed anyway.
+    var announcement: String?
 
-    /// The bar's one button.
+    /// A button of the bar's.
     struct Action: Equatable {
         var title: String
         var hint: String?
         /// The button ends what the bar is about. It answers Escape, too.
         var isCancellation = false
+        /// What the button does, where that isn't the business of whoever shows the bar (`ReviewStatusBar.onAction`).
+        var perform: (() -> Void)?
+
+        /// By what is seen of it.
+        static func == (a: Action, b: Action) -> Bool {
+            a.title == b.title && a.hint == b.hint && a.isCancellation == b.isCancellation
+        }
+    }
+
+    /// What to announce when this comes up or takes the place of another status. `nil`: nothing.
+    var spoken: String? {
+        let spoken = announcement ?? [title, detail].compactMap(\.self).formatted(.list(type: .and, width: .narrow))
+        return spoken.isEmpty ? nil : spoken
     }
 
     /// The button an overlay offers to leave it.
@@ -573,32 +669,66 @@ struct ReviewStatusBar: View {
     let status: ReviewStatus
     var onAction: () -> Void = {}
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
+
+    /// The buttons under the text, where beside it they would leave it no room: at the largest text sizes, and two of them on an iPhone.
+    private var isStacked: Bool {
+        #if os(iOS)
+        if status.secondaryAction != nil, horizontalSizeClass == .compact { return true }
+        #endif
+        return dynamicTypeSize.isAccessibilitySize
+    }
+
     var body: some View {
-        HStack(spacing: 10) {
-            if status.showsActivity {
-                ProgressView().controlSize(.small)
-            }
-            VStack(alignment: .leading, spacing: 1) {
-                Text(status.title)
-                if let detail = status.detail {
-                    Text(detail)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
+        let layout = isStacked ? AnyLayout(VStackLayout(spacing: 10)) : AnyLayout(HStackLayout(spacing: 10))
+        layout {
+            HStack(spacing: 10) {
+                if status.showsActivity {
+                    ProgressView().controlSize(.small)
                 }
+                VStack(alignment: .leading, spacing: 1) {
+                    // In full: beside the spinner, and under the page's edge, a long one was cut off.
+                    Text(status.title)
+                        .fixedSize(horizontal: false, vertical: isStacked)
+                    if let detail = status.detail {
+                        Text(detail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                }
+                .accessibilityElement(children: .combine)
             }
-            .accessibilityElement(children: .combine)
-            if let action = status.action {
-                Button(action.title, action: onAction)
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .keyboardShortcut(action.isCancellation ? .cancelAction : nil)
-                    .accessibilityHint(action.hint ?? "")
+            if status.action != nil || status.secondaryAction != nil {
+                // At the largest text sizes two buttons beside each other broke their titles in the middle of words.
+                let buttons = dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 10)) : AnyLayout(HStackLayout(spacing: 10))
+                buttons {
+                    if let action = status.secondaryAction { button(for: action) }
+                    if let action = status.action { button(for: action) }
+                }
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .glassEffect()
+        // A capsule as tall as two rows would cut into the corners of what is in it.
+        .glassEffect(.regular, in: isStacked ? AnyShape(.rect(cornerRadius: 24)) : AnyShape(.capsule))
         .padding(.horizontal, 12)
+    }
+
+    private func button(for action: ReviewStatus.Action) -> some View {
+        Button(action.title, action: action.perform ?? onAction)
+            .buttonStyle(.bordered)
+            #if os(macOS)
+            .controlSize(.small)
+            #else
+            // A size up from small, for a finger: under the button is the page, where a tap that misses it does something else. The bar stays as high as it was.
+            .controlSize(.regular)
+            .padding(.vertical, -3)
+            #endif
+            .keyboardShortcut(action.isCancellation ? .cancelAction : nil)
+            .accessibilityHint(action.hint ?? "")
     }
 }

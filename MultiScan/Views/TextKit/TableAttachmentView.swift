@@ -95,6 +95,18 @@ private extension TextTableModel {
     }
 }
 
+extension TextTableModel {
+    /// The whole table as VoiceOver says it where it can't go into the cells (`PageTextView.setSpokenName(of:)`). A row is a line, with commas between its cells so that they don't run into each other.
+    var spokenText: String {
+        ([summary] + rows.map { $0.filter { !$0.isEmpty }.joined(separator: ", ") }).joined(separator: "\n")
+    }
+}
+
+/// How strong the lines of a table are in the color of its text. The width is the same with Increase Contrast, because the layout is measured with it.
+private func tableLineOpacity(increasesContrast: Bool) -> CGFloat {
+    increasesContrast ? 0.6 : 0.25
+}
+
 #if os(macOS)
 
 // MARK: - macOS
@@ -406,8 +418,14 @@ private final class TableGridView: NSView {
 
     override var isFlipped: Bool { true }
 
+    /// Increase Contrast was turned on or off, which changes the appearance.
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
-        color.withAlphaComponent(0.25).setFill()
+        color.withAlphaComponent(tableLineOpacity(increasesContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)).setFill()
         for line in lines { line.fill(using: .sourceOver) }
     }
 }
@@ -555,13 +573,16 @@ private final class TableGridView: UIView {
         self.color = color
         super.init(frame: .zero)
         isOpaque = false
+        registerForTraitChanges([UITraitAccessibilityContrast.self]) { (view: TableGridView, _: UITraitCollection) in
+            view.setNeedsDisplay()
+        }
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     override func draw(_ rect: CGRect) {
-        color.withAlphaComponent(0.25).setFill()
+        color.withAlphaComponent(tableLineOpacity(increasesContrast: traitCollection.accessibilityContrast == .high)).setFill()
         for line in lines { UIRectFillUsingBlendMode(line, .normal) }
     }
 }

@@ -17,10 +17,13 @@
 //  `export(_:options:)` is nonisolated and runs on its caller: the export panel calls it on the main actor, `ProjectStore` on its model actor, so neither hands a `@Model` object across actors.
 //
 //  ## Attachments in the output
-//  - Capture references → a real image attachment (JPEG bytes, bounds scaled to ≤ 400 pt wide) when `includeCaptures`; otherwise an `[Illustration]` note. Drafts additionally get an inline `[Draft — rescan page N]` marker and a list at the end when `includeDraftReminders`.
+//  - Capture references → a real image attachment (JPEG bytes, bounds scaled to ≤ 400 pt wide) when `includeCaptures`; otherwise an `[Illustration]` note. Drafts additionally get an inline `[Draft — rescan page N]` marker and a list at the end when `includeDraftReminders`. The image is in the preview and the RTFD; the RTF and the plain text, which can't hold one, have the note in its place (`RichText.notingPictures(in:)`).
 //  - Table references → native `NSTextTable` paragraphs on macOS (`TextTableRendering`), tab-separated text on iOS/iPadOS, which has no text tables. In the plain text a table is tab-separated on every system (`RichText.plainText(of:)`).
 //
 //  A table has to start a paragraph. Pages that flow into each other are joined with a space, and with that in front of it the first cell became the end of the previous page's last sentence and was missing from the table; beside a table the pages are therefore joined with a line break.
+//
+//  ## Headings
+//  They look like headings by their font, and are marked with their level as well while the text is put together: the project's name, the chapters, the title of the list at the end (`heading(_:styledAs:level:)`) and the headings in the pages (`ExportedHeadings.markPageHeadings`). From the marks `ExportedHeadings` (RichTextSupport.swift) makes real headings in the RTF and the RTFD. The preview and the plain text have nothing of them.
 //
 
 import SwiftUI
@@ -32,7 +35,9 @@ import UniformTypeIdentifiers
 ///
 /// `NSAttributedString` is not Sendable, but the instance here is built fresh inside the export task and never mutated afterward — immutable NSAttributedStrings are safe to read from any thread once ownership is transferred.
 nonisolated struct TextExportResult: @unchecked Sendable {
+    /// For the preview: with the pictures.
     let attributedText: NSAttributedString
+    /// Without them, like `plainText`: each has a note where a picture was.
     let rtfData: Data?
     /// Flattened RTFD with embedded capture images; nil when the output has no images.
     let rtfdData: Data?
@@ -150,7 +155,7 @@ nonisolated enum TextExporter {
                 all.text.append(NSAttributedString(string: all.text.string.hasSuffix("\n") ? "\n" : "\n\n", attributes: [.font: baseFont]))
             }
             if options.includeChapterHeadings, !input.name.isEmpty {
-                all.text.append(NSAttributedString(string: input.name + "\n", attributes: [.font: PageTextStyle.headingFont(level: 1, base: baseFont)]))
+                all.text.append(heading(input.name, styledAs: 1, level: 1))
             }
             all.text.append(built.text)
             // A reminder names a page; in a text of several projects it has to say whose.
@@ -245,7 +250,7 @@ nonisolated enum TextExporter {
         }
     }
 
-    /// One page's text ready to leave the app (share, copy): capture references become real images, tables become native tables (macOS) or tab text. Main actor — reads the page's captures.
+    /// One page's text ready to leave the app (share, copy): capture references become real images, tables become native tables (macOS) or tab text, headings are marked as such (`ExportedHeadings`). Main actor — reads the page's captures.
     ///
     /// The page may have been on screen for a while, so it is looked up again first: another device can have deleted it or its illustrations, or captured one again, and what the objects here remember of them can't be read any more. Of a page that is gone, only `liveText` is left.
     @MainActor
@@ -255,7 +260,9 @@ nonisolated enum TextExporter {
         let text = liveText ?? (exists ? page.attributedText : NSAttributedString())
         let captures = exists ? captures(of: page) : []
         var hasImages = false
-        return resolveAttachments(in: text, captures: captures, options: options, baseFont: PageTextStyle.storageFont, hasImages: &hasImages)
+        let resolved = NSMutableAttributedString(attributedString: resolveAttachments(in: text, captures: captures, options: options, baseFont: PageTextStyle.storageFont, hasImages: &hasImages))
+        ExportedHeadings.markPageHeadings(in: resolved, bodySize: PageTextStyle.storageFontSize)
+        return resolved
     }
 
     // MARK: - Combining (off the main actor)
@@ -276,12 +283,15 @@ nonisolated enum TextExporter {
     /// Encodes a finished text for sharing. `nil` when the task has been cancelled: this is the longest step, and nobody is waiting for it then.
     private static func result(from built: Built, pageCount: Int, documentName: String) -> TextExportResult? {
         guard !Task.isCancelled else { return nil }
-        let attributedText = NSAttributedString(attributedString: built.text)
+        let marked = NSAttributedString(attributedString: built.text)
+        let withoutPictures = built.hasImages ? RichText.notingPictures(in: marked) : marked
+        // The preview is a text one can copy from, and the marks are for the files only.
+        built.text.removeAttribute(ExportedHeadings.levelAttribute, range: NSRange(location: 0, length: built.text.length))
         return TextExportResult(
-            attributedText: attributedText,
-            rtfData: RichTextArchiver.rtfData(from: attributedText),
-            rtfdData: built.hasImages ? RichTextArchiver.rtfdData(from: attributedText) : nil,
-            plainText: RichText.plainText(of: attributedText),
+            attributedText: NSAttributedString(attributedString: built.text),
+            rtfData: ExportedHeadings.rtfData(from: withoutPictures),
+            rtfdData: built.hasImages ? ExportedHeadings.rtfdData(from: marked) : nil,
+            plainText: RichText.plainText(of: withoutPictures),
             draftReminders: built.draftReminders,
             documentName: documentName,
             pageCount: pageCount
@@ -334,7 +344,7 @@ nonisolated enum TextExporter {
                 if combined.length > 0, !combined.string.hasSuffix("\n") {
                     combined.append(NSAttributedString(string: options.createVisualSeparation ? "\n" : "\n\n", attributes: separatorAttributes))
                 }
-                combined.append(NSAttributedString(string: heading + "\n", attributes: [.font: PageTextStyle.headingFont(level: 2, base: baseFont)]))
+                combined.append(Self.heading(heading, styledAs: 2, level: 2))
             }
 
             combined.append(pageText)
@@ -349,18 +359,28 @@ nonisolated enum TextExporter {
         // The "revisit these pages" list.
         if options.includeDraftReminders, !draftReminders.isEmpty {
             combined.append(NSAttributedString(string: "\n\n", attributes: separatorAttributes))
-            combined.append(NSAttributedString(
-                string: String(localized: "Illustrations to rescan", comment: "Heading of the draft-capture reminder list at the end of an export") + "\n",
-                attributes: [.font: PageTextStyle.headingFont(level: 3, base: baseFont)]
-            ))
+            // As a part of the project, like a chapter, though it is set smaller.
+            combined.append(heading(String(localized: "Illustrations to rescan", comment: "Heading of the draft-capture reminder list at the end of an export"), styledAs: 3, level: 2))
             for reminder in draftReminders {
                 combined.append(NSAttributedString(string: "• " + reminder + "\n", attributes: separatorAttributes))
             }
         }
 
+        ExportedHeadings.markPageHeadings(in: combined, bodySize: baseFont.pointSize)
         built.draftReminders = draftReminders
         built.hasImages = hasImages
         return built
+    }
+
+    /// A heading of the export's own, on a paragraph to itself.
+    /// - Parameters:
+    ///   - style: how large it is set (`PageTextStyle.headingFont`).
+    ///   - level: what it is in the file (`ExportedHeadings`).
+    private static func heading(_ title: String, styledAs style: Int, level: Int) -> NSAttributedString {
+        NSAttributedString(string: title + "\n", attributes: [
+            .font: PageTextStyle.headingFont(level: style, base: PageTextStyle.storageFont),
+            ExportedHeadings.levelAttribute: level
+        ])
     }
 
     /// Swaps MultiScan's reference attachments for export-friendly content: real images (or notes) for captures; for tables, native ones on the Mac and tab-separated text on iOS.
@@ -390,11 +410,11 @@ nonisolated enum TextExporter {
                 if keepingReferences { return }
                 let capture = capturesByID[id]
                 let piece = NSMutableAttributedString()
-                if options.includeCaptures, let data = capture?.imageData, let image = imageAttachment(from: data) {
+                if options.includeCaptures, let data = capture?.imageData, let image = imageAttachment(from: data, named: capture?.reminder ?? "") {
                     piece.append(InlineAttachments.attributedString(for: image, font: baseFont))
                     hasImages = true
                 } else {
-                    piece.append(NSAttributedString(string: String(localized: "[Illustration]", comment: "Placeholder written into exported text where an artwork capture sits"), attributes: noteAttributes))
+                    piece.append(NSAttributedString(string: RichText.illustrationNote, attributes: noteAttributes))
                 }
                 if options.includeDraftReminders, capture?.isDraft == true {
                     piece.append(NSAttributedString(string: " " + String(localized: "[Draft — rescan this illustration]", comment: "Inline marker next to a draft capture in exported text"), attributes: noteAttributes))
@@ -417,13 +437,16 @@ nonisolated enum TextExporter {
     }
 
     /// A real image attachment for export, re-encoded as JPEG (RTFD readers universally handle JPEG; HEIC support varies) and sized to ≤ 400 pt wide.
-    static func imageAttachment(from data: Data, maxWidth: CGFloat = 400) -> NSTextAttachment? {
+    /// - Parameter name: what the picture's file is called, which is all another app can say about it: "Illustration on page 12". Empty: "Illustration".
+    static func imageAttachment(from data: Data, named name: String = "", maxWidth: CGFloat = 400) -> NSTextAttachment? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let cgImage = PlatformImage.thumbnail(from: source, maxPixelSize: 1600),
               let jpeg = PlatformImage.encode(cgImage, as: .jpeg, quality: 0.85) else { return nil }
         let attachment = NSTextAttachment(data: jpeg, ofType: UTType.jpeg.identifier)
         let wrapper = FileWrapper(regularFileWithContents: jpeg)
-        wrapper.preferredFilename = "illustration-\(UUID().uuidString.prefix(8)).jpg"
+        let baseName = name.isEmpty ? String(localized: "Illustration", comment: "Accessibility label for an inline capture") : RichText.fileBaseName(for: name)
+        // The end makes it unique in the whole file: two pictures can be from one page, or from the same page of two projects.
+        wrapper.preferredFilename = "\(baseName) \(UUID().uuidString.prefix(8)).jpg"
         attachment.fileWrapper = wrapper
         let aspect = CGFloat(cgImage.height) / CGFloat(max(cgImage.width, 1))
         let width = min(maxWidth, CGFloat(cgImage.width))

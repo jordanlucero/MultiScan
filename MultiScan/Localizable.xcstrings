@@ -277,6 +277,28 @@
         }
       }
     },
+    "%@ from the left" : {
+      "comment" : "VoiceOver, on a handle of a selection on the page: where the edge it moves is. The placeholder is a percentage of the page’s width",
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "%@ desde la izquierda"
+          }
+        }
+      }
+    },
+    "%@ from the top" : {
+      "comment" : "VoiceOver, on a handle of a selection on the page: where the edge it moves is. The placeholder is a percentage of the page’s height",
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "%@ desde arriba"
+          }
+        }
+      }
+    },
     "%@ isn’t responding. Choose a model for this import:" : {
       "comment" : "Asked when the model chosen for an import doesn't answer at all (its server isn't running)",
       "localizations" : {
@@ -284,6 +306,23 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "%@ no responde. Elija un modelo para esta importación:"
+          }
+        }
+      }
+    },
+    "%@ of %@" : {
+      "comment" : "How many of a project's pages have a printed number, e.g. 280 of 300",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$@ of %2$@"
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "%1$@ de %2$@"
           }
         }
       }
@@ -346,6 +385,23 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Escaneo con dos páginas enfrentadas: %@."
+          }
+        }
+      }
+    },
+    "%@ wide, %@ high" : {
+      "comment" : "VoiceOver, on the selection rectangle while capturing artwork: its size. The placeholders are percentages of the page’s width and height",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$@ wide, %2$@ high"
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "%1$@ de ancho, %2$@ de alto"
           }
         }
       }
@@ -880,6 +936,28 @@
         }
       }
     },
+    "%lld pages moved down" : {
+      "comment" : "VoiceOver announcement after Move Pages Down; the count is two or more",
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Se bajaron %lld páginas"
+          }
+        }
+      }
+    },
+    "%lld pages moved up" : {
+      "comment" : "VoiceOver announcement after Move Pages Up; the count is two or more",
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Se subieron %lld páginas"
+          }
+        }
+      }
+    },
     "%lld pages not reviewed" : {
       "comment" : "Chapter header badge",
       "localizations" : {
@@ -1141,6 +1219,47 @@
                 "stringUnit" : {
                   "state" : "machine_translated",
                   "value" : "%lld fotos no se pudieron cargar. Si están en iCloud, compruebe su conexión a internet y agréguelas de nuevo."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld pictures found" : {
+      "comment" : "VoiceOver announcement while capturing artwork: how many pictures were found on the page",
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld picture found"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld pictures found"
+                }
+              }
+            }
+          }
+        },
+        "es-419" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "machine_translated",
+                  "value" : "Se encontró %lld ilustración"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "machine_translated",
+                  "value" : "Se encontraron %lld ilustraciones"
                 }
               }
             }
@@ -1624,6 +1743,16 @@
         }
       }
     },
+    "Add to Selection" : {
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Agregar a la selección"
+          }
+        }
+      }
+    },
     "Add visual separation" : {
       "localizations" : {
         "es-419" : {
@@ -1998,6 +2127,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "¿Está seguro de que desea eliminar el proyecto? Esta acción no se puede deshacer."
+          }
+        }
+      }
+    },
+    "Area selected" : {
+      "comment" : "VoiceOver announcement while capturing artwork: a selection rectangle has appeared on the page",
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Área seleccionada"
           }
         }
       }
@@ -2463,6 +2603,17 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Contenido"
+          }
+        }
+      }
+    },
+    "Copied" : {
+      "comment" : "VoiceOver announcement after the page's text was copied",
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Copiado"
           }
         }
       }
@@ -3001,6 +3152,16 @@
         }
       }
     },
+    "Deselect" : {
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Deseleccionar"
+          }
+        }
+      }
+    },
     "Deselect All" : {
       "localizations" : {
         "es-419" : {
@@ -3027,6 +3188,16 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Deseleccionar todos los proyectos"
+          }
+        }
+      }
+    },
+    "Detect page numbers" : {
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Detectar números de página"
           }
         }
       }
@@ -3286,12 +3457,33 @@
         }
       }
     },
+    "Enter a page number, such as 41, xii, or A-3." : {
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Introduzca un número de página, como 41, xii o A-3."
+          }
+        }
+      }
+    },
     "Enter emoji" : {
       "localizations" : {
         "es-419" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Introduzca emoji"
+          }
+        }
+      }
+    },
+    "Enter the number printed on page %@ of the import. Numbers found on other pages don’t change." : {
+      "comment" : "Message of the Printed Page Number alert in a project whose page numbers were detected; the placeholder is the page's place in the import",
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Introduzca el número impreso en la página %@ de la importación. Los números detectados en otras páginas no cambian."
           }
         }
       }
@@ -3363,6 +3555,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Exportar texto del proyecto…"
+          }
+        }
+      }
+    },
+    "Export ready" : {
+      "comment" : "VoiceOver announcement in the export panel when the text to share is ready after a wait",
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Exportación lista"
           }
         }
       }
@@ -3710,6 +3913,16 @@
         }
       }
     },
+    "Go to next page after marking as reviewed" : {
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Ir a la página siguiente después de marcar como revisada"
+          }
+        }
+      }
+    },
     "Go to previous page" : {
       "localizations" : {
         "es-419" : {
@@ -4030,6 +4243,17 @@
         }
       }
     },
+    "Import canceled" : {
+      "comment" : "VoiceOver announcement after Cancel on a project that was waiting to be imported",
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Importación cancelada"
+          }
+        }
+      }
+    },
     "Import Failed" : {
       "localizations" : {
         "es-419" : {
@@ -4146,6 +4370,17 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Importando páginas"
+          }
+        }
+      }
+    },
+    "Importing, %@" : {
+      "comment" : "VoiceOver value of a project card while the project is being imported; the placeholder is the share of pages read, e.g. 45%",
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Importando, %@"
           }
         }
       }
@@ -4354,6 +4589,17 @@
         }
       }
     },
+    "Line breaks removed." : {
+      "comment" : "VoiceOver announcement after Remove Line Breaks",
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Se eliminaron los saltos de línea."
+          }
+        }
+      }
+    },
     "Line Guide" : {
       "localizations" : {
         "es-419" : {
@@ -4454,6 +4700,26 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Buscando texto…"
+          }
+        }
+      }
+    },
+    "Make Text Larger" : {
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Agrandar texto"
+          }
+        }
+      }
+    },
+    "Make Text Smaller" : {
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Reducir texto"
           }
         }
       }
@@ -4559,6 +4825,24 @@
         }
       }
     },
+    "Menu.search" : {
+      "comment" : "Edit menu command, right below Find…: puts the insertion point in the search field",
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Search"
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Ir al campo de búsqueda"
+          }
+        }
+      }
+    },
     "Model" : {
       "comment" : "App Intents type name for a model that reads pages",
       "localizations" : {
@@ -4596,6 +4880,17 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Hay más páginas coincidentes de las que se muestran aquí. Abra un proyecto para buscar en todas sus páginas o busque algo más específico."
+          }
+        }
+      }
+    },
+    "more than %lld pages" : {
+      "comment" : "VoiceOver, after a search on Home: more pages match than are listed; the number is always large. Can follow a count of projects, as in “2 projects and more than 200 pages”",
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "más de %lld páginas"
           }
         }
       }
@@ -4687,6 +4982,16 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "MultiScan puede optimizar las imágenes de los proyectos para ahorrar espacio de almacenamiento."
+          }
+        }
+      }
+    },
+    "MultiScan can use the page numbers printed on scanned pages, including Roman numerals." : {
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan puede usar los números impresos en las páginas escaneadas, incluidos los números romanos."
           }
         }
       }
@@ -4975,6 +5280,17 @@
         }
       }
     },
+    "No artwork found. You can select an area instead." : {
+      "comment" : "VoiceOver announcement while capturing artwork: nothing on the page was recognized as a picture. “Select Area” is the button for it",
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "No se encontraron ilustraciones. Puede seleccionar un área en su lugar."
+          }
+        }
+      }
+    },
     "No filter active" : {
       "localizations" : {
         "es-419" : {
@@ -5015,8 +5331,19 @@
         }
       }
     },
+    "No line breaks to remove." : {
+      "comment" : "VoiceOver announcement after Remove Line Breaks, when nothing was changed",
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "No hay saltos de línea que eliminar."
+          }
+        }
+      }
+    },
     "No Matches" : {
-      "comment" : "Chapter filter panel: the search lists no chapter",
+      "comment" : "Shown in place of a list when a search or a filter leaves nothing of it: no chapter in the chapter filter panel, no page in the page lists",
       "localizations" : {
         "es-419" : {
           "stringUnit" : {
@@ -5048,6 +5375,27 @@
         }
       }
     },
+    "No more pages" : {
+      "comment" : "VoiceOver announcement: Go to next page or Go to previous page was chosen in the text editor on the last or first page",
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "No hay más páginas"
+          }
+        }
+      }
+    },
+    "No page numbers were found in this project." : {
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "No se encontraron números de página en este proyecto."
+          }
+        }
+      }
+    },
     "No Projects" : {
       "localizations" : {
         "es-419" : {
@@ -5064,6 +5412,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "No se seleccionó ningún proyecto."
+          }
+        }
+      }
+    },
+    "No results" : {
+      "comment" : "VoiceOver, after a search on Home that found nothing",
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "No hay resultados"
           }
         }
       }
@@ -5188,6 +5547,17 @@
         }
       }
     },
+    "Nothing was removed." : {
+      "comment" : "VoiceOver announcement after a Smart Cleanup suggestion was chosen that didn’t fit the text any more",
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "No se eliminó nada."
+          }
+        }
+      }
+    },
     "Number" : {
       "localizations" : {
         "es-419" : {
@@ -5204,6 +5574,16 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Volver a numerar estas páginas"
+          }
+        }
+      }
+    },
+    "Numbered pages" : {
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Páginas numeradas"
           }
         }
       }
@@ -5625,6 +6005,17 @@
         }
       }
     },
+    "Page text cleaned up." : {
+      "comment" : "VoiceOver announcement when a Smart Cleanup suggestion has been applied to one page",
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Se limpió el texto de la página."
+          }
+        }
+      }
+    },
     "Page text editor" : {
       "localizations" : {
         "es-419" : {
@@ -5641,6 +6032,17 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Se volvió a reconocer el texto de la página."
+          }
+        }
+      }
+    },
+    "Page text recognized." : {
+      "comment" : "VoiceOver announcement when a page that had no text yet has been read",
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Se reconoció el texto de la página."
           }
         }
       }
@@ -5802,6 +6204,16 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Se volvieron a unir las páginas."
+          }
+        }
+      }
+    },
+    "Pages without a visible number are numbered from the pages around them when the count adds up." : {
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Las páginas sin número visible se numeran a partir de las páginas contiguas cuando la cuenta coincide."
           }
         }
       }
@@ -6021,23 +6433,6 @@
         }
       }
     },
-    "Processing Import Page %@ of %@…" : {
-      "comment" : "Import status: a page without a printed number, by its place in the project, and the number of pages in the project",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "Processing Import Page %1$@ of %2$@…"
-          }
-        },
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "machine_translated",
-            "value" : "Procesando página importada %1$@ de %2$@…"
-          }
-        }
-      }
-    },
     "Processing is %@ done." : {
       "comment" : "VoiceOver announcement when OCR progress passes the halfway point",
       "localizations" : {
@@ -6049,25 +6444,8 @@
         }
       }
     },
-    "Processing Page %@ (import page %@ of %@)…" : {
-      "comment" : "Import status, in a project that uses the page numbers printed on the pages: the printed number of the page being read, its place in the project, and the number of pages in the project",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "Processing Page %1$@ (import page %2$@ of %3$@)…"
-          }
-        },
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "machine_translated",
-            "value" : "Procesando página %1$@ (página importada %2$@ de %3$@)…"
-          }
-        }
-      }
-    },
     "Processing Page %@ of %@…" : {
-      "comment" : "Import status: the page being read and the number of pages in the project",
+      "comment" : "Import status: the page being read and the number of pages in the import",
       "localizations" : {
         "en" : {
           "stringUnit" : {
@@ -6521,6 +6899,16 @@
         }
       }
     },
+    "Remove from Selection" : {
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Quitar de la selección"
+          }
+        }
+      }
+    },
     "Remove Header" : {
       "localizations" : {
         "es-419" : {
@@ -6577,6 +6965,17 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Eliminar rango"
+          }
+        }
+      }
+    },
+    "Remove range from project page %@" : {
+      "comment" : "VoiceOver label of the button that removes an additional numbering range; the placeholder is the number of the page the range starts on",
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Eliminar rango desde la página del proyecto %@"
           }
         }
       }
@@ -7084,6 +7483,17 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Seleccionar todos los proyectos"
+          }
+        }
+      }
+    },
+    "Select Area" : {
+      "comment" : "Button in the status bar while capturing artwork: puts a selection rectangle on the page, to be adjusted",
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Seleccionar área"
           }
         }
       }
@@ -7863,6 +8273,16 @@
         }
       }
     },
+    "Stops after the page being read now. Scans already separated stay separated." : {
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Se detiene después de la página que se está leyendo ahora. Los escaneos ya separados siguen separados."
+          }
+        }
+      }
+    },
     "Straighten" : {
       "comment" : "Perspective adjustment while capturing artwork: turns the picture",
       "localizations" : {
@@ -8127,22 +8547,13 @@
         }
       }
     },
-    "Text Editor, %@. Select to copy the page text." : {
+    "Text of %lld pages cleaned up." : {
+      "comment" : "VoiceOver announcement when a Smart Cleanup suggestion has been applied to several pages; the count is two or more",
       "localizations" : {
         "es-419" : {
           "stringUnit" : {
             "state" : "machine_translated",
-            "value" : "Editor de texto, %@. Seleccione para copiar el texto de la página."
-          }
-        }
-      }
-    },
-    "Text formatting: Bold, Italic, Underline, Strikethrough" : {
-      "localizations" : {
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Formato de texto: Negrita, Cursiva, Subrayado, Tachado"
+            "value" : "Se limpió el texto de %lld páginas."
           }
         }
       }
@@ -8153,6 +8564,17 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Se volvió a reconocer el texto de %lld páginas."
+          }
+        }
+      }
+    },
+    "Text of %lld pages recognized." : {
+      "comment" : "VoiceOver announcement when several pages have been read, some of them for the first time; the count is two or more",
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Se reconoció el texto de %lld páginas."
           }
         }
       }
@@ -9050,6 +9472,17 @@
         }
       }
     },
+    "Use the Up Arrow and Down Arrow keys to go to another page" : {
+      "comment" : "VoiceOver hint of the page list while it has the keyboard focus",
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Use las teclas de flecha arriba y flecha abajo para ir a otra página"
+          }
+        }
+      }
+    },
     "Using %@" : {
       "comment" : "Import status: the OCR engine or model reading the pages",
       "localizations" : {
@@ -9098,6 +9531,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Cuando un filtro está activo, los botones de página anterior y siguiente omitirán las páginas que no coincidan con el filtro."
+          }
+        }
+      }
+    },
+    "When you mark the current page as reviewed, MultiScan will show the next page in sequential or shuffled order." : {
+      "localizations" : {
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Cuando marques la página actual como revisada, MultiScan mostrará la página siguiente en orden secuencial o aleatorio."
           }
         }
       }

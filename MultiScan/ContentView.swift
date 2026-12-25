@@ -15,8 +15,8 @@ struct ContentView: View {
     /// Whether this is the window the user is in, on the Mac and among the windows on an iPad. (SwiftUI's documentation says it is always `true` away from the Mac. It isn't: it follows UIKit's `activeAppearance`. Side by side in full screen both windows have it.) It says nothing about the background: that is `scenePhase`.
     @Environment(\.appearsActive) private var appearsActive
     @State private var selectedDocument: Document?
-    /// Every project in the store. Only watched: when one goes away without this window being asked first — deleted on another device with iCloud sync on — the window must not go on showing it (see `releaseDeletedProject`).
-    @Query private var documents: [Document]
+    /// Every project in the store. Only watched: when one goes away without this window being asked first — deleted on another device with iCloud sync on — the window must not go on showing it (see `releaseDeletedProject`). ⚠️ Not a `@Query`: that drew the open project again with every save (ProjectLibrary.swift).
+    @ProjectsInStore private var projectLibrary
     /// This window, to the router (`AppRouter.window(_:isShowing:)`).
     @State private var windowID = UUID()
     /// This window's search on Home. Kept here so that it is still there after a project was opened from its results.
@@ -55,6 +55,7 @@ struct ContentView: View {
             }
         }
         .background { WindowRaiser(window: windowID, title: shownDocument?.name) }
+        .background { CloudChangeFollower() }
         .environment(\.routerWindow, windowID)
         // Which window a request goes to. Before the requests themselves are looked at, and they are looked at again then: one may have been waiting for this window, or for any window to leave the background.
         .onChange(of: appearsActive && scenePhase == .active, initial: true) { _, isInFront in
@@ -74,7 +75,7 @@ struct ContentView: View {
         .onChange(of: router.wantsHome, initial: true) {
             handleHomeRequest()
         }
-        .onChange(of: documents.map(\.persistentModelID)) {
+        .onChange(of: projectLibrary.projects.map(\.persistentModelID)) {
             releaseDeletedProject()
         }
         .onChange(of: router.closingProjects) { _, closing in

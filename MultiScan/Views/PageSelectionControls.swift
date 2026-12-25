@@ -44,6 +44,15 @@ struct PageCellActions: ViewModifier {
         }
     }
 
+    /// Whether the two say the same of the same page: then a cell needn't be drawn again.
+    func isSame(as other: PageCellActions) -> Bool {
+        #if os(macOS)
+        guard selectionStep == other.selectionStep else { return false }
+        #endif
+        return page === other.page && navigationState === other.navigationState && movesSelection == other.movesSelection
+            && canMoveUp == other.canMoveUp && canMoveDown == other.canMoveDown
+    }
+
     private func move(by offset: Int) {
         let selected = navigationState.selectedPages
         let isAmongSelected = selected.count > 1 && selected.contains { $0 === page }
@@ -55,7 +64,6 @@ struct PageCellActions: ViewModifier {
 struct PageListActions {
     private let navigationState: NavigationState
     private let selectedIDs: Set<PersistentIdentifier>
-    private let currentPageNumber: Int?
     private let isLocked: Bool
     private let firstPageID: PersistentIdentifier?
     private let lastPageID: PersistentIdentifier?
@@ -66,7 +74,6 @@ struct PageListActions {
     init(navigationState: NavigationState, sortedPages: [Page]) {
         self.navigationState = navigationState
         selectedIDs = navigationState.selection.ids
-        currentPageNumber = navigationState.currentPageNumber
         isLocked = navigationState.isStructureLocked
         firstPageID = sortedPages.first?.persistentModelID
         lastPageID = sortedPages.last?.persistentModelID
@@ -75,7 +82,8 @@ struct PageListActions {
         canMoveSelectionDown = selected.count > 1 && navigationState.canMovePages(selected, by: 1)
     }
 
-    func actions(for page: Page) -> PageCellActions {
+    /// - Parameter isOnScreen: whether it is the page the viewer shows. From the cell, which follows that by itself: read here, it would have the list made again with every page turned.
+    func actions(for page: Page, isOnScreen: Bool) -> PageCellActions {
         let id = page.persistentModelID
         let isSelected = selectedIDs.contains(id)
         let movesSelection = isSelected && selectedIDs.count > 1
@@ -84,7 +92,7 @@ struct PageListActions {
         #if os(macOS)
         return PageCellActions(
             page: page, navigationState: navigationState, movesSelection: movesSelection, canMoveUp: canMoveUp, canMoveDown: canMoveDown,
-            selectionStep: PageSelectionStep(isSelected: isSelected, isOnScreen: page.pageNumber == currentPageNumber)
+            selectionStep: PageSelectionStep(isSelected: isSelected, isOnScreen: isOnScreen)
         )
         #else
         return PageCellActions(page: page, navigationState: navigationState, movesSelection: movesSelection, canMoveUp: canMoveUp, canMoveDown: canMoveDown)

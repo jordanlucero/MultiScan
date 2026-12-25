@@ -105,8 +105,8 @@ struct PageNumberingTests {
         #expect(plan.ranges.contains { $0.startPageID == nil && $0.style == .roman })
         #expect(plan.ranges.contains { $0.startPageID == bodyStart && $0.style == .arabic && $0.startValue == 1 })
         // Round trip through storage.
-        #expect(PrintedNumberingPlan.decode(plan.encoded(), pages: []) == plan)
-        #expect(PrintedNumberingPlan.decode(Data("nope".utf8), pages: []) == nil)
+        #expect(PrintedNumberingPlan.decode(plan.encoded(), pages: [Page]()) == plan)
+        #expect(PrintedNumberingPlan.decode(Data("nope".utf8), pages: [Page]()) == nil)
         #expect(PrintedNumberingPlan.storedVersion(of: document.printedNumberingData) == PrintedNumberingPlan.currentVersion)
     }
 
@@ -233,7 +233,7 @@ struct PageNumberingTests {
 
         // It survives being stored and read back…
         let stored = try #require(document.printedNumbering)
-        #expect(PrintedNumberingPlan.decode(stored.encoded(), pages: []) == stored)
+        #expect(PrintedNumberingPlan.decode(stored.encoded(), pages: [Page]()) == stored)
 
         // …and moves with the page: after moving it down one, the page that took its place is numbered.
         state.movePage(plate, by: 1)

@@ -6,12 +6,25 @@ import Foundation
 /// Single source of truth for word/character counting across editor, cache, and export.
 /// Inline attachments (U+FFFC placeholders) never count as words or characters.
 nonisolated enum TextStatistics {
+    // Both make the string a native one first. What a text view hands over is an `NSString` in disguise, and going through that character by character takes three times as long.
+
     static func wordCount(of text: String) -> Int {
-        text.split(whereSeparator: { $0.isWhitespace || $0 == "\u{FFFC}" }).count
+        var text = text
+        text.makeContiguousUTF8()
+        var count = 0
+        var isInWord = false
+        for character in text {
+            let separates = character.isWhitespace || character == "\u{FFFC}"
+            if !separates, !isInWord { count += 1 }
+            isInWord = !separates
+        }
+        return count
     }
 
     static func characterCount(of text: String) -> Int {
-        text.strippingAttachmentCharacters().count
+        var text = text
+        text.makeContiguousUTF8()
+        return text.strippingAttachmentCharacters().count
     }
 }
 

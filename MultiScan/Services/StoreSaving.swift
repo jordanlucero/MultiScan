@@ -89,6 +89,7 @@ extension ModelContext {
             return true
         } catch {
             StoreSaveStatus.shared.record(error)
+            ProjectLibrary.saveFailed(on: self)
             return false
         }
     }

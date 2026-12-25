@@ -91,7 +91,7 @@ nonisolated final class Page {
     var ocrEngine: String?
 
     /// Non-nil when this page begins a chapter / section / part. The value is the heading shown in the thumbnail sidebar, the page grid, the Digest, and exports.
-    /// Set by hand (page context menu ▸ Mark Chapter Start). Reordering treats chapters as containers, so the mark can move to another page — see `ChapterSections`.
+    /// Set by hand (page context menu ▸ Mark Chapter Start), or by an import whose files were in subfolders (`ProjectImportPipeline`). Reordering treats chapters as containers, so the mark can move to another page — see `ChapterSections`.
     ///
     /// **Encrypted in CloudKit**: a heading is words from the page (see `plainText`).
     @Attribute(.allowsCloudEncryption)
@@ -404,15 +404,17 @@ nonisolated final class Document {
 
     /// The project's pages for a caller that only needs their small columns — page number, review mark, dates, identity, file name, split position, chapter title, recognition state, printed number — and none of what makes a page row heavy.
     ///
-    /// ⚠️ **Walking `pages` loads every page's whole row**, and a row holds the page's thumbnail and both plain transcripts inline (only the scan and the rich text are external files). Measured on a 3,000-page library: about 150 MB to read one integer per page. Home's cards, the launch-time integrity pass, the uuid backfill, and the Spotlight fingerprints all did exactly that, for every project.
+    /// ⚠️ **Walking `pages` loads every page's whole row**, and a row holds the page's thumbnail and both plain transcripts inline (only the scan and the rich text are external files).
     ///
-    /// So the pages are fetched first with only those columns (`propertiesToFetch`), and the relationship is read while they are held: SwiftData hands back the page objects it already has instead of loading them again (the same walk then costs about 6 MB). The result is the relationship's own array — same pages, same observation, same pending changes as `unwrappedPages`. Reading any other property of one of these pages loads that page's row, which is the point: the card that shows one thumbnail loads one. If the fetch can't run (no context yet, a store that refuses it) this is simply `unwrappedPages`.
+    /// So the pages are fetched first with only those columns (`propertiesToFetch`), and the relationship is read while they are held: SwiftData hands back the page objects it already has instead of loading them again, page by page. The result is the relationship's own array — same pages, same observation, same pending changes as `unwrappedPages`. Reading any other property of one of these pages loads that page's row. If the fetch can't run (no context yet, a store that refuses it) this is simply `unwrappedPages`.
+    ///
+    /// ⚠️ **It isn't as light as it is meant to be.** On macOS 27.4 `propertiesToFetch` doesn't reach the SQL: the whole rows are read from the file all the same, and only what the objects keep is small. With 25 KB thumbnails that is 4 ms per hundred pages, so it is for doing something with one project's pages, not for finding out something about them in passing. Who only wants to know something asks for `PageRow`s, which are values, or for a count (`isAwaitingCloudData`, `ProjectFigures`).
     ///
     /// Without the pages another device has deleted. They stay in the relationship until the project is fetched again, and a card on Home that was drawn in the meantime ended the app (ModelLiveness.swift). A page the fetch didn't return isn't necessarily gone, since it can have changes that aren't saved yet, so the store is asked about each of those. There normally are none.
     func lightweightPages() -> [Page] {
         guard let modelContext else { return unwrappedPages }
         let id = persistentModelID
-        var descriptor = FetchDescriptor<Page>(predicate: #Predicate { $0.document?.persistentModelID == id })
+        var descriptor = FetchDescriptor<Page>(predicate: Page.isPage(ofProject: id))
         descriptor.propertiesToFetch = [\.pageNumber, \.isDone, \.lastModified, \.uuid, \.plainTextUpdatedAt, \.originalFileName, \.splitPosition, \.sectionTitle, \.recognitionStateRaw, \.printedNumber, \.printedNumberOriginRaw]
         guard let loaded = try? modelContext.fetch(descriptor) else { return unwrappedPages }
         return withExtendedLifetime(loaded) {
@@ -453,9 +455,16 @@ nonisolated final class Document {
     /// Every page's on-screen name, resolved once: what the sidebar, the page grid, the text panel header, the page menus, and export all show. See `PageDisplayLabel`.
     /// - Parameter sortedPages: the project's pages in order, from a caller that has them.
     func pageLabels(of sortedPages: [Page]? = nil) -> PageLabels {
-        let total = labeledPageCount
-        guard hasPrintedNumbering else { return PageLabels(total: total, isNumbered: false, printed: [:]) }
-        let pages = sortedPages ?? self.sortedPages
+        guard hasPrintedNumbering else { return PageLabels(total: labeledPageCount, isNumbered: false, printed: [:]) }
+        return pageLabels(ofPagesInOrder: sortedPages ?? self.sortedPages, total: labeledPageCount)
+    }
+
+    /// The same from the rows of the store (`PageRow`), for a caller that has no use for the pages themselves: search results, the Spotlight index. As the pages were saved.
+    func pageLabels(of rows: [PageRow]) -> PageLabels {
+        pageLabels(ofPagesInOrder: rows.inPageOrder(), total: max(totalPages, rows.count))
+    }
+
+    private func pageLabels(ofPagesInOrder pages: [some NumberedPage], total: Int) -> PageLabels {
         if usesDetectedPageNumbers {
             return PageLabels(total: total, isNumbered: true, printed: PageNumbering.detectedLabels(of: pages))
         }
@@ -483,9 +492,25 @@ nonisolated final class Document {
 
     // MARK: - Computed Properties
 
-    /// Returns the most recently modified page (for thumbnail preview)
+    /// Returns the most recently modified page (for thumbnail preview). Asked of the store, which hands over that one page and looks at no other's thumbnail or text.
     var lastModifiedPage: Page? {
-        lightweightPages().max(by: { $0.lastModified < $1.lastModified })
+        guard let modelContext else { return unwrappedPages.max(by: { $0.lastModified < $1.lastModified }) }
+        // The number only decides between pages with the same date, so that the answer doesn't change from one time to the next.
+        var newest = FetchDescriptor<Page>(
+            predicate: Page.isPage(ofProject: persistentModelID),
+            sortBy: [SortDescriptor(\.lastModified, order: .reverse), SortDescriptor(\.pageNumber)]
+        )
+        newest.fetchLimit = 1
+        return (try? modelContext.fetch(newest))?.first
+    }
+
+    /// How many of the project's pages are marked as reviewed, counted by the store.
+    var reviewedPageCount: Int {
+        guard let modelContext else { return unwrappedPages.count(where: \.isDone) }
+        let id = persistentModelID
+        // Written like `Page.isPage(ofProject:)`.
+        let reviewed = FetchDescriptor<Page>(predicate: #Predicate { $0.document != nil && $0.document!.persistentModelID == id && $0.isDone })
+        return (try? modelContext.fetchCount(reviewed)) ?? 0
     }
 
     /// Returns the date of the most recent modification (project metadata or any page)
@@ -524,6 +549,26 @@ nonisolated final class Document {
     /// Moves the cached storage size by what was just added (positive) or removed (negative).
     func adjustStorageSize(by delta: Int64) {
         cachedStorageBytes = max(0, cachedStorageBytes + delta)
+    }
+}
+
+extension Document {
+    /// Has the views run again that show anything of this project. For what a fetch has brought: it changes the object and tells nobody (ProjectLibrary.swift). Nothing is changed by this, and nothing has to be saved.
+    ///
+    /// In this file because the registrar, which `@Model` makes, is private.
+    func tellViews() {
+        func tell<Value>(_ property: KeyPath<Document, Value>) {
+            _$observationRegistrar.withMutation(of: self, keyPath: property) {}
+        }
+        tell(\.name)
+        tell(\.emoji)
+        tell(\.totalPages)
+        tell(\.lastModified)
+        tell(\.cachedStorageBytes)
+        tell(\.printedNumberingData)
+        tell(\.usesDetectedPageNumbers)
+        tell(\.pages)
+        tell(\.sharedScans)
     }
 }
 

@@ -4,7 +4,7 @@
 //
 //  ⏸ ON HOLD — automatic chapter detection is switched off.
 //
-//  Chapters are marked by hand for now (page context menu ▸ Mark Chapter Start, Edit ▸ Mark Chapter Start, the review toolbar's Chapter tool — the title is then typed in the page list). Nothing runs after an import, there is no "Detect chapters" setting, and there is no "Detect Chapters" command.
+//  Chapters come from the folders an import's files were in (`ProjectImportPipeline`), or are marked by hand (page context menu ▸ Mark Chapter Start, Edit ▸ Mark Chapter Start, the review toolbar's Chapter tool — the title is then typed in the page list). Nothing looks for them in the text: nothing runs after an import, there is no "Detect chapters" setting, and there is no "Detect Chapters" command.
 //
 //  The feature is meant to come back built on the on-device foundation model (Foundation Models, the way `ProjectTitleSuggester` proposes project titles) rather than on the heuristics below. Until then the heuristic implementation is kept — commented out, with its tests (`ChapterDetectorTests`) — as the starting point: its signals (explicit "Chapter 7" lines, running-header runs from Smart Cleanup's analysis and the pages their titles open on, Vision titles) are the evidence a model-based detector would be prompted with.
 //

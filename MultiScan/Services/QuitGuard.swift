@@ -19,7 +19,10 @@ final class QuitGuard: NSObject, NSApplicationDelegate {
         // Nothing may be saved then, and the screen says why (`SchemaRecoveryView`).
         guard AppModelContainer.isStoreUsable, !AppModelContainer.isHostingTestsOrCanvas else { return .terminateNow }
         NotificationCenter.default.post(name: Self.saveEverything, object: nil)
-        guard !AppModelContainer.shared.mainContext.saveOrReport() else { return .terminateNow }
+        guard !AppModelContainer.shared.mainContext.saveOrReport() else {
+            ImportJournal.forgetPagesBeingRead()
+            return .terminateNow
+        }
 
         let alert = NSAlert()
         alert.alertStyle = .critical

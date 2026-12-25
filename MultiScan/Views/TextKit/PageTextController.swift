@@ -61,6 +61,16 @@ final class EditorUndoManager: UndoManager {
     #endif
 }
 
+/// Which controller an open project's text is edited with: the one of the page on screen, or none. An object, so that the review view can own it without being updated when it changes (`ReviewView.editing`).
+@Observable
+final class PageTextEditing {
+    var controller: PageTextController?
+
+    init(_ controller: PageTextController? = nil) {
+        self.controller = controller
+    }
+}
+
 @Observable
 final class PageTextController {
 
@@ -137,9 +147,26 @@ final class PageTextController {
     /// `true` while a programmatic edit is being made, which reports itself.
     @ObservationIgnored private var isApplyingEdit = false
 
-    /// Live statistics for the Statistics pane.
-    private(set) var wordCount: Int
-    private(set) var charCount: Int
+    /// Live statistics for the Statistics pane. Counted when they are asked for, and once for each state of the text: with the pane closed nobody asks, and counting a page of 30,000 characters at every key took more than half of what the key did.
+    var wordCount: Int { statistics.words }
+    var charCount: Int { statistics.characters }
+
+    /// Moves with every change of the text, for whoever has asked.
+    private var statisticsVersion = 0
+    @ObservationIgnored private var countedStatistics: (words: Int, characters: Int)?
+
+    private var statistics: (words: Int, characters: Int) {
+        _ = statisticsVersion
+        if let countedStatistics { return countedStatistics }
+        // Tables count with their words, illustrations with none.
+        let text = InlineAttachments.searchablePlainText(of: textView?.contentStorage ?? snapshot)
+        let counted = (TextStatistics.wordCount(of: text), TextStatistics.characterCount(of: text))
+        countedStatistics = counted
+        return counted
+    }
+
+    /// The page's text has been saved without the project's export cache, whose entry for it is behind now. See `savePage()`.
+    @ObservationIgnored private var leftCacheBehind = false
 
     private static let saveDebounceInterval: Duration = .seconds(1)
 
@@ -152,9 +179,6 @@ final class PageTextController {
         self.snapshot = display
         self.historyStart = InlineAttachments.copyingTables(in: display)
         self.saved = SavedState(modified: page.lastModified, data: page.richTextData, text: PageTextVersion(display))
-        let words = InlineAttachments.searchablePlainText(of: display)
-        self.wordCount = TextStatistics.wordCount(of: words)
-        self.charCount = TextStatistics.characterCount(of: words)
         registerCaptures(referencedIn: display)
         editorUndoManager.controller = self
     }
@@ -189,10 +213,10 @@ final class PageTextController {
     }
 
     private func updateStatistics() {
-        // Tables count with their words, illustrations with none.
-        let words = InlineAttachments.searchablePlainText(of: textView?.contentStorage ?? snapshot)
-        wordCount = TextStatistics.wordCount(of: words)
-        charCount = TextStatistics.characterCount(of: words)
+        // With nobody asking since the last change, nobody needs to be told.
+        guard countedStatistics != nil else { return }
+        countedStatistics = nil
+        statisticsVersion += 1
     }
 
     /// Notes that the page and the editor say the same now.
@@ -573,15 +597,29 @@ final class PageTextController {
         saveTask = Task { [weak self] in
             do {
                 try await Task.sleep(for: Self.saveDebounceInterval)
-                self?.saveNow()
+                self?.savePage()
             } catch {
                 // Task was cancelled, no action needed
             }
         }
     }
 
-    /// Persists changes to the page and export cache immediately (no-op when clean).
+    /// Persists changes to the page immediately, and brings the project's export cache up to date with what has been saved since it last was. No-op when there is nothing of either.
+    ///
+    /// For when the page is left, the app goes to the background or quits, and before anything that works on the text of the whole project.
     func saveNow() {
+        savePage()
+        guard leftCacheBehind else { return }
+        leftCacheBehind = false
+        guard AppModelContainer.isStoreUsable, page.existsInStore, let document = page.document else { return }
+        TextExportCacheService.catchUp(document)
+        page.modelContext?.saveOrReport()
+    }
+
+    /// Persists changes to the page alone, for each pause in typing.
+    ///
+    /// The export cache is left as it is. It holds the text of the whole project, so writing it for one page meant a new file of 3.5 MB for a book of 489 pages, every time someone stopped to think, and with sync on all of it went to iCloud. Its entry for this page goes on having the date of the text it was made from, by which everyone who reads the cache can tell that it is behind (`TextExportCacheService.broughtUpToDate`).
+    func savePage() {
         saveTask?.cancel()
         saveTask = nil
 
@@ -617,16 +655,7 @@ final class PageTextController {
         reconcileCaptures(with: current)
         rememberSavedState(current)
 
-        if let document = page.document {
-            // Read lastModified after the assignment above — the setter just bumped it, and that value is the cache entry's freshness fingerprint.
-            TextExportCacheService.updateEntry(
-                pageNumber: page.pageNumber,
-                attributedText: storageText,
-                encoded: page.richTextData,
-                pageLastModified: page.lastModified,
-                in: document
-            )
-        }
+        leftCacheBehind = true
         // Now, not at the next autosave: until it is in the store, a change from elsewhere to the same page can't be seen.
         page.modelContext?.saveOrReport()
     }
@@ -1037,7 +1066,7 @@ extension PageTextController {
     /// After an undo or redo: saves at once, so the text and the illustrations it refers to go to disk together — a reference without its illustration (or the reverse) is exactly what this exists to prevent. (The handler has just marked the text edited, so there is something to save; the save does the reconciling.)
     private func syncRemovedCaptures() {
         guard !removedCaptures.isEmpty || !editorCaptureIDs.isEmpty else { return }
-        saveNow()
+        savePage()
         page.modelContext?.saveOrReport()
     }
 

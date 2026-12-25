@@ -27,7 +27,7 @@ nonisolated enum ImportScratch {
         let size = (try? source.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
         guard size >= minimumSpillSize else { return try Data(contentsOf: source) }
 
-        let scratch = scratchURL()
+        let scratch = unusedURL()
         do {
             try FileManager.default.copyItem(at: source, to: scratch)
             defer { remove(scratch) }
@@ -41,7 +41,7 @@ nonisolated enum ImportScratch {
     /// `data`, moved out of the heap into a mapped, already-unlinked scratch file. Returns `data` itself when it is too small to be worth a file, or when that can't be done.
     static func spilled(_ data: Data) -> Data {
         guard data.count >= minimumSpillSize else { return data }
-        let scratch = scratchURL()
+        let scratch = unusedURL()
         do {
             try data.write(to: scratch)
             defer { try? FileManager.default.removeItem(at: scratch) }
@@ -79,7 +79,7 @@ nonisolated enum ImportScratch {
         }
     }
 
-    /// Clears out what imports of an earlier run left in the temporary folder, because the app ended in the middle of one: scratch files, dropped files, the files of a shortcut. They are full copies of someone's scans.
+    /// Clears out what imports of an earlier run left in the temporary folder, because the app ended in the middle of one: scratch files, the files of imports that were waiting (QueuedFiles.swift), dropped files, the files of a shortcut. They are full copies of someone's scans.
     ///
     /// **Call it at launch, before anything can be imported.** What there is to delete is settled in the call itself, and only the deleting happens later, so nothing an import of this run makes is ever among it.
     static func removeLeftovers() {
@@ -109,7 +109,8 @@ nonisolated enum ImportScratch {
 
     private static let scratchPrefix = "ImportScratch-"
 
-    private static func scratchURL() -> URL {
+    /// A place in the temporary folder for a copy, under a name `leftovers` recognizes.
+    static func unusedURL() -> URL {
         FileManager.default.temporaryDirectory
             .appending(path: scratchPrefix + UUID().uuidString, directoryHint: .notDirectory)
     }

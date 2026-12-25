@@ -30,10 +30,12 @@ These concern code anywhere in the app, so you may not have opened the file that
 - A stored property needs a default value and a relationship must be optional, or CloudKit refuses the model. Only add properties: other devices and older builds go on using the ones that exist. `SchemaVersioning.swift` says when the version goes up.
 - A new property that holds a page's words, as a `String` or inside `Data` (a layout, a picture of the page), is marked `.allowsCloudEncryption` from the start and never indexed. CloudKit can't encrypt a field later, and rejects an index on an encrypted one. `.externalStorage` doesn't make up for it: in iCloud, small values are ordinary readable fields.
 - Read a page's picture through `Page.imageSource`. A page made by Smart Separate has no `imageData` of its own and would show nothing.
-- To look at every page of every project, use `Document.lightweightPages()`. `unwrappedPages` also loads each page's thumbnail and transcripts. `lightweightPages()` runs a query on every call, so don't put it inside a sort's comparison.
+- To find out something about many pages (dates, numbers, how many), ask for `PageRow`s or a count, not for `Page` objects: those load each page's thumbnail and transcripts, and so does `Document.lightweightPages()` on macOS 27.4. It is for doing something with one project's pages, and runs a query on every call.
+- A project's pages are fetched with `Page.isPage(ofProject:)`. The obvious predicate, `$0.document?.persistentModelID == id`, reads every page in the library.
+- No `@Query` over `Document`. A view that reads one has every view of every project drawn again after every save. Use `@ProjectsInStore`; `ProjectLibrary.swift` says what a query does that has to be kept.
 - After an `await`, check that the page or project still exists before touching it. It may have been deleted meanwhile, and reading a deleted model crashes the app.
 - Code that reads a page's text from its picture calls `Page.markTextAsRead()` after writing it. Otherwise the page counts as edited by hand from then on.
-- Read page text out of the export cache with `loadFreshCache`. `loadCache` can return text that is out of date.
+- Read page text out of the export cache with `loadFreshCache`, or with `broughtUpToDate`, which also mends the entries of pages that are being typed on. `loadCache` can return text that is out of date.
 - Don't touch `layoutManager` on the text views. Reading it once switches the view to the old text engine for good.
 - Anything that reaches outside the process (Spotlight, the share inbox, the user's store) checks `AppModelContainer.isHostingTestsOrCanvas` first, because tests and Xcode previews run the real app. Anything that writes to the store from outside the views also checks `isStoreUsable`.
 

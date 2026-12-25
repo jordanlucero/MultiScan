@@ -379,12 +379,16 @@ nonisolated enum RichTextArchiver {
         result.removeAttribute(.foregroundColor, range: fullRange)
         result.removeAttribute(.backgroundColor, range: fullRange)
 
+        // A text has a handful of fonts and thousands of runs, and making a font is slow: most of the time it took to set a whole book for the Digest.
+        var known: [PlatformFont?: PlatformFont] = [:]
         result.enumerateAttribute(.font, in: fullRange) { value, range, _ in
-            let normalized = PageTextStyle.normalizedFont(
-                from: value as? PlatformFont,
+            let existing = value as? PlatformFont
+            let normalized = known[existing] ?? PageTextStyle.normalizedFont(
+                from: existing,
                 baseSizeOfExisting: baseSizeOfExisting,
                 to: baseFont
             )
+            known[existing] = normalized
             result.addAttribute(.font, value: normalized, range: range)
         }
 

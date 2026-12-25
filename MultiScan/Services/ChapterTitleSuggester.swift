@@ -102,6 +102,9 @@ nonisolated enum ChapterTitleSuggester {
         let placeholders = Set((1...(others.count + 1)).map { ChapterSections.defaultTitle(forChapterNumber: $0) })
         dossier.otherChapterTitles = Array(others.filter { !placeholders.contains($0) }.prefix(8))
 
+        // A page that is being typed on is saved without the cache, which would then count for nothing.
+        TextExportCacheService.catchUp(document)
+
         return Evidence(
             dossier: dossier,
             chapterPages: page.pageNumber...max(page.pageNumber, lastPageNumber),

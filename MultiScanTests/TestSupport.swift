@@ -159,7 +159,7 @@ extension ProjectImportPipeline {
     @discardableResult
     func createProject(named name: String, images: [(data: Data, fileName: String)], engine: EngineChoice, onPageProgress: ((Double) -> Void)? = nil) async throws -> UUID {
         let uuid = try await importQueuedProject(engine: engine, onPageProgress: onPageProgress) {
-            QueuedInput(name: name, images: images, allowsAutomaticTitle: false)
+            QueuedInput(name: name, images: images.map { ImportedScan(data: $0.data, fileName: $0.fileName) }, allowsAutomaticTitle: false)
         }
         return try #require(uuid)
     }
@@ -167,5 +167,17 @@ extension ProjectImportPipeline {
     func addPages(to document: Document, images: [(data: Data, fileName: String)], insertAfter: Int? = nil, engine: EngineChoice) async throws {
         let anchor = insertAfter.flatMap { number in document.unwrappedPages.first { $0.pageNumber == number } }
         try await addPages(to: document, insertion: anchor.map { PageInsertion(.after, $0) }, engine: engine) { images }
+    }
+
+    func addPages(
+        to document: Document,
+        insertion: PageInsertion? = nil,
+        evenIfIncomplete: Bool = false,
+        engine: EngineChoice,
+        input: @escaping @MainActor () async throws -> [(data: Data, fileName: String)]
+    ) async throws {
+        try await addPages(to: document, insertion: insertion, evenIfIncomplete: evenIfIncomplete, engine: engine) {
+            PreparedImport(images: try await input().map { ImportedScan(data: $0.data, fileName: $0.fileName) }, suggestedName: nil)
+        }
     }
 }

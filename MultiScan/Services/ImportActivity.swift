@@ -211,7 +211,9 @@ struct ModelQuestionKey {
 /// Local, not part of the synced model, on purpose: a project that reaches another device half-imported must not be picked up there as well.
 ///
 /// ## A page that ends the app
-/// The entry names the page being read. Still there at the next launch, and the page still unread, it means that the app ended on that page: because of the page (a picture that takes more memory than there is), or because someone quit just then. So the first time, the page only goes to the end of the line (`interruptedPageIDs`), and the others are read before it. The second time it is given up on (`pageToGiveUp`).
+/// The entry names the page being read. Still there at the next launch, and the page still unread, it means that the app ended on that page: because of the page (a picture that takes more memory than there is), or because of something else that happened just then (on the Mac not an ordinary quit: `forgetPagesBeingRead`). So the first time, the page only goes to the end of the line (`interruptedPageIDs`), and the others are read before it. The second time it is given up on (`pageToGiveUp`).
+///
+/// The pages that are being looked at ahead of their turn (`ProjectImportPipeline.readAhead`) are named as well, because it may have been one of them. They go to the end of the line with it. **A page there is read by itself**, with none beside it, so the second time there is no doubt which one it was.
 ///
 /// ## Imports that haven't started
 /// They have no project yet, or haven't touched it, and their files can't be reached again after the app quits. All that can be kept is what they were (`Waiting`), to tell the person at the next launch.
@@ -237,6 +239,8 @@ enum ImportJournal {
         var pagesAfterTakingOut: Int?
         /// `Page.uuid` of the page that is being read at this moment.
         var currentPageID: UUID?
+        /// `Page.uuid` of the pages that are being looked at ahead of their turn.
+        var aheadPageIDs: [UUID]?
         /// Pages the app has already ended on once: read last, and not a third time.
         var interruptedPageIDs: [UUID]?
 
@@ -313,8 +317,17 @@ enum ImportJournal {
     }
 
     /// Records which page is about to be read; `nil` when none is (its layout is read and its text has to wait, or it is held until the app is in front again).
-    static func setCurrentPage(_ pageID: UUID?, for uuid: UUID, in defaults: UserDefaults = .standard) {
-        update(uuid, in: defaults) { $0.currentPageID = pageID }
+    /// - Parameter ahead: the pages that are looked at meanwhile, ahead of their turn.
+    static func setCurrentPage(_ pageID: UUID?, ahead: [UUID] = [], for uuid: UUID, in defaults: UserDefaults = .standard) {
+        update(uuid, in: defaults) { entry in
+            entry.currentPageID = pageID
+            entry.aheadPageIDs = ahead.isEmpty ? nil : ahead
+        }
+    }
+
+    /// The app is quitting because someone wants it to, which says nothing about the pages it is reading at the moment. (Mac: iOS ends an app without a word.)
+    static func forgetPagesBeingRead(in defaults: UserDefaults = .standard) {
+        for uuid in load(from: defaults).keys { setCurrentPage(nil, for: uuid, in: defaults) }
     }
 
     /// Records that a page has been read, or couldn't be. Either way the import is getting somewhere, so the launches it took so far no longer count against it.
@@ -331,11 +344,16 @@ enum ImportJournal {
     /// - Parameter pending: the project's unread pages.
     /// - Returns: the page to give up on, when this was the second time.
     nonisolated static func pageToGiveUp(in entry: inout Entry, pending: [UUID]) -> UUID? {
+        let ahead = (entry.aheadPageIDs ?? []).filter { pending.contains($0) && $0 != entry.currentPageID }
+        entry.aheadPageIDs = nil
+        var interrupted = entry.interruptedPageIDs ?? []
+        // It may have been one of these. Never the second time: a page that is suspected is not looked at ahead.
+        interrupted += ahead.filter { !interrupted.contains($0) }
+        if !interrupted.isEmpty { entry.interruptedPageIDs = interrupted }
         guard let pageID = entry.currentPageID else { return nil }
         entry.currentPageID = nil
         // Read after all, or no longer in the project.
         guard pending.contains(pageID) else { return nil }
-        var interrupted = entry.interruptedPageIDs ?? []
         let isSecondTime = interrupted.contains(pageID)
         if isSecondTime {
             interrupted.removeAll { $0 == pageID }

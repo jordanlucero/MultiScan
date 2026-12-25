@@ -145,7 +145,7 @@ nonisolated enum PageNumberDetector {
     }
 
     private static func pages(ofProject id: PersistentIdentifier, in context: ModelContext) -> [Page]? {
-        var descriptor = FetchDescriptor<Page>(predicate: #Predicate { $0.document?.persistentModelID == id }, sortBy: [SortDescriptor(\.pageNumber)])
+        var descriptor = FetchDescriptor<Page>(predicate: Page.isPage(ofProject: id), sortBy: [SortDescriptor(\.pageNumber)])
         // Without the thumbnails, which are the heavy part of a page's row.
         descriptor.propertiesToFetch = [\.pageNumber, \.uuid, \.plainText, \.visionTranscript, \.printedNumber, \.printedNumberOriginRaw]
         return try? context.fetch(descriptor)
@@ -260,11 +260,13 @@ struct PageNumberKeeper {
     /// - Parameter rewritten: pages the change is about, which are read anew: the halves of a scan that was separated.
     func settle(except rewritten: [Page] = []) {
         let pages = document.sortedPages
+        // By identity and not looked for in the list each time: after a large import both are the whole project.
+        let rewritten = Set(rewritten.map(ObjectIdentifier.init))
         // A number that is stored can say something about the pages beside it, so they are looked at once more. Every round stores at least one.
         for _ in 0...pages.count {
             let labels = PageNumbering.detectedLabels(of: pages)
             var isSettled = true
-            for page in pages where page.isNumberWorkedOut && !rewritten.contains(where: { $0 === page }) {
+            for page in pages where page.isNumberWorkedOut && !rewritten.contains(ObjectIdentifier(page)) {
                 guard let uuid = page.uuid else { continue }
                 let label = labels[page.pageNumber]
                 if let name = names[uuid] {

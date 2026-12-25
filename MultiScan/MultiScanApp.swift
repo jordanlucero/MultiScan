@@ -42,7 +42,7 @@ extension FocusedValues {
     /// What the focused review view can do for a page: Smart Separate (page or project), rejoin, read the text again (Edit and File menus).
     @Entry var pageActions: PageActions?
 
-    /// Home's selection of projects and what the menu bar can do with it (select all, export, combine, delete). Set while Home is the window in front; `nil` in a project.
+    /// Home's selection of projects and what the menu bar can do with it (select all, export, read in Digest, combine, delete). Set while Home is the window in front; `nil` in a project.
     @Entry var homeSelection: HomeSelectionCommands?
 }
 

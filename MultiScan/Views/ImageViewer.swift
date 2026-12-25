@@ -142,7 +142,7 @@ struct ImageViewer: View {
                     // `zoomLevel` updates continuously while pinching. Reading it in a
                     // modifier keeps that dependency off this body, so a zoom gesture
                     // doesn't re-run the representable's update pass every frame.
-                    .modifier(PageImageAccessibility(controller: zoomController, page: navigationState.currentPage))
+                    .modifier(PageImageAccessibility(controller: zoomController, navigationState: navigationState))
                     // Where VoiceOver lands when a page is chosen in a rotor.
                     .modifier(PageRotorTarget(navigationState: navigationState))
                     // On the scroll view itself, inside `ignoresSafeArea`: the overlay is laid out in the scroll view's own coordinates, which is what the viewport reports in.
@@ -192,8 +192,9 @@ struct ImageViewer: View {
             )
             .padding()
         }
-        .onHover { hovering in
-            isHovering = hovering
+        // Only the binding, and not this view with the picture in it: while an accessibility client is running, SwiftUI goes on holding the closure it was given first (macOS 27.4), and the first page's picture stayed in memory for as long as the project was open. That is up to 190 MB.
+        .onHover { [isHovering = $isHovering] hovering in
+            isHovering.wrappedValue = hovering
         }
         .task(id: imageRequest) {
             await loadImage(for: imageRequest)
@@ -344,13 +345,13 @@ struct ImageZoomControls: View {
 /// The page's picture, named after the page: "Page image, Page 12". A modifier of its own because a page's name can depend on the numbers of all the others, and this — not the viewer — is what follows them.
 private struct PageImageAccessibility: ViewModifier {
     let controller: ImageZoomController
-    let page: Page?
+    let navigationState: NavigationState
 
     private var label: String {
         let image = String(localized: "Page image")
-        guard let page, page.isLive else { return image }
+        guard let page = navigationState.currentPage, page.isLive else { return image }
         // As in the page lists: during an import a page may not have its number yet.
-        let place = page.displayLabel
+        let place = navigationState.displayLabel(of: page)
         let name = ImportActivity.name(of: page, otherwise: place, in: page.document.flatMap { ProjectImportPipeline.shared.activity(for: $0) })?.short ?? place.importOrder
         return [image, name].formatted(.list(type: .and, width: .narrow))
     }

@@ -21,12 +21,18 @@
 //  ## Sync Strategy
 //  The cache must stay in sync with page data. Updates happen at these points:
 //  - **Document creation (after OCR)**: Build initial cache from pages in memory
-//  - **Page text save**: Update that page's entry in the cache
+//  - **Page text save**: When the page is left, or before something needs the project's text (`catchUp`). ⚠️ Not at each save. See "Entries that are behind"
 //  - **Page add**: Make room (`shiftEntries`), and add the entries when the pages have been read (`replaceEntries`, or `reconcile` when an import ends)
 //  - **Page delete**: Remove entries and renumber subsequent pages
 //  - **Page reorder**: Swap pageNumbers in affected entries
 //
 //  Entries know their page by its number. While two pages of a project have the same number (two devices each added one), no cache can say which is which, so none counts as fresh until the pages have been renumbered.
+//
+//  ## Entries that are behind
+//  While a page is being typed on, its text is saved after every pause and the cache isn't (`PageTextController.savePage`). **Nothing is held back in memory**: the old entry stays where it is, with the date of the text it was made from. The page has a new date, so the entry is known to be behind wherever it ends up. Pages can be moved, deleted and put in between in the meantime: that renumbers the entry along with its page, date and all.
+//  Two devices that edit different pages of one project leave a cache behind as well.
+//  - `broughtUpToDate` makes the few entries that are behind anew, in memory, for whoever reads the cache. Reading is no reason to write: the cache goes to iCloud whole, and the device that is being typed on writes it anyway.
+//  - `catchUp` does the same and stores it.
 //
 //  ## Changes from another device
 //  Every text save elsewhere writes this property, too, and a cache of more than about 100 KB is a file of its own. The object held here goes on naming the file it knew, and reading one that has been replaced or deleted isn't an error but an exception that ends the app. So nothing reads `Document.textExportCache` without having had the project looked up in the same turn: here `storedData(of:)` sees to it, elsewhere `Document.refetchWithPages()` does. A store in memory has no such files, so a test about this needs one on disk.
@@ -194,6 +200,52 @@ enum TextExportCacheService {
         buildInitialCache(for: document, from: pages)
     }
 
+    // MARK: - Catching Up
+
+    /// `cache` as it would be if it had been written now: the entries that are behind their pages are made from them again. In memory; see "Entries that are behind" at the top of the file.
+    ///
+    /// `nil` when more is wrong with it than that: pages without an entry or entries without a page, two pages with one number, or so many entries behind (`limit`) that reading them from the pages would hold up the caller. `nonisolated`, for the actor that owns `document`, which has been looked up in this turn (`Document.refetchWithPages()` or `loadCache`).
+    /// - Returns: the cache, and how many entries were made anew.
+    nonisolated static func broughtUpToDate(_ cache: TextExportCache, for document: Document, limit: Int = 40) -> (cache: TextExportCache, updated: Int)? {
+        let dates = fingerprints(of: document)
+        if isFresh(cache, against: dates) { return (cache, 0) }
+        guard !dates.isEmpty, cache.pages.count == dates.count, Set(cache.pages.map(\.pageNumber)) == Set(dates.keys) else { return nil }
+
+        let behind = cache.pages.indices.filter { !matches(cache.pages[$0], dates[cache.pages[$0].pageNumber]) }
+        guard behind.count <= limit else { return nil }
+        let pages = Dictionary(document.unwrappedPages.map { ($0.pageNumber, $0) }, uniquingKeysWith: { first, _ in first })
+        var result = cache
+        for index in behind {
+            // The page's stored text is read: only with the page looked up, and known to be there (ModelLiveness.swift).
+            guard let page = pages[cache.pages[index].pageNumber], page.existsInStore else { return nil }
+            page.refetch()
+            guard page.recognitionState != .pending else { return nil }
+            result.pages[index] = PageCacheEntry(from: page)
+        }
+        // Looking a page up can have brought another number along.
+        return isFresh(result, against: fingerprints(of: document)) ? (result, behind.count) : nil
+    }
+
+    /// Stores the cache with every entry up to date. Without a cache that can be read, one is made, which reads all of the pages (once for a project: from before the cache, or with one of an earlier version).
+    ///
+    /// Leaves a project alone that is being imported into: the import writes the cache when it ends.
+    static func catchUp(_ document: Document) {
+        guard !ProjectImportPipeline.shared.isImporting(document) else { return }
+        guard let cache = loadCache(from: document) else { return rebuildCache(for: document) }
+        // What is wrong with one that can't be brought up to date isn't a page that was typed on. Smart Cleanup puts it right when it needs to.
+        guard let current = broughtUpToDate(cache, for: document), current.updated > 0 else { return }
+        saveCache(current.cache, to: document)
+    }
+
+    /// Whether an entry was made from the page's text of that date.
+    private nonisolated static func matches(_ entry: PageCacheEntry, _ date: Date?) -> Bool {
+        guard let date else { return false }
+        // nil fingerprint = written before fingerprinting existed; unverifiable, so accept.
+        guard let entryDate = entry.pageLastModified else { return true }
+        // Dates round-trip through a binary plist at sub-millisecond precision.
+        return abs(entryDate.timeIntervalSince(date)) < 0.001
+    }
+
     // MARK: - Single Page Updates
 
     /// Updates a page's entry using an attributed string that's already in memory (so the page's external storage is never faulted in).
@@ -207,7 +259,7 @@ enum TextExportCacheService {
     ///     column; this doesn't fault in external storage).
     ///   - document: The document containing the cache
     ///
-    /// The whole cache is decoded and written again for the one entry. That takes about 10 ms for 1,000 full pages (2.5 MB) and 30 ms for 3,000 (measured alone, optimized, on an M5 Pro), a second after typing has stopped. Holding entries back to save it isn't worth the risk: everything that reads or renumbers the cache would have to write them first, or one page's text ends up under another's number.
+    /// The whole cache is decoded and written again for the one entry. For a change made once, like an illustration added to a page; typing leaves the cache behind (`catchUp`).
     static func updateEntry(pageNumber: Int, attributedText: NSAttributedString, encoded: Data? = nil, pageLastModified: Date?, in document: Document) {
         guard var cache = loadCache(from: document) else {
             // A project that is still being imported has no cache yet; the import builds it when the last page is read (`reconcile`). Rebuilding here would read every page for each edit made meanwhile.
@@ -474,11 +526,7 @@ enum TextExportCacheService {
         var numbers = Set<Int>()
         for entry in cache.pages {
             // Two entries with one number: the right count, and a page is missing.
-            guard numbers.insert(entry.pageNumber).inserted, let pageDate = fingerprints[entry.pageNumber] else { return false }
-            // nil fingerprint = written before fingerprinting existed; unverifiable, so accept.
-            guard let entryDate = entry.pageLastModified else { continue }
-            // Dates round-trip through a binary plist at sub-millisecond precision.
-            guard abs(entryDate.timeIntervalSince(pageDate)) < 0.001 else { return false }
+            guard numbers.insert(entry.pageNumber).inserted, matches(entry, fingerprints[entry.pageNumber]) else { return false }
         }
         return true
     }

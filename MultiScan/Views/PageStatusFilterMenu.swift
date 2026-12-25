@@ -28,7 +28,34 @@
 
 import SwiftUI
 
+/// The filter control, with what the chapter filter shows of the project.
+///
+/// Two views, because that takes a look through all of the project's pages: it is done here, when something about them or the filters has changed. The control itself runs far more often. It has a `@FocusState`, and SwiftUI updates whatever has one each time the window's list of focusable things changes, which every thumbnail that scrolls into view does.
 struct PageStatusFilterMenu: View {
+    /// The open project's status filter — `NavigationState.activeStatusFilter` at the call site, so every surface shows the same one.
+    @Binding var filterOption: PageFilterOption
+    let visiblePageCount: Int
+    let totalPageCount: Int
+    var style = PageStatusFilterControl.Style.toolbarItem
+    /// See `PageStatusFilterControl.showsStateLabel`.
+    var showsStateLabel: Bool?
+    /// The open project's navigation state, which holds the chapter filter. `nil` (previews of the control alone): the menu filters by status only.
+    var navigationState: NavigationState?
+
+    var body: some View {
+        PageStatusFilterControl(
+            filterOption: $filterOption,
+            chapters: navigationState?.chapterFilterSummary ?? ChapterFilterSummary(),
+            visiblePageCount: visiblePageCount,
+            totalPageCount: totalPageCount,
+            style: style,
+            showsStateLabel: showsStateLabel,
+            navigationState: navigationState
+        )
+    }
+}
+
+struct PageStatusFilterControl: View {
     enum Style {
         /// An item of a toolbar or bottom bar.
         case toolbarItem
@@ -38,6 +65,8 @@ struct PageStatusFilterMenu: View {
 
     /// The open project's status filter — `NavigationState.activeStatusFilter` at the call site, so every surface shows the same one.
     @Binding var filterOption: PageFilterOption
+    /// What the chapter filter shows of the project.
+    let chapters: ChapterFilterSummary
     let visiblePageCount: Int
     let totalPageCount: Int
     var style: Style = .toolbarItem
@@ -51,8 +80,6 @@ struct PageStatusFilterMenu: View {
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
 
     var body: some View {
-        // Worked out once per update: it walks the project's pages.
-        let chapters = navigationState?.chapterFilterSummary ?? ChapterFilterSummary()
         let isFilterActive = filterOption != .all || chapters.isNarrowing
         let description = filterDescription(chapters: chapters)
 
@@ -204,7 +231,7 @@ private struct FilterCapsule: View {
     /// The menu has keyboard focus.
     let isFocused: Bool
 
-    private typealias Metrics = PageStatusFilterMenu.SearchFieldMetrics
+    private typealias Metrics = PageStatusFilterControl.SearchFieldMetrics
 
     var body: some View {
         HStack(spacing: 4) {

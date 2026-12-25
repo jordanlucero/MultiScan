@@ -47,11 +47,19 @@ enum PageAction {
 }
 
 /// Who carries those out. One value instead of a growing list of callback parameters on every list, cell, and menu — and the same value reaches the menu bar through `FocusedValues.pageActions`.
-struct PageActions {
+struct PageActions: Equatable {
+    /// Whose actions these are. Two values are the same if they come from the same review view in the same state, whatever closure they carry: a view that is handed them again then needn't run again. `nil`, for actions made in passing, is never the same as anything.
+    var owner: ObjectIdentifier?
+    /// What else `perform` depends on that isn't kept in the review view's state: the layout it is in.
+    var isCompact = false
     /// Reading pages again, restoring their text or rejoining them is under way, and there is only one of these at a time: the items that start another wait for it.
     var isPerformingOperation = false
     /// Does nothing in previews, and in the menu bar while no project is in front.
     var perform: (PageAction) -> Void = { _ in }
+
+    static func == (a: Self, b: Self) -> Bool {
+        a.owner != nil && a.owner == b.owner && a.isCompact == b.isCompact && a.isPerformingOperation == b.isPerformingOperation
+    }
 }
 
 extension Page {

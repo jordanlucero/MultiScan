@@ -49,25 +49,62 @@ final class ImageOptimizer {
 
     /// ⚠️ Each image is a wait, and the project stays usable meanwhile: it can be deleted, a page of it can be deleted, a scan separated or rejoined, the project combined with another. So every page and scan is checked before it is touched — a deleted one traps — and what was saved is taken off the storage figure of the project it is in by then. (`optimizeStoredImage` saves each image as it goes, and keeps none of them in memory.)
     ///
-    /// The project is looked up again before its figure is changed, and saved at once. A save writes its whole row, with the name this object has, and the project may have been renamed on another device in the meantime. Looking it up only helps while the object has no unsaved changes, so the figure of one image can't wait for the next.
+    /// The project is looked up again before its figure is changed, and saved at once. A save writes its whole row, with the name this object has, and the project may have been renamed on another device in the meantime. Looking it up only helps while the object has no unsaved changes, so what was saved is added up out here (`SavedBytes`) and put into the figure once a second: at each image it was a second save for every one. Whoever quits the app in between has a figure that is a second's worth of images too high.
     private func optimizeImages(of document: Document) async {
         guard document.existsInStore, let context = document.modelContext else { return }
         // Both lists now: the project may be gone by the time the pages are done. Scans shared by separated pages are stored once, on their own records.
         let pages = document.unwrappedPages
         let scans = document.unwrappedSharedScans
-        func takeOff(_ saved: Int64, from project: Document?) {
-            guard let project else { return }
-            project.refetch()
-            project.adjustStorageSize(by: -saved)
-            context.saveOrReport()
-        }
+        var savedBytes = SavedBytes()
         for page in pages where page.isLive {
             let saved = await page.optimizeStoredImage()
-            if saved > 0, page.isLive { takeOff(saved, from: page.document) }
+            if saved > 0, page.isLive { savedBytes.add(saved, for: page, in: page.document) }
+            savedBytes.takeOffWhenDue(in: context)
         }
         for scan in scans where scan.isLive {
             let saved = await scan.optimizeStoredImage()
-            if saved > 0, scan.isLive { takeOff(saved, from: scan.document) }
+            if saved > 0, scan.isLive { savedBytes.add(saved, for: scan, in: scan.document) }
+            savedBytes.takeOffWhenDue(in: context)
         }
+        savedBytes.takeOff(in: context)
+    }
+}
+
+/// What optimizing images has saved and no project's storage figure says yet.
+struct SavedBytes {
+    /// With the page or scan each was saved on, which can move to another project meanwhile (Combine), and the figure with it.
+    private var waiting: [(project: Document, projectNow: () -> Document?, bytes: Int64)] = []
+    private var lastTime = ContinuousClock.now
+
+    mutating func add(_ bytes: Int64, for page: Page, in project: Document?) {
+        guard let project else { return }
+        waiting.append((project, { page.existsInStore ? page.document : nil }, bytes))
+    }
+
+    mutating func add(_ bytes: Int64, for scan: SharedScan, in project: Document?) {
+        guard let project else { return }
+        waiting.append((project, { scan.existsInStore ? scan.document : nil }, bytes))
+    }
+
+    mutating func takeOffWhenDue(in context: ModelContext) {
+        if ContinuousClock.now - lastTime >= .seconds(1) { takeOff(in: context) }
+    }
+
+    /// Puts it into the figures. A project that has been deleted since has none.
+    mutating func takeOff(in context: ModelContext) {
+        lastTime = .now
+        guard !waiting.isEmpty else { return }
+        var totals: [ObjectIdentifier: (project: Document, bytes: Int64)] = [:]
+        for (project, projectNow, bytes) in waiting {
+            // One that was deleted since took off what its image had come down to. The rest is still in the figure of the project it was in.
+            let project = projectNow() ?? project
+            totals[ObjectIdentifier(project), default: (project, 0)].bytes += bytes
+        }
+        waiting = []
+        for (project, bytes) in totals.values where project.existsInStore {
+            project.refetch()
+            project.adjustStorageSize(by: -bytes)
+        }
+        context.saveOrReport()
     }
 }

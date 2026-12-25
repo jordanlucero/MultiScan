@@ -21,7 +21,7 @@ struct CombineProjectsSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     /// Every project there is. Only watched: a deletion on another device doesn't change the projects held here, and nothing else would tell the sheet.
-    @Query private var library: [Document]
+    @ProjectsInStore private var library
 
     @State private var projects: [Document]
     @State private var name: String
@@ -51,7 +51,7 @@ struct CombineProjectsSheet: View {
         let canCombine = live.count > 1 && obstacle == nil
 
         content(obstacle: obstacle, canCombine: canCombine)
-            .onChange(of: library.map(\.persistentModelID)) {
+            .onChange(of: library.projects.map(\.persistentModelID)) {
                 projects.removeAll { !$0.existsInStore }
             }
             .onChange(of: projects.first?.persistentModelID) {

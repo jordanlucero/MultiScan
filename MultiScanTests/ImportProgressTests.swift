@@ -31,6 +31,42 @@ struct IncrementalImportTests {
         try context.fetch(FetchDescriptor<Document>()).first { $0.name == name }
     }
 
+    /// Several pages are looked at together, and take different times. What comes of it goes in page by page all the same.
+    @Test("Pages looked at together are read in order, each with its own text", .timeLimit(.minutes(5)))
+    func pagesLookedAtTogetherStayApart() async throws {
+        let headings = ["ANCHOR", "BRIDGE", "CASTLE", "DESERT", "EAGLE", "FOREST"]
+        // The third has nothing on it, and is done long before the second.
+        let images = headings.enumerated().map { index, heading in
+            (data: index == 2 ? Self.blankScan() : Self.textScan(heading), fileName: "\(index + 1).jpg")
+        }
+        var begun: [UUID] = []
+        var together = 0
+        let pipeline = ProjectImportPipeline(notePageBeingRead: { page, ahead, _ in
+            guard let page else { return }
+            begun.append(page)
+            together = max(together, ahead.count)
+            #expect(!ahead.contains(page))
+            #expect(Set(ahead).isDisjoint(with: begun), "a page that was read is not looked at again")
+        })
+        let uuid = try await pipeline.createProject(named: "Together \(UUID().uuidString.prefix(8))", images: images, engine: vision)
+        let document = try #require(ProjectMaintenance.document(uuid: uuid, context: context))
+        defer {
+            context.delete(document)
+            try? context.save()
+        }
+
+        let pages = Fixtures.sortedPages(of: document)
+        #expect(begun == pages.compactMap(\.uuid))
+        for (index, page) in pages.enumerated() {
+            #expect(page.originalFileName == "\(index + 1).jpg")
+            #expect(page.plainText.contains(headings[index]) == (index != 2), "page \(index + 1)")
+            #expect(page.recognitionState == (index == 2 ? .empty : .recognized))
+        }
+        #if os(macOS)
+        #expect(together == 2)
+        #endif
+    }
+
     @Test("Deleting a project that is still importing stops the import and leaves nothing behind")
     func deletingAnImportingProjectStopsItsImport() async throws {
         let name = "Deleted mid-import \(UUID().uuidString.prefix(8))"

@@ -51,15 +51,13 @@ struct ThumbnailSidebar: View {
     /// Asks for the keyboard when a page is clicked.
     @State private var keyboard = PageListKeyboard()
 
-    /// When the list last went to another page, for pages turned in quick succession. Not read in `body` either.
-    @State private var lastTurn = ContinuousClock.now
-
     private let pipeline = ProjectImportPipeline.shared
 
     var body: some View {
         // Sorted, named and filtered once per body evaluation, for the list, the visible-page count, and the scroll-to handler. What is handed to the list can't be out of date: whatever it is made from is read here, so a change to it comes back here.
+        // ⚠️ Which page is on screen is not read here, nor in `ThumbnailPageList`: both go through the whole project, and a page turn changes nothing about the list. Who needs it reads it itself (`ListFollowsPage`, `ListedPage`).
         let sortedPages = document.sortedPages
-        let labels = document.pageLabels(of: sortedPages)
+        let labels = navigationState.pageLabels(of: document)
         let sections = navigationState.listedSections(of: document, sortedPages: sortedPages, labels: labels)
         let pages = sections.flatMap(\.pages)
         let activity = pipeline.activity(for: document)
@@ -132,19 +130,7 @@ struct ThumbnailSidebar: View {
                 // A moment later: the rows of a chapter that has just been unfolded aren't there yet.
                 Task { proxy.scrollTo(page, anchor: .center) }
             }
-            .onChange(of: PagePlace(page: navigationState.currentPage?.persistentModelID, number: navigationState.currentPageNumber)) { old, place in
-                // While a chapter's title is typed the list stays where the field is, unless someone went to another page: a header scrolled out of the lazy stack takes its field, and the typing, with it. A new number (an import separated a scan in front) and Import Status giving way to the page are nobody going anywhere. Unfolding a chapter pushes the field away just as scrolling does.
-                let wentElsewhere = old.page != nil && place.page != nil && old.page != place.page
-                guard wentElsewhere || navigationState.chapterBeingTitled == nil else { return }
-                // The page on screen must never sit inside a folded chapter.
-                navigationState.revealCurrentPage()
-                // An arrow key (or ⌘]) that is held down turns pages faster than the list can glide after them: animated, the page on screen was out of view until the key was let go.
-                let isTurningQuickly = lastTurn.duration(to: .now) < .milliseconds(250)
-                lastTurn = .now
-                if let page = place.page {
-                    withAnimation(reduceMotion || isTurningQuickly ? nil : .default) { proxy.scrollTo(page, anchor: .center) }
-                }
-            }
+            .modifier(ListFollowsPage(navigationState: navigationState, sections: sections, proxy: proxy))
             // Pages that come in front of a chapter being named push its header down. The list goes along, so that the field stays where it is (SwiftUI by itself leaves it at the very edge). Not animated: during an animated scroll the lazy stack dropped the header when two pages came together. More than two at a time (Insert Pages, iCloud) push it out before anything can scroll. `scrollPosition` and `defaultScrollAnchor` don't prevent that. The typing then ends, and the field keeps what was typed as it goes.
             .onChange(of: pages.first { $0.persistentModelID == navigationState.chapterBeingTitled }.map { PagePlace(page: $0.persistentModelID, number: $0.pageNumber) }) { old, place in
                 if let page = place?.page, page == old?.page {
@@ -184,6 +170,44 @@ struct ThumbnailSidebar: View {
             // The filters and the search live in NavigationState; only the announcement is left to do.
             .announcesFilterChanges(of: document, navigationState: navigationState)
         }
+    }
+}
+
+/// Has the list go to the page that comes on screen. A type of its own, so that a page turn runs this and not the whole list again.
+private struct ListFollowsPage: ViewModifier {
+    let navigationState: NavigationState
+    let sections: [ChapterSection]
+    let proxy: ScrollViewProxy
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// When the list last went to another page, for pages turned in quick succession. Not read in `body`.
+    @State private var lastTurn = ContinuousClock.now
+
+    /// The farthest the list glides, in pages. About what is on screen in a tall window.
+    private static let glide = 6
+
+    func body(content: Content) -> some View {
+        content.onChange(of: PagePlace(page: navigationState.currentPage?.persistentModelID, number: navigationState.currentPageNumber)) { old, place in
+            // While a chapter's title is typed the list stays where the field is, unless someone went to another page: a header scrolled out of the lazy stack takes its field, and the typing, with it. A new number (an import separated a scan in front) and Import Status giving way to the page are nobody going anywhere. Unfolding a chapter pushes the field away just as scrolling does.
+            let wentElsewhere = old.page != nil && place.page != nil && old.page != place.page
+            guard wentElsewhere || navigationState.chapterBeingTitled == nil else { return }
+            // The page on screen must never sit inside a folded chapter.
+            navigationState.revealCurrentPage()
+            // An arrow key (or ⌘]) that is held down turns pages faster than the list can glide after them: animated, the page on screen was out of view until the key was let go.
+            let isTurningQuickly = lastTurn.duration(to: .now) < .milliseconds(250)
+            lastTurn = .now
+            if let page = place.page {
+                withAnimation(reduceMotion || isTurningQuickly || !isNear(page, old.page) ? nil : .default) { proxy.scrollTo(page, anchor: .center) }
+            }
+        }
+    }
+
+    /// Whether the two are close enough in the list to glide from one to the other. Far apart, in shuffled order or after a search, the list jumps: gliding, it made and decoded every thumbnail it flew past, which took three times as long as turning the page and stuttered.
+    private func isNear(_ page: PersistentIdentifier, _ other: PersistentIdentifier?) -> Bool {
+        let listed = navigationState.listedPageIDs(in: sections)
+        guard let other, let from = listed.firstIndex(of: other), let to = listed.firstIndex(of: page) else { return false }
+        return abs(from - to) <= Self.glide
     }
 }
 
@@ -782,9 +806,8 @@ struct ThumbnailPageList: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let currentPageNumber = navigationState.currentPageNumber
         let collapsed = navigationState.collapsedChapters
-        // Read once for the list, like the current page: a cell is told whether it is selected.
+        // Read once for the list: a cell is told whether it is selected.
         let selectedIDs = navigationState.selection.ids
         let isSelecting = navigationState.selection.isSelecting
         let cellActions = PageListActions(navigationState: navigationState, sortedPages: sortedPages)
@@ -797,24 +820,18 @@ struct ThumbnailPageList: View {
                 Section {
                     if !section.isFolded(in: collapsed) {
                         ForEach(section.pages) { page in
-                            ThumbnailView(
+                            ListedPage(
                                 page: page,
-                                isSelected: currentPageNumber == page.pageNumber,
+                                isReviewed: page.isDone,
+                                navigationState: navigationState,
                                 label: labels[page.pageNumber],
                                 hasDraftCaptures: pagesWithDrafts.contains(page.persistentModelID),
                                 activity: activity,
                                 isInSelection: selectedIDs.contains(page.persistentModelID),
                                 showsSelectionMark: isSelecting,
-                                cellActions: cellActions.actions(for: page)
-                            ) {
-                                #if os(macOS)
-                                // The click is about pages now, so ⌘⌫ is too: it must not go on editing the text (`TextEditingFocus`).
-                                TextEditingFocus.endEditing()
-                                #endif
-                                // Shows the page — or, with ⌘ or ⇧ held (the Mac) or in Select mode (iOS), selects it.
-                                navigationState.choosePage(page, modifiers: .current)
-                                onClick()
-                            }
+                                cellActions: cellActions,
+                                onClick: onClick
+                            )
                             .pageContextMenu(for: page, in: document, navigationState: navigationState, actions: actions, requests: menuRequests)
                             .id(page.persistentModelID)  // Use stable model ID for animation
                         }
@@ -844,6 +861,46 @@ struct ThumbnailPageList: View {
             navigationState?.applyReorder(of: difference.sources, toChapter: difference.destination.collectionID, before: targetID)
         }
         .pageSelectionDrag(navigationState: navigationState, isEnabled: isReorderEnabled)
+    }
+}
+
+/// A page in the list, and whether it is the one on screen. This is what a page turn runs again, for the pages in view; of their thumbnails, only the two that change are drawn.
+private struct ListedPage: View {
+    let page: Page
+    /// See `ThumbnailView.isReviewed`: read by the list, because this isn't run again when it is.
+    let isReviewed: Bool
+    let navigationState: NavigationState
+    let label: PageDisplayLabel
+    let hasDraftCaptures: Bool
+    let activity: ImportActivity?
+    let isInSelection: Bool
+    let showsSelectionMark: Bool
+    let cellActions: PageListActions
+    let onClick: () -> Void
+
+    var body: some View {
+        let isOnScreen = navigationState.currentPageNumber == page.pageNumber
+
+        ThumbnailView(
+            page: page,
+            isReviewed: isReviewed,
+            isSelected: isOnScreen,
+            label: label,
+            hasDraftCaptures: hasDraftCaptures,
+            activity: activity,
+            isInSelection: isInSelection,
+            showsSelectionMark: showsSelectionMark,
+            cellActions: cellActions.actions(for: page, isOnScreen: isOnScreen)
+        ) {
+            #if os(macOS)
+            // The click is about pages now, so ⌘⌫ is too: it must not go on editing the text (`TextEditingFocus`).
+            TextEditingFocus.endEditing()
+            #endif
+            // Shows the page — or, with ⌘ or ⇧ held (the Mac) or in Select mode (iOS), selects it.
+            navigationState.choosePage(page, modifiers: .current)
+            onClick()
+        }
+        .equatable()
     }
 }
 
@@ -1117,6 +1174,8 @@ extension Page {
 /// What VoiceOver says about a page of a list after its name, wherever an import stands with it. A type of its own, so that it, and not the cell, is what an import that goes on to the next page re-evaluates.
 struct SpokenPageState: ViewModifier {
     let page: Page
+    /// `page.isDone`, so that this is run again when it changes, however it does.
+    let isReviewed: Bool
     let hasDraftCaptures: Bool
     let activity: ImportActivity?
 
@@ -1130,6 +1189,8 @@ struct SpokenPageState: ViewModifier {
 /// One page thumbnail with its label. The context menu is attached by the list (`pageContextMenu`).
 struct ThumbnailView: View {
     let page: Page
+    /// `page.isDone`. Handed in by the list: a mark made on another device reaches the page object without a word to anybody, and only the list is run again then (ProjectLibrary.swift).
+    let isReviewed: Bool
     /// The page on screen.
     let isSelected: Bool
     let label: PageDisplayLabel
@@ -1157,7 +1218,7 @@ struct ThumbnailView: View {
                     PageThumbnailImage(page: page)
                         .padding(4)
 
-                    if page.isDone {
+                    if isReviewed {
                         VStack {
                             HStack {
                                 Spacer()
@@ -1188,7 +1249,7 @@ struct ThumbnailView: View {
             }
             .buttonStyle(.plain)
             .spokenPageName(of: page, label: label, activity: activity)
-            .modifier(SpokenPageState(page: page, hasDraftCaptures: hasDraftCaptures, activity: activity))
+            .modifier(SpokenPageState(page: page, isReviewed: isReviewed, hasDraftCaptures: hasDraftCaptures, activity: activity))
             // In Select mode only what the circle shows: the page on screen is outlined there too, but no command acts on it unless it is chosen.
             .accessibilityAddTraits(isInSelection || (isSelected && !showsSelectionMark) ? .isSelected : [])
             .modifier(cellActions)
@@ -1198,6 +1259,17 @@ struct ThumbnailView: View {
 
             PageLabelText(page: page, isSelected: isSelected || isInSelection, label: label, activity: activity)
         }
+    }
+}
+
+/// By everything that is drawn. Not by `action`, which can't be compared: it always does the same for the same page.
+///
+/// ⚠️ A new property that changes how the thumbnail looks belongs in here, or the thumbnail goes on looking as before.
+extension ThumbnailView: @MainActor Equatable {
+    static func == (a: Self, b: Self) -> Bool {
+        a.page === b.page && a.isReviewed == b.isReviewed && a.isSelected == b.isSelected && a.label == b.label && a.hasDraftCaptures == b.hasDraftCaptures
+            && a.activity === b.activity && a.isInSelection == b.isInSelection && a.showsSelectionMark == b.showsSelectionMark
+            && a.cellActions.isSame(as: b.cellActions)
     }
 }
 

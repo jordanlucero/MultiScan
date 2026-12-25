@@ -126,7 +126,7 @@ struct PageSelectionTests {
         func moves() -> [String] {
             let list = PageListActions(navigationState: state, sortedPages: pages)
             return pages.map { page in
-                let actions = list.actions(for: page)
+                let actions = list.actions(for: page, isOnScreen: page === state.currentPage)
                 return (actions.movesSelection ? "s" : "") + (actions.canMoveUp ? "u" : "") + (actions.canMoveDown ? "d" : "")
             }
         }

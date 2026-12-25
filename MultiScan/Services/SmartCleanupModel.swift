@@ -253,16 +253,8 @@ final class SmartCleanupModel {
 
     /// The pages' fingerprints as the store has them, which can be ahead of what the page objects here say. `nil` when they can't be told: the project isn't saved yet, or two pages have the same number.
     private func storedFingerprints() async -> [Int: Date]? {
-        guard document.isLive, let container = document.modelContext?.container, !document.persistentModelID.isTemporary else { return nil }
-        return await Self.storedFingerprints(ofProject: document.persistentModelID, in: container)
-    }
-
-    @concurrent
-    private static func storedFingerprints(ofProject id: PersistentIdentifier, in container: ModelContainer) async -> [Int: Date]? {
-        let context = ModelContext(container)
-        var descriptor = FetchDescriptor<Page>(predicate: #Predicate { $0.document?.persistentModelID == id })
-        descriptor.propertiesToFetch = [\.pageNumber, \.lastModified]
-        guard let pages = try? context.fetch(descriptor) else { return nil }
+        guard document.isLive, let container = document.modelContext?.container, !document.persistentModelID.isTemporary,
+              let pages = await PageRow.loadRows(ofProject: document.persistentModelID, uuid: document.uuid, in: container) else { return nil }
         var result: [Int: Date] = [:]
         for page in pages {
             guard result.updateValue(page.lastModified, forKey: page.pageNumber) == nil else { return nil }
@@ -280,15 +272,31 @@ final class SmartCleanupModel {
         guard document.existsInStore else { return nil }
         document.refetchWithPages()
         // Collected here (cheap — stored columns only) so the freshness check can run alongside the decode off the main actor. Suggesting removals from a cache that diverged from the pages would delete text the user never sees.
-        let fingerprints = TextExportCacheService.fingerprints(of: document)
+        var fingerprints = TextExportCacheService.fingerprints(of: document)
         if let analysis, analysis.fingerprints == fingerprints { return analysis.structure }
         let generation = analysisGeneration
-        guard let cacheData = document.textExportCache,
-              let structure = await DocumentStructure.analysis(ofCache: cacheData, fingerprints: fingerprints) else { return nil }
+        guard let cacheData = document.textExportCache else { return nil }
+        var analyzed = await DocumentStructure.analysis(ofCache: cacheData, fingerprints: fingerprints)
+        // A page was typed on, here or on another device, since the cache was written. That is no reason to write it: only the device that is typed on does. (See "Entries that are behind" in TextExportCacheService.swift.)
+        // While several pages are read again (`isCacheBehind`) there is nothing to suggest until the last of them.
+        if analyzed == nil, !isCacheBehind, !Task.isCancelled, generation == analysisGeneration, document.existsInStore, let current = currentCache() {
+            fingerprints = current.fingerprints
+            analyzed = await DocumentStructure.analysis(ofCache: current.data, fingerprints: fingerprints)
+        }
+        guard let structure = analyzed else { return nil }
         if generation == analysisGeneration {
             analysis = Analysis(structure: structure, fingerprints: fingerprints)
         }
         return structure
+    }
+
+    /// The export cache as it would be written now, with the dates of the pages it is of. `nil` when it can't be brought up to date.
+    private func currentCache() -> (data: Data, fingerprints: [Int: Date])? {
+        guard let stored = TextExportCacheService.loadCache(from: document),
+              let cache = TextExportCacheService.broughtUpToDate(stored, for: document)?.cache else { return nil }
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        return (try? encoder.encode(cache)).map { ($0, TextExportCacheService.fingerprints(of: document)) }
     }
 
     // MARK: Applying options
@@ -340,7 +348,7 @@ final class SmartCleanupModel {
     /// - Returns: the pages' texts before and after, or `nil` when nothing was changed.
     private func removeFromPages(_ option: SmartCleanupOption) -> SmartCleanupChange? {
         // Only with a cache that matches: it is what the pages were analyzed from, and it knows a page by its number, as `option` does. One that doesn't match (another device's came in just now) is rebuilt by the analysis that follows.
-        guard var cache = TextExportCacheService.loadFreshCache(from: document) else { return nil }
+        guard let stored = TextExportCacheService.loadCache(from: document), var cache = TextExportCacheService.broughtUpToDate(stored, for: document)?.cache else { return nil }
         let pages = Dictionary(document.unwrappedPages.map { ($0.pageNumber, $0) }, uniquingKeysWith: { first, _ in first })
         var changed: [(page: Page, before: SmartCleanupChange.StoredText, after: SmartCleanupChange.StoredText)] = []
 

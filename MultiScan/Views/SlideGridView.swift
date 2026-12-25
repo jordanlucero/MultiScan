@@ -78,7 +78,7 @@ struct SlideGridView: View {
     var body: some View {
         // Sorted and named once per body evaluation, as in `ThumbnailSidebar`.
         let sortedPages = document.sortedPages
-        let labels = document.pageLabels(of: sortedPages)
+        let labels = navigationState.pageLabels(of: document)
         let sections = navigationState.listedSections(of: document, sortedPages: sortedPages, labels: labels)
         let pages = sections.flatMap(\.pages)
         let pagesWithDrafts = Set(draftCaptures.compactMap { $0.page?.persistentModelID })
@@ -117,7 +117,7 @@ struct SlideGridView: View {
                                         )
                                     }
                                     .buttonStyle(.plain)
-                                    .modifier(cellActions.actions(for: page))
+                                    .modifier(cellActions.actions(for: page, isOnScreen: currentPageNumber == page.pageNumber))
                                     .pageContextMenu(for: page, in: document, navigationState: navigationState, actions: menuActions, requests: menuRequests)
                                 }
                                 .reorderable(collectionID: section.id)
@@ -371,7 +371,7 @@ struct SlideGridCell: View {
         }
         .accessibilityElement(children: .combine)
         .spokenPageName(of: page, label: label, activity: activity)
-        .modifier(SpokenPageState(page: page, hasDraftCaptures: hasDraftCaptures, activity: activity))
+        .modifier(SpokenPageState(page: page, isReviewed: page.isDone, hasDraftCaptures: hasDraftCaptures, activity: activity))
         // As in `ThumbnailView`.
         .accessibilityAddTraits(isInSelection || (isSelected && !showsSelectionMark) ? .isSelected : [])
     }

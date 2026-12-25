@@ -549,7 +549,7 @@ struct PageEditorTests {
         try container.mainContext.save()
         #expect(editor.controller.plainText == "original")
 
-        let panel = RichTextSidebar(document: document, navigationState: navigationState, textController: editor.controller, cleanup: SmartCleanupModel(document: document), onApplyCleanup: { _ in })
+        let panel = RichTextSidebar(document: document, navigationState: navigationState, editing: PageTextEditing(editor.controller), cleanup: SmartCleanupModel(document: document), onApplyCleanup: { _ in })
         #if os(macOS)
         editor.window.contentView = NSHostingView(rootView: panel)
         editor.window.contentView?.layoutSubtreeIfNeeded()

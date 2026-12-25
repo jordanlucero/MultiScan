@@ -17,8 +17,13 @@ struct HomeView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     #endif
     @Environment(\.scenePhase) private var scenePhase
-    /// Sorted by the store, not per body evaluation. Result changes (create, delete, sync) arrive animated, so the grid's cards slide into place.
-    @Query(sort: \Document.createdAt, order: .reverse, animation: .default) private var documents: [Document]
+    /// Sorted by the store, not per body evaluation. Changes to the list (create, delete, sync) arrive animated, so the grid's cards slide into place.
+    @ProjectsInStore private var library
+
+    /// Without what was deleted a moment ago: a deleted model can't be read.
+    private var documents: [Document] {
+        library.projects.filter(\.isLive)
+    }
 
     /// Shared import → OCR → project pipeline (also driven by the "Start New Project" intent).
     private let pipeline = ProjectImportPipeline.shared
@@ -51,6 +56,9 @@ struct HomeView: View {
     @State private var confirmedCombination: (projects: [Document], name: String)?
     /// The projects the export panel is up for (several; one project's panel is its card's).
     @State private var exportRequest: ProjectGroup?
+    /// The project Digest was opened for (View ▸ Read in Digest). Kept until the sheet has gone, so that it doesn't go blank while it closes.
+    @State private var digestProject: Document?
+    @State private var showDigest = false
     /// The projects the delete confirmation asks about.
     @State private var projectsToDelete: [Document] = []
     /// The projects the Optimize Images confirmation asks about.
@@ -129,26 +137,49 @@ struct HomeView: View {
     /// What the menu bar does on Home (`MultiScanCommands`).
     private var selectionCommands: HomeSelectionCommands {
         let context = selectionContext
+        // Digest is one project's text.
+        let digestCandidate = isShowingSearchResults || selection.count != 1 || isPresenting ? nil : context.selectedDocuments.first
         return HomeSelectionCommands(
             selectedCount: isShowingSearchResults ? 0 : selection.count,
             projectCount: isShowingSearchResults ? 0 : documents.count,
             selectAll: { withAnimation { context.selectAll() } },
             deselectAll: { context.selection.clear() },
             export: { context.actions.export(context.selectedDocuments) },
+            readInDigest: digestCandidate.map { project in
+                {
+                    digestProject = project
+                    showDigest = true
+                }
+            },
             combine: { context.actions.combine(context.selectedDocuments) },
             delete: { context.actions.delete(context.selectedDocuments) }
         )
+    }
+
+    /// Home has a sheet, a picker or a dialog up. (A card's own export panel and delete question are the card's, and not known here.)
+    private var isPresenting: Bool {
+        #if os(iOS)
+        if showingSettings { return true }
+        #endif
+        if !projectsToDelete.isEmpty || !projectsToOptimize.isEmpty { return true }
+        return combineRequest != nil || exportRequest != nil || showDigest || showingFilePicker || showingPhotosPicker
+            || presentedNotice != nil || combineError != nil || deleteError != nil || pipeline.engineRequest != nil
+    }
+
+    /// Whether Digest covers the whole screen, as it does over a project (`DigestPresentation`).
+    private var isCompact: Bool {
+        #if os(iOS)
+        horizontalSizeClass == .compact
+        #else
+        false
+        #endif
     }
 
     /// Edit ▸ Search. Presenting the search gives its field the keyboard only the first time; one that is presented already, with the keyboard somewhere in the results, has to be asked for it (macOS 27.4).
     ///
     /// `nil` while something Home has put up covers the field.
     private var focusSearch: (() -> Void)? {
-        var isCovered = combineRequest != nil || exportRequest != nil || showingFilePicker || showingPhotosPicker || presentedNotice != nil || combineError != nil || deleteError != nil
-        #if os(iOS)
-        isCovered = isCovered || showingSettings
-        #endif
-        guard !isCovered, pipeline.engineRequest == nil else { return nil }
+        guard !isPresenting else { return nil }
         // Only what it needs, and not this view: the menu bar keeps it.
         return { [search = $search, isSearchFieldFocused = $isSearchFieldFocused] in
             search.wrappedValue.isPresented = true
@@ -183,6 +214,7 @@ struct HomeView: View {
             for request in [$combineRequest, $exportRequest] {
                 if let group = request.wrappedValue, !group.projects.contains(where: { ids.contains($0.persistentModelID) }) { request.wrappedValue = nil }
             }
+            if let digestProject, !ids.contains(digestProject.persistentModelID) { showDigest = false }
         }
         .onChange(of: isShowingSearchResults) { _, searching in
             if searching { selection.end() }
@@ -197,6 +229,9 @@ struct HomeView: View {
         .sheet(item: $exportRequest) { group in
             ExportPanelView(projects: group.projects)
         }
+        .modifier(DigestPresentation(isPresented: $showDigest, isCompact: isCompact, onDismiss: { digestProject = nil }) { [digestProject] in
+            if let digestProject { DigestView(document: digestProject) }
+        })
         .alert("Couldn’t Combine Projects", isPresented: Binding(get: { combineError != nil }, set: { if !$0 { combineError = nil } })) {
             Button("OK") { }
         } message: {
@@ -249,6 +284,9 @@ struct HomeView: View {
             isDismissingNotice = false
             presentNextNotice()
         }
+        // The cards' figures are kept up to date while someone sees them.
+        .onAppear { library.homeAppeared() }
+        .onDisappear { library.homeDisappeared() }
         .onDisappear {
             // Home was replaced while the notice was up, or before it could come up.
             guard let notice = presentedNotice else { return }
@@ -462,7 +500,7 @@ struct HomeView: View {
         }
     }
 
-    /// Cancel on a placeholder card. Without a question: nothing has been made yet, and the files are where they were.
+    /// Cancel on a placeholder card. Without a question: nothing has been made yet, and the files are where they were, unless the user has moved or deleted them since.
     private func cancel(_ pending: ProjectImportPipeline.PendingProject) {
         guard pipeline.cancelPending(pending.id) else { return }
         // The card is gone, and VoiceOver with it is somewhere else.
@@ -672,6 +710,8 @@ struct HomeSelectionCommands {
     let selectAll: () -> Void
     let deselectAll: () -> Void
     let export: () -> Void
+    /// `nil` unless exactly one project is selected, and while Home has something else up.
+    let readInDigest: (() -> Void)?
     let combine: () -> Void
     let delete: () -> Void
 }

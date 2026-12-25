@@ -443,6 +443,21 @@ final class NavigationState {
         !chapterFilter.isEmpty && chapterFilterSummary.isNarrowing
     }
 
+    // MARK: - What pages are called
+
+    @ObservationIgnored private let labelBook = PageLabelBook()
+
+    /// `document.pageLabels()`, for the project that is open: worked out once and kept (PageLabelBook.swift). **What the interface shows of an open project asks here.**
+    func pageLabels(of document: Document) -> PageLabels {
+        labelBook.labels(of: document)
+    }
+
+    /// `page.displayLabel`, for a page of the project that is open.
+    func displayLabel(of page: Page) -> PageDisplayLabel {
+        guard let document = page.document else { return page.displayLabel }
+        return pageLabels(of: document)[page.pageNumber]
+    }
+
     /// What the search found in the pages' text. Shared by the page lists and by Previous/Next, which ask several times for every page turned.
     @ObservationIgnored let textSearch = PageTextSearch()
 
@@ -460,7 +475,7 @@ final class NavigationState {
             option: activeStatusFilter,
             chapters: chapterFilter,
             searchText: activeSearchText,
-            labels: labels ?? document.pageLabels(of: pages),
+            labels: labels ?? pageLabels(of: document),
             textSearch: textSearch
         )
         guard let chapterBeingTitled, filtered.count < pages.count,
@@ -1720,6 +1735,8 @@ final class NavigationState {
     ///
     /// Does nothing when the pages are the ones the order was made from, which is how this window's own changes come out: rebuilding it shuffles the pages anew and has Smart Cleanup start over.
     func pagesDidChange() {
+        // Also when no page has moved: a number may have been found on one, on another device.
+        labelBook.forget()
         guard let document = selectedDocument, document.isLive, Self.order(of: document) != knownOrder else { return }
         let tracked = trackedPageID
         refreshPageOrder()

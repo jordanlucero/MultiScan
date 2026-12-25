@@ -37,6 +37,16 @@
 
 import Foundation
 
+/// What has to be known about a page to say what it is called: a `Page`, or a row of the store (`PageRow`) where only the names are wanted and no page has to be loaded for them.
+nonisolated protocol NumberedPage {
+    var uuid: UUID? { get }
+    var pageNumber: Int { get }
+    var printedNumber: String? { get }
+    var printedNumberOrigin: PrintedNumberOrigin { get }
+}
+
+nonisolated extension Page: NumberedPage {}
+
 /// How a range of pages is numbered.
 nonisolated enum PrintedNumberingStyle: String, CaseIterable, Codable, Sendable {
     /// 1, 2, 3…
@@ -104,7 +114,7 @@ nonisolated struct PrintedNumberingPlan: Sendable, Equatable {
         return ResolvedPrintedNumbering(ranges: Array(byStartPage.values), unnumberedPages: Set(unnumberedPageIDs.compactMap { positions[$0] }))
     }
 
-    func resolved(against pages: [Page]) -> ResolvedPrintedNumbering {
+    func resolved(against pages: [some NumberedPage]) -> ResolvedPrintedNumbering {
         resolved(positions: PageNumbering.positions(of: pages))
     }
 
@@ -164,7 +174,7 @@ nonisolated struct PrintedNumberingPlan: Sendable, Equatable {
     }
 
     /// Decodes a stored plan. `pages` is only consulted for a version-1 (position-based) blob, whose ranges are anchored to the pages currently at those positions; a range whose page has no `uuid` yet is left out until the launch backfill has assigned one. Returns `nil` for no data, an unknown version, or an empty plan.
-    static func decode(_ data: Data?, pages: @autoclosure () -> [Page]) -> PrintedNumberingPlan? {
+    static func decode(_ data: Data?, pages: @autoclosure () -> [some NumberedPage]) -> PrintedNumberingPlan? {
         guard let data, let wire = try? JSONDecoder().decode(Wire.self, from: data), !wire.ranges.isEmpty else { return nil }
         switch wire.version {
         case currentVersion:
@@ -288,7 +298,7 @@ nonisolated struct ResolvedPrintedNumbering: Sendable, Equatable {
     /// The storable plan: each range anchored to the page currently at its start position.
     ///
     /// A range that starts on page 1 *counting from 1* is anchored to "the first page of the project" rather than to that particular page — it means "numbering begins at the beginning", so a page later added at the front becomes 1 / i. A range on page 1 with any other start value ("this scan begins at printed page 41") is a statement about that page and is anchored to it. Ranges past the last page, or on a page without a `uuid`, are dropped.
-    func anchored(to pages: [Page]) -> PrintedNumberingPlan {
+    func anchored(to pages: [some NumberedPage]) -> PrintedNumberingPlan {
         anchored(toPageIDs: PageNumbering.pageIDs(of: pages))
     }
 
@@ -583,7 +593,7 @@ nonisolated enum PageNumbering {
     /// - Parameters:
     ///   - pages: in page order.
     ///   - changes: numbers that aren't on the pages yet, by `Page.uuid`: what the Page Numbering sheet shows before it saves.
-    static func detectedLabels(of pages: [Page], with changes: [UUID: String] = [:]) -> [Int: String] {
+    static func detectedLabels(of pages: [some NumberedPage], with changes: [UUID: String] = [:]) -> [Int: String] {
         var marks: [PrintedNumber.Mark] = []
         marks.reserveCapacity(pages.count)
         /// The place in the project of each of `marks`.
@@ -623,7 +633,7 @@ nonisolated enum PageNumbering {
     }
 
     /// `Page.uuid` → project page number, the lookup `PrintedNumberingPlan.resolved(positions:)` takes.
-    static func positions(of pages: [Page]) -> [UUID: Int] {
+    static func positions(of pages: [some NumberedPage]) -> [UUID: Int] {
         var positions: [UUID: Int] = [:]
         for page in pages {
             if let uuid = page.uuid { positions[uuid] = page.pageNumber }
@@ -632,7 +642,7 @@ nonisolated enum PageNumbering {
     }
 
     /// The other way round: project page number → `Page.uuid`, what `ResolvedPrintedNumbering.anchored(toPageIDs:)` takes.
-    static func pageIDs(of pages: [Page]) -> [Int: UUID] {
+    static func pageIDs(of pages: [some NumberedPage]) -> [Int: UUID] {
         var ids: [Int: UUID] = [:]
         for page in pages {
             if let uuid = page.uuid { ids[page.pageNumber] = uuid }

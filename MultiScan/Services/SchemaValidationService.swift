@@ -159,10 +159,16 @@ enum SchemaValidationService {
         var stillWaiting: [String: QuarantineNote] = [:]
         let lastCloudImport = defaults.object(forKey: CloudSyncMonitor.lastSuccessfulImportKey) as? Date
 
+        // The store's rows say which projects are in order, which is nearly always all of them. Read off the main actor, and not used while something isn't saved yet: it wouldn't be in them.
+        let rows = context.hasChanges ? nil : await PageRow.loadRowsByProject(in: context.container)
+
         for document in documents {
             // The interface gets a turn between projects (this is the main actor, just after launch) — so a project can be deleted before its turn comes, here or by a change from iCloud, and a deleted model must not be read.
             await Task.yield()
             guard document.existsInStore, !isImporting(document) else { continue }
+
+            // Only ever a reason to pass a project over: one that looks wrong is looked at as it is now.
+            if let uuid = document.uuid, let numbers = rows?[uuid]?.map(\.pageNumber), document.totalPages == numbers.count, Self.isSequential(numbers) { continue }
 
             // Held for the whole look at this project, so that everything below reads the pages' small columns and not their whole rows — see `Document.lightweightPages()`.
             let pages = document.lightweightPages()
@@ -197,6 +203,11 @@ enum SchemaValidationService {
         issues.append(contentsOf: orphanIssues)
 
         return issues
+    }
+
+    /// Whether page numbers are 1, 2, 3… without a gap or a double, in whatever order they come.
+    private static func isSequential(_ numbers: [Int]) -> Bool {
+        numbers.sorted().elementsEqual(1..<(numbers.count + 1))
     }
 
     /// Validates a single document's integrity.

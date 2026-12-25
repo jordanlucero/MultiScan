@@ -255,8 +255,17 @@ struct TextExporterTests {
         let result = await TextExporter.export(document, options: .simple(separatePages: false))
         #expect(result.plainText == "Alpha Beta")
 
-        // A stale cache falls back to the pages themselves
-        Fixtures.sortedPages(of: document)[0].lastModified = Date().addingTimeInterval(5)
+        // An entry that is behind its page is made from it again
+        Fixtures.sortedPages(of: document)[0].attributedText = NSAttributedString(string: "Alpha typed", attributes: [.font: PageTextStyle.storageFont])
+        let mended = TextExporter.snapshots(for: document)
+        #expect(mended.map(\.wordCount) == [2, 1])
+        #expect(mended.map(\.plainText) == ["Alpha typed", "Beta"])
+        Fixtures.sortedPages(of: document)[0].attributedText = NSAttributedString(string: "Alpha", attributes: [.font: PageTextStyle.storageFont])
+
+        // A cache that lacks a page falls back to the pages themselves
+        var short = try #require(TextExportCacheService.loadCache(from: document))
+        short.pages.removeLast()
+        TextExportCacheService.saveCache(short, to: document)
         let fallback = TextExporter.snapshots(for: document)
         #expect(fallback.map(\.wordCount) == [nil, nil])
         let fallbackResult = await TextExporter.export(document, options: .simple(separatePages: false))

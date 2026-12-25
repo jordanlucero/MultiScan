@@ -25,8 +25,8 @@ struct RichTextSidebar: View {
     let document: Document
     let navigationState: NavigationState
 
-    /// The current page's editing controller (nil when no page is selected).
-    let textController: PageTextController?
+    /// Holds the current page's editing controller (none when no page is selected).
+    let editing: PageTextEditing
 
     /// Smart Cleanup analysis for this project.
     let cleanup: SmartCleanupModel
@@ -55,6 +55,10 @@ struct RichTextSidebar: View {
         navigationState.currentPage
     }
 
+    private var textController: PageTextController? {
+        editing.controller
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let page = currentPage {
@@ -66,6 +70,7 @@ struct RichTextSidebar: View {
                 VStack(alignment: .leading, spacing: 6) {
                     PageTextHeader(
                         page: page,
+                        navigationState: navigationState,
                         activity: activity,
                         canCopy: showsEditor,
                         isHeaderFocused: $isHeaderFocused,
@@ -190,7 +195,7 @@ struct RichTextSidebar: View {
     /// Uses the live editor content so unsaved edits are included. Capture references are swapped for real images first so a paste into Notes/Pages shows the illustration.
     private func copyCurrentPageText(_ page: Page) {
         let resolved = TextExporter.exportableText(for: page, liveText: textController?.attributedTextForExport)
-        RichText(resolved, suggestedName: "\(document.name) — \(page.displayLabel.short)").copyToPasteboard()
+        RichText(resolved, suggestedName: "\(document.name) — \(navigationState.displayLabel(of: page).short)").copyToPasteboard()
     }
 
     /// Padding above the header. The compact layout presents this view as a sheet, so extra clearance is needed for the drag indicator.
@@ -228,6 +233,7 @@ private struct OutsideChangeFollower: View {
 /// Owns the hover / focus / copy-confirmation state, and looks up the name. Keeping both out of RichTextSidebar means that pointing at the header, or an import that goes on to the next page, doesn't re-run the editor.
 struct PageTextHeader: View {
     let page: Page
+    let navigationState: NavigationState
     var activity: ImportActivity?
     /// Whether there is text to copy. A page that is waiting to be read, or was found empty, shows its name only.
     var canCopy = true
@@ -245,7 +251,7 @@ struct PageTextHeader: View {
     }
 
     var body: some View {
-        let label = page.displayLabel
+        let label = navigationState.displayLabel(of: page)
         let name = ImportActivity.name(of: page, otherwise: label, in: activity)
         // Said in full, also where the number isn't known yet.
         let title = name?.full ?? label.importOrder
@@ -457,12 +463,12 @@ struct SmartCleanupPane: View {
 #Preview("RichTextSidebar (English)") {
     @Previewable @State var document = Document(name: "Sample Document", totalPages: 1)
     @Previewable @State var navigationState = NavigationState()
-    @Previewable @State var textController: PageTextController?
+    @Previewable @State var editing = PageTextEditing()
 
     RichTextSidebar(
         document: document,
         navigationState: navigationState,
-        textController: textController,
+        editing: editing,
         cleanup: SmartCleanupModel(document: document),
         onApplyCleanup: { _ in }
     )
@@ -477,19 +483,19 @@ struct SmartCleanupPane: View {
         )
         document.pages = [page]
         navigationState.setupNavigation(for: document)
-        textController = PageTextController(page: page)
+        editing.controller = PageTextController(page: page)
     }
 }
 
 #Preview("RichTextSidebar (es-419)") {
     @Previewable @State var document = Document(name: "Documento de Ejemplo", totalPages: 1)
     @Previewable @State var navigationState = NavigationState()
-    @Previewable @State var textController: PageTextController?
+    @Previewable @State var editing = PageTextEditing()
 
     RichTextSidebar(
         document: document,
         navigationState: navigationState,
-        textController: textController,
+        editing: editing,
         cleanup: SmartCleanupModel(document: document),
         onApplyCleanup: { _ in }
     )
@@ -504,7 +510,7 @@ struct SmartCleanupPane: View {
         )
         document.pages = [page]
         navigationState.setupNavigation(for: document)
-        textController = PageTextController(page: page)
+        editing.controller = PageTextController(page: page)
     }
 }
 
@@ -542,7 +548,7 @@ struct SmartCleanupPane: View {
             RichTextSidebar(
                 document: document,
                 navigationState: navigationState,
-                textController: index == 2 ? PageTextController(page: empty) : nil,
+                editing: PageTextEditing(index == 2 ? PageTextController(page: empty) : nil),
                 cleanup: SmartCleanupModel(document: document),
                 activity: activity,
                 onApplyCleanup: { _ in }

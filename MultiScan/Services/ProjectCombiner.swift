@@ -229,7 +229,7 @@ enum ProjectCombiner {
     /// What `Document.refetchWithPages()` does for the pages. A scan object made when a page was separated keeps the image it was made with; written back, it would replace the smaller one that Optimize Images put there on another device.
     private static func refetchSharedScans(of document: Document, context: ModelContext) {
         let id = document.persistentModelID
-        var descriptor = FetchDescriptor<SharedScan>(predicate: #Predicate { $0.document?.persistentModelID == id })
+        var descriptor = FetchDescriptor<SharedScan>(predicate: SharedScan.isScan(ofProject: id))
         descriptor.propertiesToFetch = [\.uuid]
         _ = try? context.fetch(descriptor)
     }
@@ -237,8 +237,8 @@ enum ProjectCombiner {
     /// Whether the store has neither pages nor scans for `document`. A page can have arrived for it from another device since the relationship was read. `false` when the store can't be asked.
     private static func isEmptyInStore(_ document: Document, context: ModelContext) -> Bool {
         let id = document.persistentModelID
-        let pages = try? context.fetchCount(FetchDescriptor<Page>(predicate: #Predicate { $0.document?.persistentModelID == id }))
-        let scans = try? context.fetchCount(FetchDescriptor<SharedScan>(predicate: #Predicate { $0.document?.persistentModelID == id }))
+        let pages = try? context.fetchCount(FetchDescriptor<Page>(predicate: Page.isPage(ofProject: id)))
+        let scans = try? context.fetchCount(FetchDescriptor<SharedScan>(predicate: SharedScan.isScan(ofProject: id)))
         return pages == 0 && scans == 0
     }
 

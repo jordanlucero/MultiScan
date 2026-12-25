@@ -75,6 +75,27 @@ struct RemoteDeletionTests {
         #expect(snapshots.last?.captures.map(\.id) == [try #require(captures[1].uuid)])
     }
 
+    /// Opened from Home, where nothing follows the project's changes.
+    @Test func theDigestHasTheIllustrationsThatAreStillThere() throws {
+        let document = Fixtures.makeProject(texts: ["one", "two"], in: container.mainContext)
+        let pages = Fixtures.sortedPages(of: document)
+        let captures = [pages[0], pages[1], pages[1]].map { page in
+            let capture = PageCapture(page: page, imageData: Data([1]), thumbnailData: nil, normalizedRect: .zero, pixelSize: .zero, isDraft: false)
+            container.mainContext.insert(capture)
+            page.captures?.append(capture)
+            return capture
+        }
+        try container.mainContext.save()
+        #expect(Set(DigestView.illustrations(of: document).map(\.uuid)) == Set(captures.map(\.uuid)))
+
+        try deleteElsewhere(pages[0])
+        try deleteElsewhere(captures[1])
+        #expect(DigestView.illustrations(of: document).map(\.uuid) == [captures[2].uuid])
+
+        try deleteElsewhere(document)
+        #expect(DigestView.illustrations(of: document).isEmpty)
+    }
+
     /// Home goes on showing a project until its list is fetched again, and reads the pages whenever a card is drawn.
     @Test func homeCanStillDrawAProjectThatIsGone() throws {
         let id = Fixtures.makeProject(texts: ["one", "two", "three"], in: container.mainContext).persistentModelID
@@ -161,7 +182,7 @@ struct RemoteDeletionDuringImportTests {
         let document = Fixtures.makeProject(named: "Gone \(UUID().uuidString.prefix(8))", texts: ["one"], in: context)
         let elsewhere = Elsewhere()
         var pagesBegun = 0
-        let pipeline = ProjectImportPipeline(notePageBeingRead: { page, _ in
+        let pipeline = ProjectImportPipeline(notePageBeingRead: { page, _, _ in
             guard page != nil else { return }
             pagesBegun += 1
             elsewhere.pageIsBeingRead()
@@ -184,7 +205,7 @@ struct RemoteDeletionDuringImportTests {
             try? context.save()
         }
         let elsewhere = Elsewhere()
-        let pipeline = ProjectImportPipeline(notePageBeingRead: { page, _ in if page != nil { elsewhere.pageIsBeingRead() } })
+        let pipeline = ProjectImportPipeline(notePageBeingRead: { page, _, _ in if page != nil { elsewhere.pageIsBeingRead() } })
         elsewhere.change = { try deleteElsewhere(Fixtures.sortedPages(of: document)[2]) }
 
         try await pipeline.addPages(to: document, engine: EngineChoice(configuration: .default)) { scans(3) }
@@ -207,7 +228,7 @@ struct RemoteDeletionDuringImportTests {
         let last = try #require(Fixtures.sortedPages(of: document).last)
         let elsewhere = Elsewhere()
         // Once the scan has been read, right before it is separated: after any wait the app under test has noticed the change by itself (Home watches the projects).
-        let pipeline = ProjectImportPipeline(notePageBeingRead: { page, _ in if page == nil { elsewhere.pageIsBeingRead() } })
+        let pipeline = ProjectImportPipeline(notePageBeingRead: { page, _, _ in if page == nil { elsewhere.pageIsBeingRead() } })
         elsewhere.change = { try correctElsewhere(last, to: "two, corrected") }
 
         var separating = OCREngineConfiguration.default
@@ -231,7 +252,7 @@ struct RemoteDeletionDuringImportTests {
             try? context.save()
         }
         let elsewhere = Elsewhere()
-        let pipeline = ProjectImportPipeline(notePageBeingRead: { page, _ in if page != nil { elsewhere.pageIsBeingRead() } })
+        let pipeline = ProjectImportPipeline(notePageBeingRead: { page, _, _ in if page != nil { elsewhere.pageIsBeingRead() } })
         elsewhere.change = { try correctElsewhere(Fixtures.sortedPages(of: document)[2], to: "corrected") }
 
         try await pipeline.addPages(to: document, engine: EngineChoice(configuration: .default)) { scans(3) }

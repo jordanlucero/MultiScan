@@ -33,8 +33,9 @@ struct OpenProjectChangesTests {
         let container = Fixtures.container()
         let document = Fixtures.makeProject(named: "Open", texts: ["one", "two", "three"], in: container.mainContext)
         Fixtures.makeProject(named: "Other", texts: ["four"], in: container.mainContext)
-        let id = document.persistentModelID
-        var known = try #require(await StoredPage.all(ofProject: id, in: container))
+        let (id, uuid) = (document.persistentModelID, document.uuid)
+        func stored() async -> Set<PageRow>? { await PageRow.loadRows(ofProject: id, uuid: uuid, in: container).map(Set.init) }
+        var known = try #require(await stored())
         #expect(known.map(\.pageNumber).sorted() == [1, 2, 3])
 
         try elsewhere(container, "Other") { context, other in
@@ -43,7 +44,7 @@ struct OpenProjectChangesTests {
             page.document = other
             other.sortedPages.first?.isDone = true
         }
-        #expect(await StoredPage.all(ofProject: id, in: container) == known)
+        #expect(await stored() == known)
 
         let changes: [(ModelContext, Document) throws -> Void] = [
             { context, document in
@@ -63,7 +64,7 @@ struct OpenProjectChangesTests {
         ]
         for (index, change) in changes.enumerated() {
             try elsewhere(container) { try change($0, $1) }
-            let now = try #require(await StoredPage.all(ofProject: id, in: container))
+            let now = try #require(await stored())
             #expect(now != known, "change \(index)")
             known = now
         }

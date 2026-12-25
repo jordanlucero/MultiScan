@@ -13,7 +13,7 @@
 //  ## 2.0 sessions owned here
 //  - **What is drawn on top of the page** (`overlay`, a `ReviewOverlay` — see `ReviewOverlay.swift`): a mode of the viewer rather than a sheet over it. The view dims slightly, the overlay draws on the page and takes the pointer there, and the status bar at the top says what it expects. This view owns the one that is up, hands it to `ImageViewer`, and takes it down when another page comes on screen, on Cancel / Escape, or when the overlay says it is done. **Artwork capture** is the first (`ArtworkCaptureOverlay.swift`): started from the viewer's context menu (a rectangle around that spot), the Edit menu or the toolbar's Capture Artwork tool (which also end it), or an illustration's "Recapture…". On completion the reference attachment goes into the live editor (`PageTextController.insertCapture`) when the captured page is the one in it, or into the page's stored text otherwise. On iPhone the text sheet steps aside for an overlay, as it does for a sheet.
 //  - **The Line Guide** (`lineGuide`, `LineGuideOverlay.swift`) is an overlay too, but a way of looking at every page rather than something done to one, so it is kept beside `overlay`, not in it: it is on for as long as View ▸ Line Guide is (`showLineGuide`, a stored preference like the other View toggles), follows the page on screen and its editor (`followLineGuide`), is what the viewer shows whenever nothing else is up (`shownOverlay`), and leaves the iPhone's text sheet where it is — the sheet is what it follows. There the viewer is told where the sheet begins (`textSheet`), so that a line under it can be scrolled out.
-//  - **Digest** (`showDigest`) and **Page Numbering** (`showPageNumbering`) — reachable from the menu bar through `FocusedValues`. **A chapter's title is typed in the page list**, not in a dialog here: Mark Chapter Start / Edit Chapter Title (toolbar, Edit menu, page menus) call `NavigationState.beginTitlingChapter`, and this view only makes sure the list is on screen — it shows the thumbnail sidebar if it was hidden, and on iPhone opens the page grid. Digest's entry points are View ▸ Read in Digest in the menu bar (macOS and iPadOS) and the toolbar's Digest tool: a button in the iPad's bar with low visibility priority (the first thing to fold into the overflow menu when space runs out), an item of the iPhone's overflow menu, and on the Mac an optional button that starts out in the customization palette.
+//  - **Digest** (`showDigest`) and **Page Numbering** (`showPageNumbering`) — reachable from the menu bar through `FocusedValues`. **A chapter's title is typed in the page list**, not in a dialog here: Mark Chapter Start / Edit Chapter Title (toolbar, Edit menu, page menus) call `NavigationState.beginTitlingChapter`, and this view only makes sure the list is on screen — it shows the thumbnail sidebar if it was hidden, and on iPhone opens the page grid. Digest's entry points are View ▸ Read in Digest in the menu bar (macOS and iPadOS) and the toolbar's Digest tool (the menu command also opens it from Home, for the selected project): a button in the iPad's bar with low visibility priority (the first thing to fold into the overflow menu when space runs out), an item of the iPhone's overflow menu, and on the Mac an optional button that starts out in the customization palette.
 //  - **A project that is still being imported** can be open here. `activity` is the import's live state (`ProjectImportPipeline.activity(for:)`); a new project opens on the **Import Status** view (`NavigationState.showsImportStatus`), which takes the viewer's place until a page is chosen. The import inserts pages and may separate scans while the project is on screen, so this view never assumes the page list is settled: it re-reads the page order whenever the activity's `structureVersion` moves, or the pages change for any other reason (`PageOrderFollower`; `NavigationState.pagesDidChange()` stays on the page that was showing), and a page that is waiting to be read has **no** text controller — one is made the moment the page has text.
 //  - **Smart Separate after import** (`smartSeparate`) and the page operations that rewrite text behind the editor — rejoining separated pages, reading a page again, restoring Apple Vision's text (`perform`; rejoining and restoring go through `pendingOperation` and a confirmation first). All of them are offered through one `PageActions` value (`pageActions`) handed to the sidebar, the page grid, the iOS overflow menu, and — via `FocusedValues.pageActions` — the menu bar.
 //  - **Several pages at once.** The page lists can select several pages (`NavigationState.selection`, `PageSelection.swift`), and everything here that acts on "the page" acts on `NavigationState.actionPages` — the selection when there is one, else the page on screen. The operations that rewrite text take a list of pages (`PageOperation`), run through it one page after another while the spinner at the top says which pages and how far along (`OperationProgress`, with Stop), and register **one** undo action for the lot. Deleting pages and rejoining separated pages can be undone too (`NavigationState.deletePages`, `registerStructureChanges`). The export panel opens on the selected pages when asked to (`exportPages`) and can always be switched back to the whole project.
@@ -48,7 +48,13 @@ struct ReviewView: View {
     @State private var navigationState = NavigationState()
 
     /// Editing controller for the current page; rebuilt on every page switch (`loadTextController`). Owned here, not by the text panel, so the iPhone's overflow menu and Smart Cleanup can edit through it (with undo) whether or not the panel is on screen.
-    @State private var textController: PageTextController?
+    ///
+    /// ⚠️ In an object of its own and not in this view's state. A page turn sets it, right after the turn itself has updated this view, and all of it was updated once more: the split view, the page list, the toolbar. Now only what shows the editor is (the text panel; on iPhone a menu item). So nothing that runs in `body` may read `textController`.
+    @State private var editing = PageTextEditing()
+    private var textController: PageTextController? {
+        get { editing.controller }
+        nonmutating set { editing.controller = newValue }
+    }
 
     /// Smart Cleanup analysis + edits for this project.
     @State private var cleanup: SmartCleanupModel
@@ -520,12 +526,9 @@ struct ReviewView: View {
         #endif
     }
 
-    /// The split view's column visibility, derived from `showThumbnails` so the setting persists without a second copy of the state. (On the Mac the sidebar's animation is attached to that value — see `regularLayout`.)
+    /// The split view's column visibility, derived from `showThumbnails` so the setting persists without a second copy of the state. (On the Mac the sidebar's animation is attached to that value — see `regularLayout`.) By key path: a binding made of two closures is a new one each time, and the split view was updated with every update of this view.
     private var columnVisibility: Binding<NavigationSplitViewVisibility> {
-        Binding(
-            get: { showThumbnails ? .all : .detailOnly },
-            set: { showThumbnails = $0 != .detailOnly }
-        )
+        $showThumbnails.columnVisibility
     }
 
     private var regularLayout: some View {
@@ -657,7 +660,7 @@ struct ReviewView: View {
     /// **The one announcement for it**, whichever way the page was turned — a button, a command, the editor's actions, a rotor, a page marked as reviewed or deleted. A second one would cut this one off. It has the default priority, so that the next page cuts it off when pages are turned quickly.
     private func announce(_ page: Page) {
         guard page.existsInStore else { return }
-        let label = page.displayLabel
+        let label = navigationState.displayLabel(of: page)
         // As the text panel's header has it: an import may not know the page's number yet.
         let name = ImportActivity.name(of: page, otherwise: label, in: activity)?.full ?? label.importOrder
         let state = page.spokenState(hasDraftCaptures: false, reading: ImportActivity.status(of: page, in: activity))
@@ -668,7 +671,7 @@ struct ReviewView: View {
         RichTextSidebar(
             document: document,
             navigationState: navigationState,
-            textController: textController,
+            editing: editing,
             cleanup: cleanup,
             hideBottomPanels: hideBottomPanels,
             activity: activity,
@@ -1100,10 +1103,7 @@ struct ReviewView: View {
     private var overflowMenuContent: some View {
         if isCompact {
             Section("Smart Cleanup") {
-                Button { textController?.removeLineBreaks() } label: {
-                    Label("Remove Line Breaks", systemImage: "line.3.horizontal")
-                }
-                .disabled(textController == nil)
+                RemoveLineBreaksButton(editing: editing)
 
                 smartCleanupMenuItems
             }
@@ -1372,7 +1372,7 @@ struct ReviewView: View {
     // MARK: - Page actions (menus, sidebar, grid, menu bar)
 
     private var pageActions: PageActions {
-        PageActions(isPerformingOperation: isPerformingOperation, perform: carryOut)
+        PageActions(owner: ObjectIdentifier(navigationState), isCompact: isCompact, isPerformingOperation: isPerformingOperation, perform: carryOut)
     }
 
     /// Everything the page menus can ask this view to do. Rejoining and restoring Apple Vision's text go through `pendingOperation` so the user confirms first; reading a page again starts at once — it can be undone.
@@ -1785,17 +1785,24 @@ struct ReviewView: View {
         let (session, projectName) = (session, document.name)
         // Claimed now, while the picker's grant is fresh — this addition may wait behind another.
         let accessed = urls.filter { $0.startAccessingSecurityScopedResource() }
+        let files = QueuedFiles(urls)
         // "Which model?" is asked once per addition, and now — not when the addition's turn comes: several additions queued in a row each ask as they are queued.
         let engine = pipeline.makeEngineChoice(asksForModel: modelQuestionKey.take())
         enqueueAddition {
-            defer { for url in accessed { url.stopAccessingSecurityScopedResource() } }
+            defer {
+                // When the project went away first, nothing has read them.
+                files.release()
+                for url in accessed { url.stopAccessingSecurityScopedResource() }
+            }
             await addPages(at: insertion, engine: engine, session: session, projectName: projectName) {
                 // A PDF that can't be opened is reported; the rest of the selection is still added.
-                let prepared = try await pipeline.prepare(urls: urls, toleratingFailures: true, onEstimate: ProjectImportPipeline.announceEstimate)
+                guard let prepared = try await pipeline.prepare(files, toleratingFailures: true, onEstimate: ProjectImportPipeline.announceEstimate) else {
+                    return ProjectImportPipeline.PreparedImport(images: [], suggestedName: nil)
+                }
                 await reportImportFailures(prepared.failures, session: session, projectName: projectName)
                 // A folder without a scan in it, say. Nothing would be added and nothing said.
                 if prepared.images.isEmpty, prepared.failures.isEmpty { throw ProjectImportPipeline.ImportError.noImages }
-                return prepared.images
+                return prepared
             }
         }
     }
@@ -1810,13 +1817,13 @@ struct ReviewView: View {
                 ProjectImportPipeline.announceEstimate(prepared.images.count)
                 await reportImportFailures(prepared.failures, session: session, projectName: projectName)
                 if prepared.images.isEmpty, prepared.failures.isEmpty { throw ProjectImportPipeline.ImportError.noImages }
-                return prepared.images
+                return prepared
             }
         }
     }
 
     /// Reads the files when the addition's turn in the import queue comes (`input`), puts the pages into the project and has them read. No `insertion` appends. Returns when the last page has been read; the view follows along through the import's activity in the meantime.
-    private func addPages(at insertion: PageInsertion?, engine: EngineChoice, session: ReviewSession, projectName: String, input: @escaping @MainActor () async throws -> [(data: Data, fileName: String)]) async {
+    private func addPages(at insertion: PageInsertion?, engine: EngineChoice, session: ReviewSession, projectName: String, input: @escaping @MainActor () async throws -> ProjectImportPipeline.PreparedImport) async {
         do {
             try await pipeline.addPages(
                 to: document,
@@ -1880,6 +1887,28 @@ private func announceUninterrupted(_ text: String) {
     AccessibilityNotification.Announcement(announcement).post()
 }
 
+private extension Bool {
+    /// Whether the page list is shown, as the split view puts it.
+    var columnVisibility: NavigationSplitViewVisibility {
+        get { self ? .all : .detailOnly }
+        set { self = newValue != .detailOnly }
+    }
+}
+
+#if os(iOS)
+/// The overflow menu's Remove Line Breaks. A view of its own because it follows the editor, which the review view doesn't (`ReviewView.editing`).
+private struct RemoveLineBreaksButton: View {
+    let editing: PageTextEditing
+
+    var body: some View {
+        Button { editing.controller?.removeLineBreaks() } label: {
+            Label("Remove Line Breaks", systemImage: "line.3.horizontal")
+        }
+        .disabled(editing.controller == nil)
+    }
+}
+#endif
+
 /// Whether the project a `ReviewView` was made for is still open in it. An object, so that work which outlives the view can ask.
 private final class ReviewSession {
     var isClosed = false
@@ -1907,7 +1936,7 @@ private struct PageOrderFollower: ViewModifier {
     private let syncMonitor = CloudSyncMonitor.shared
 
     /// The project's pages when the store was last asked during a download, and the asking.
-    @State private var stored: Set<StoredPage>?
+    @State private var stored: Set<PageRow>?
     @State private var look: Task<Void, Never>?
 
     /// Core Data's; SwiftData has none. A download posts many.
@@ -1932,10 +1961,10 @@ private struct PageOrderFollower: ViewModifier {
     /// Looks the pages up again if the download has brought something for this project. Most of what comes down belongs to others, and looking up the 3,000 pages of a large one takes 60 to 85 ms of the main actor (M5 Pro): once a second for as long as a first download runs, that is several dropped frames each time. What changes while it is asking is found the next time, or when the download has ended.
     private func lookForChanges() {
         guard look == nil, document.isLive, let container = document.modelContext?.container else { return }
-        let id = document.persistentModelID
+        let (id, uuid) = (document.persistentModelID, document.uuid)
         look = Task {
             defer { look = nil }
-            guard let now = await StoredPage.all(ofProject: id, in: container), now != stored else { return }
+            guard let now = await PageRow.loadRows(ofProject: id, uuid: uuid, in: container).map(Set.init), now != stored else { return }
             stored = now
             lookUpPages()
         }
@@ -1945,34 +1974,6 @@ private struct PageOrderFollower: ViewModifier {
         guard document.existsInStore else { return }
         document.refetchWithPages()
         navigationState.pagesDidChange()
-    }
-}
-
-/// A page as it is in the store, as far as the page lists show it. Tells whether a download has brought something for a project, without the pages on screen being looked up again (`PageOrderFollower`).
-nonisolated struct StoredPage: Hashable, Sendable {
-    let id: PersistentIdentifier
-    let pageNumber: Int
-    let isDone: Bool
-    let chapterTitle: String?
-    /// The device that imported the project finds them last, when the pages are here already (`PageNumberDetector`).
-    let printedNumber: String?
-    let printedNumberOrigin: Int
-    /// Moves with the page's text.
-    let lastModified: Date
-
-    /// - Returns: `nil` when the store can't be asked.
-    @concurrent
-    static func all(ofProject id: PersistentIdentifier, in container: ModelContainer) async -> Set<StoredPage>? {
-        let context = ModelContext(container)
-        var descriptor = FetchDescriptor<Page>(predicate: #Predicate { $0.document?.persistentModelID == id })
-        descriptor.propertiesToFetch = [\.pageNumber, \.isDone, \.sectionTitle, \.printedNumber, \.printedNumberOriginRaw, \.lastModified]
-        guard let pages = try? context.fetch(descriptor) else { return nil }
-        return Set(pages.map {
-            StoredPage(
-                id: $0.persistentModelID, pageNumber: $0.pageNumber, isDone: $0.isDone, chapterTitle: $0.sectionTitle,
-                printedNumber: $0.printedNumber, printedNumberOrigin: $0.printedNumberOriginRaw, lastModified: $0.lastModified
-            )
-        })
     }
 }
 
@@ -2378,30 +2379,6 @@ private struct PageCountSubtitle: ViewModifier {
     }
 }
 #endif
-
-// MARK: - Presentation helpers
-
-/// Digest: full-screen on iPhone, a large sheet elsewhere.
-private struct DigestPresentation<Digest: View>: ViewModifier {
-    @Binding var isPresented: Bool
-    let isCompact: Bool
-    let onDismiss: () -> Void
-    @ViewBuilder let digest: () -> Digest
-
-    func body(content: Content) -> some View {
-        #if os(iOS)
-        if isCompact {
-            content.fullScreenCover(isPresented: $isPresented, onDismiss: onDismiss, content: digest)
-        } else {
-            content.sheet(isPresented: $isPresented, onDismiss: onDismiss) {
-                digest().presentationSizing(.page)
-            }
-        }
-        #else
-        content.sheet(isPresented: $isPresented, onDismiss: onDismiss, content: digest)
-        #endif
-    }
-}
 
 // MARK: - Accessibility Rotors
 

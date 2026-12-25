@@ -429,7 +429,8 @@ struct SmartCleanupStalenessTests {
     }
 
     /// Another device can bring the pages and the cache out of step more than once while a project is open.
-    @Test func aCacheThatStopsMatchingIsRebuiltEveryTime() async throws {
+    /// A text that is ahead of the cache is analyzed as it is, and the cache is left to whoever is typing. One that doesn't match the pages in any other way is made again.
+    @Test func aCacheThatStopsMatchingIsMendedOrRebuiltEveryTime() async throws {
         let document = Fixtures.makeProject(texts: chapter, in: container.mainContext)
         let model = SmartCleanupModel(document: document)
         defer { model.scheduleAnalysis(forPage: nil) }
@@ -440,6 +441,15 @@ struct SmartCleanupStalenessTests {
             // A page edited elsewhere: its text arrives, the cache doesn't.
             Fixtures.sortedPages(of: document)[round].attributedText = NSAttributedString(string: "Edited \(round)", attributes: [.font: PageTextStyle.storageFont])
             #expect(TextExportCacheService.loadFreshCache(from: document) == nil)
+            #expect(await model.structure() != nil)
+            #expect(document.textExportCache == first)
+        }
+        for _ in 1...2 {
+            // A page was added elsewhere, and the cache that came is the one from before.
+            var short = try #require(TextExportCacheService.loadCache(from: document))
+            short.pages.removeLast()
+            TextExportCacheService.saveCache(short, to: document)
+            model.forgetAnalysis()
             #expect(await model.structure() != nil)
             #expect(TextExportCacheService.loadFreshCache(from: document) != nil)
         }
@@ -461,9 +471,10 @@ struct SmartCleanupStalenessTests {
         #expect(await model.structure() == nil)
         #expect(document.textExportCache == before)
 
+        // (`NavigationState.finishBatch` writes it then.)
         model.isCacheBehind = false
         #expect(await model.structure() != nil)
-        #expect(TextExportCacheService.loadFreshCache(from: document) != nil)
+        #expect(document.textExportCache == before)
     }
 }
 

@@ -265,6 +265,98 @@ struct ImportPlanTests {
         #expect(dated.images.map(\.fileName) == ["001i.jpg", "002i.jpg", "001j.jpg", "002j.jpg", "001f.jpg", "002f.jpg"])
     }
 
+    // MARK: Chapters from folders
+
+    /// What `prepare` makes of `urls`: each page's file name, behind the title of the chapter it opens, if any.
+    private func outline(_ urls: [URL]) async throws -> [String] {
+        try await ProjectImportPipeline.shared.prepare(urls: urls, toleratingFailures: true).images.map { scan in
+            (scan.chapterTitle.map { "[\($0)] " } ?? "") + scan.fileName
+        }
+    }
+
+    @Test("Each subfolder is a chapter, whatever its files are")
+    func subfoldersBecomeChapters() async throws {
+        let directory = try ImportFixtures.directory()
+        defer { ImportFixtures.remove(directory) }
+        let book = try ImportFixtures.folder("Book", in: directory)
+        try ImportFixtures.file("Appendix.jpg", in: book)
+        let tenth = try ImportFixtures.folder("Chapter 10", in: book)
+        try ImportFixtures.file("1.jpg", contents: ImportFixtures.tiff([(CGSize(width: 40, height: 60), 1), (CGSize(width: 40, height: 60), 1)]), in: tenth)
+        let second = try ImportFixtures.folder("Chapter 2", in: book)
+        try ImportFixtures.pdf("1.pdf", pageCount: 2, in: second)
+        try ImportFixtures.file("2.jpg", in: second)
+        // Nothing to import in these, and so no chapters.
+        _ = try ImportFixtures.folder("Chapter 3", in: book)
+        try ImportFixtures.file("notes.txt", in: try ImportFixtures.folder("Chapter 4", in: book))
+
+        let pages = try await outline([book])
+        #expect(pages.count == 6)
+        #expect(Array(pages.prefix(4)) == ["Appendix.jpg", "[Chapter 2] Page 1", "Page 2", "2.jpg"])
+        // One file with two pages opens its chapter once.
+        #expect(pages[4].hasPrefix("[Chapter 10] 1.jpg"))
+        #expect(pages[5].hasPrefix("1.jpg"))
+
+        // A folder without subfolders has no chapters.
+        #expect(try await outline([second]) == ["Page 1", "Page 2", "2.jpg"])
+    }
+
+    @Test("Loose files behind a subfolder aren't taken into its chapter")
+    func looseFilesAreNotInTheChapterBefore() async throws {
+        let directory = try ImportFixtures.directory()
+        defer { ImportFixtures.remove(directory) }
+        let book = try ImportFixtures.folder("Book", in: directory)
+        try ImportFixtures.file("a.jpg", in: try ImportFixtures.folder("Body", in: book))
+        try ImportFixtures.file("Cover.jpg", in: book)
+        try ImportFixtures.file("Index.jpg", in: book)
+        #expect(try await outline([book]) == ["[Body] a.jpg", "[Cover] Cover.jpg", "Index.jpg"])
+    }
+
+    @Test("A folder in a subfolder is named with the way to it")
+    func nestedFoldersAreNamedWithTheirPath() async throws {
+        let directory = try ImportFixtures.directory()
+        defer { ImportFixtures.remove(directory) }
+        let book = try ImportFixtures.folder("Book", in: directory)
+        for part in ["Part 1", "Part 2"] {
+            let folder = try ImportFixtures.folder(part, in: book)
+            try ImportFixtures.file("0.jpg", in: folder)
+            try ImportFixtures.file("1.jpg", in: try ImportFixtures.folder("Scans", in: folder))
+        }
+        #expect(try await outline([book]) == ["[Part 1] 0.jpg", "[Part 1 — Scans] 1.jpg", "[Part 2] 0.jpg", "[Part 2 — Scans] 1.jpg"])
+    }
+
+    @Test("Folders picked side by side are chapters too, also when they have the same name; files picked by themselves aren't")
+    func pickedFoldersBecomeChapters() async throws {
+        let directory = try ImportFixtures.directory()
+        defer { ImportFixtures.remove(directory) }
+        let folders = try ["First", "Second"].map { parent in
+            let folder = try ImportFixtures.folder("Scans", in: try ImportFixtures.folder(parent, in: directory))
+            try ImportFixtures.file("\(parent).jpg", in: folder)
+            return folder
+        }
+        #expect(try await outline(folders) == ["[Scans] First.jpg", "[Scans] Second.jpg"])
+
+        let files = try ["1.jpg", "2.jpg"].map { try ImportFixtures.file($0, in: directory) }
+        #expect(try await outline(files) == ["1.jpg", "2.jpg"])
+    }
+
+    @Test("A file that can't be read costs its chapter neither the title nor its place")
+    func anUnreadableFileKeepsTheChapter() async throws {
+        let directory = try ImportFixtures.directory()
+        defer { ImportFixtures.remove(directory) }
+        let book = try ImportFixtures.folder("Book", in: directory)
+        let broken = Data("not a pdf".utf8)
+        // The first file of its chapter.
+        let one = try ImportFixtures.folder("One", in: book)
+        try ImportFixtures.file("1.pdf", contents: broken, in: one)
+        try ImportFixtures.file("2.jpg", in: one)
+        // All there is of a chapter, in the middle of the one it is in.
+        let two = try ImportFixtures.folder("Two", in: book)
+        try ImportFixtures.file("1.jpg", in: two)
+        try ImportFixtures.file("1.pdf", contents: broken, in: try ImportFixtures.folder("2", in: two))
+        try ImportFixtures.file("3.jpg", in: two)
+        #expect(try await outline([book]) == ["[One] 2.jpg", "[Two] 1.jpg", "3.jpg"])
+    }
+
     // MARK: Files that can't be read
 
     @Test("Scans that are gone or can't be read are reported, in one notice")
@@ -505,6 +597,112 @@ struct ImportQueueTests {
         #expect(reported.contains { $0.title.contains("Broken \(tag).pdf") && $0.message == PDFImportError.cannotLoad.localizedDescription })
     }
 
+    @Test("Subfolders are chapters in the project, and in one they are added to, unless its own pages would end up in them", .timeLimit(.minutes(2)))
+    func subfoldersBecomeChapterMarks() async throws {
+        let directory = try ImportFixtures.directory()
+        defer { ImportFixtures.remove(directory) }
+        let tag = String(UUID().uuidString.prefix(8))
+        let scan = Fixtures.jpegData(Fixtures.scanImage(width: 120, height: 160, columns: []))
+        func book(_ name: String, chapters: [String]) throws -> URL {
+            let book = try ImportFixtures.folder(name, in: directory)
+            for chapter in chapters {
+                let folder = try ImportFixtures.folder(chapter, in: book)
+                for number in 1...2 { try ImportFixtures.file("\(number).jpg", contents: scan, in: folder) }
+            }
+            return book
+        }
+        func titles(_ document: Document) -> [String?] { Fixtures.sortedPages(of: document).map { $0.chapterMark?.title } }
+
+        let pipeline = ProjectImportPipeline()
+        await pipeline.importProjects(from: [try book("Book \(tag)", chapters: ["A", "B"])])
+        let made = try projects(tagged: tag)
+        defer { delete(made) }
+        let document = try #require(made.first)
+        #expect(titles(document) == ["A", nil, "B", nil])
+        // The user's own words, not a guess of the app's.
+        #expect(Fixtures.sortedPages(of: document).allSatisfy { !$0.sectionTitleIsAutomatic })
+
+        let more = try book("More", chapters: ["C", "D"])
+        func add(after number: Int?) async throws {
+            let anchor = number.map { number in PageInsertion(.after, Fixtures.sortedPages(of: document)[number - 1]) }
+            try await pipeline.addPages(to: document, insertion: anchor, engine: EngineChoice(configuration: .default)) {
+                try await pipeline.prepare(urls: [more])
+            }
+        }
+        // On the end.
+        try await add(after: nil)
+        #expect(titles(document) == ["A", nil, "B", nil, "C", nil, "D", nil])
+        // Between two chapters.
+        try await add(after: 2)
+        #expect(titles(document) == ["A", nil, "C", nil, "D", nil, "B", nil, "C", nil, "D", nil])
+        // In the middle of A, whose second page would be in D.
+        try await add(after: 1)
+        #expect(titles(document) == ["A", nil, nil, nil, nil, nil, "C", nil, "D", nil, "B", nil, "C", nil, "D", nil])
+    }
+
+    // MARK: Files that go away while their import waits
+
+    /// Queues `urls` behind an import that doesn't end, deletes them, and lets the queue go on.
+    private func importDeleting(_ urls: [URL], holding: @escaping ([URL]) -> QueuedFiles) async throws -> ProjectImportPipeline {
+        var held: [QueuedFiles] = []
+        let pipeline = ProjectImportPipeline(holdFiles: { urls in
+            let files = holding(urls)
+            held.append(files)
+            return files
+        })
+        let (hold, release) = AsyncStream<Never>.makeStream()
+        let first = Task {
+            try await pipeline.importQueuedProject(engine: EngineChoice(configuration: .default)) {
+                for await _ in hold {}
+                return nil
+            }
+        }
+        while pipeline.pendingProjects.isEmpty { await Task.yield() }
+        let importing = Task { await pipeline.importProjects(from: urls) }
+        while pipeline.pendingProjects.count < 2 { await Task.yield() }
+        for files in held { _ = await files.urls() }
+        for url in urls { try FileManager.default.removeItem(at: url) }
+        release.finish()
+        _ = try await first.value
+        await importing.value
+        return pipeline
+    }
+
+    @Test("Files deleted while their import waits are imported all the same", .timeLimit(.minutes(2)))
+    func deletedFilesAreImported() async throws {
+        let directory = try ImportFixtures.directory()
+        defer { ImportFixtures.remove(directory) }
+        let tag = String(UUID().uuidString.prefix(8))
+        let folder = try ImportFixtures.folder("Book \(tag)", in: directory)
+        let scan = Fixtures.jpegData(Fixtures.scanImage(width: 120, height: 160, columns: []))
+        try ImportFixtures.file("1.jpg", contents: scan, in: try ImportFixtures.folder("One", in: folder))
+        let pdf = try ImportFixtures.pdf("Lease \(tag).pdf", pageCount: 2, in: directory)
+
+        let pipeline = try await importDeleting([folder, pdf]) { QueuedFiles($0) }
+        let made = try projects(tagged: tag)
+        defer { delete(made) }
+        #expect(made.map(\.name) == ["Book \(tag)", "Lease \(tag)"])
+        #expect(made.map(\.totalPages) == [1, 2])
+        #expect(made.first.map { Fixtures.sortedPages(of: $0).map(\.sectionTitle) } == ["One"])
+        #expect(pipeline.notices.isEmpty)
+    }
+
+    @Test("Deleted files that were too large to hold are passed over without a word", .timeLimit(.minutes(2)))
+    func deletedLargeFilesArePassedOver() async throws {
+        let directory = try ImportFixtures.directory()
+        defer { ImportFixtures.remove(directory) }
+        let tag = String(UUID().uuidString.prefix(8))
+        let folder = try ImportFixtures.folder("Book \(tag)", in: directory)
+        try ImportFixtures.file("1.jpg", in: folder)
+        let pdf = try ImportFixtures.pdf("Lease \(tag).pdf", pageCount: 1, in: directory)
+
+        let copies = CountedCopies(limit: 0)
+        let pipeline = try await importDeleting([folder, pdf]) { QueuedFiles($0, copies: copies, clones: false) }
+        #expect(try projects(tagged: tag).isEmpty)
+        #expect(pipeline.notices.isEmpty)
+        #expect(pipeline.pendingProjects.isEmpty)
+    }
+
     // MARK: Cancelling
 
     private func projects(tagged tag: String) throws -> [Document] {
@@ -527,7 +725,12 @@ struct ImportQueueTests {
         let urls = try ["A", "B", "C"].map { try ImportFixtures.pdf("\($0) \(tag).pdf", pageCount: 1, in: directory) }
 
         // Something shared is being read, and holds the queue up.
-        let pipeline = ProjectImportPipeline()
+        var held: [QueuedFiles] = []
+        let pipeline = ProjectImportPipeline(holdFiles: { urls in
+            let files = QueuedFiles(urls)
+            held.append(files)
+            return files
+        })
         let (hold, release) = AsyncStream<Never>.makeStream()
         let shared = Task {
             try await pipeline.importQueuedProject(engine: EngineChoice(configuration: .default)) {
@@ -547,10 +750,15 @@ struct ImportQueueTests {
         let a = try #require(pipeline.pendingProjects.first { $0.name == "A \(tag)" })
         let b = try #require(pipeline.pendingProjects.first { $0.name == "B \(tag)" })
         #expect(b.canBeCancelled)
+        let copy = try #require(await held.first { $0.originals == [urls[1]] }?.urls().first)
+        #expect(copy != urls[1])
+        #expect(FileManager.default.fileExists(atPath: copy.path))
         #expect(pipeline.cancelPending(b.id))
         // Its card goes at once, and not when its turn would have come.
         #expect(pipeline.pendingProjects.map(\.name) == [nil, "A \(tag)", "C \(tag)"])
         #expect(!pipeline.cancelPending(b.id))
+        // Nor is its file kept any longer. (Deleted off the main actor: this ends at the time limit if it isn't.)
+        while FileManager.default.fileExists(atPath: copy.path) { try await Task.sleep(for: .milliseconds(10)) }
 
         release.finish()
         #expect(try await shared.value == nil)
@@ -593,6 +801,94 @@ struct ImportQueueTests {
         #expect(made.map(\.name) == ["B \(tag)"])
         #expect(pipeline.pendingProjects.isEmpty)
         #expect(pipeline.notices.isEmpty)
+    }
+}
+
+/// The copies an import reads when its turn comes (QueuedFiles.swift).
+@Suite("Files of waiting imports")
+struct QueuedFilesTests {
+
+    private func isThere(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
+
+    /// `release` returns before the copies are gone.
+    private func waitUntilGone(_ url: URL) async throws {
+        while isThere(url) { try await Task.sleep(for: .milliseconds(10)) }
+    }
+
+    @Test("Copies keep their names and their order, and go when they are released", .timeLimit(.minutes(1)))
+    func copiesStandInForTheFiles() async throws {
+        let directory = try ImportFixtures.directory()
+        defer { ImportFixtures.remove(directory) }
+        let folders = try ["A", "B"].map { parent in
+            let folder = try ImportFixtures.folder("Scans", in: try ImportFixtures.folder(parent, in: directory))
+            try ImportFixtures.file("\(parent).jpg", in: folder)
+            return folder
+        }
+        // The link goes on working when what it leads to is deleted.
+        let target = try ImportFixtures.file("target.jpg", contents: Data([7]), in: directory)
+        let link = directory.appending(path: "link.jpg")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+
+        let files = QueuedFiles(folders + [link])
+        let urls = await files.urls()
+        try FileManager.default.removeItem(at: target)
+        for folder in folders { try FileManager.default.removeItem(at: folder) }
+        #expect(urls.map(\.lastPathComponent) == ["Scans", "Scans", "link.jpg"])
+        #expect(isThere(urls[0].appending(path: "A.jpg")))
+        #expect(isThere(urls[1].appending(path: "B.jpg")))
+        #expect(try Data(contentsOf: urls[2]) == Data([7]))
+
+        files.release()
+        for url in urls { try await waitUntilGone(url) }
+    }
+
+    @Test("What is too large is read where it is, and left out once it is gone; what was never there is still asked for")
+    func largeFilesStayWhereTheyAre() async throws {
+        let directory = try ImportFixtures.directory()
+        defer { ImportFixtures.remove(directory) }
+        let kept = try ImportFixtures.file("kept.jpg", contents: Data(count: 200), in: directory)
+        let deleted = try ImportFixtures.file("deleted.jpg", contents: Data(count: 200), in: directory)
+        let small = try ImportFixtures.file("small.jpg", contents: Data(count: 100), in: directory)
+        let missing = directory.appending(path: "missing.jpg")
+
+        let files = QueuedFiles([kept, deleted, small, missing], copies: CountedCopies(limit: 150), clones: false)
+        defer { files.release() }
+        _ = await files.urls()
+        try FileManager.default.removeItem(at: deleted)
+        try FileManager.default.removeItem(at: small)
+        let urls = await files.urls()
+        #expect(urls.map(\.lastPathComponent) == ["kept.jpg", "small.jpg", "missing.jpg"])
+        #expect(urls.first == kept)
+        #expect(urls.last == missing)
+        #expect(isThere(urls[1]))
+    }
+
+    @Test("The limit is for the whole queue, and what is released makes room again", .timeLimit(.minutes(1)))
+    func theLimitIsShared() async throws {
+        let directory = try ImportFixtures.directory()
+        defer { ImportFixtures.remove(directory) }
+        // What a folder holds counts, however deep.
+        let folder = try ImportFixtures.folder("Scans", in: directory)
+        try ImportFixtures.file("1.jpg", contents: Data(count: 60), in: try ImportFixtures.folder("One", in: folder))
+        let file = try ImportFixtures.file("2.jpg", contents: Data(count: 60), in: directory)
+        let copies = CountedCopies(limit: 100)
+
+        let first = QueuedFiles([folder], copies: copies, clones: false)
+        let copy = try #require(await first.urls().first)
+        #expect(copy != folder)
+        let second = QueuedFiles([file], copies: copies, clones: false)
+        #expect(await second.urls() == [file])
+        second.release()
+
+        first.release()
+        try await waitUntilGone(copy)
+        // The count follows right after.
+        var isCopied = false
+        while !isCopied {
+            let third = QueuedFiles([file], copies: copies, clones: false)
+            isCopied = await third.urls() != [file]
+            third.release()
+        }
     }
 }
 

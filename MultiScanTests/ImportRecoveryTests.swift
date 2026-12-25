@@ -545,7 +545,7 @@ struct ImportRecoveryTests {
                 notedWhileReading.append(noted)
                 return isInFront
             })
-        }, presence: presence, notePageBeingRead: { page, _ in noted = page })
+        }, presence: presence, notePageBeingRead: { page, _, _ in noted = page })
         let uuid = try await pipeline.createProject(
             named: "Held \(UUID().uuidString.prefix(8))",
             images: [(data: Self.textScan("FIRST"), fileName: "a.jpg")],
@@ -776,6 +776,46 @@ struct ImportJournalRecoveryTests {
         entry.currentPageID = pages[1]
         #expect(ImportJournal.pageToGiveUp(in: &entry, pending: [pages[2]]) == nil)
         #expect(entry.interruptedPageIDs == [pages[1]])
+    }
+
+    /// Several pages are looked at together, and any of them may be what ended the app. Read by themselves the next time, only the one that does it again is given up on.
+    @Test func pagesLookedAtTogetherAreSuspectedTogether() throws {
+        let defaults = Fixtures.defaults("ImportJournalRecovery-ahead")
+        let project = UUID()
+        let pages = [UUID(), UUID(), UUID(), UUID()]
+        ImportJournal.set(entry(), for: project, in: defaults)
+        ImportJournal.setCurrentPage(pages[0], ahead: [pages[1], pages[2]], for: project, in: defaults)
+        var entry = try #require(ImportJournal.load(from: defaults)[project])
+
+        #expect(ImportJournal.pageToGiveUp(in: &entry, pending: pages) == nil)
+        #expect(entry.interruptedPageIDs == [pages[1], pages[2], pages[0]])
+        #expect(entry.currentPageID == nil && entry.aheadPageIDs == nil)
+
+        // The second one it was.
+        entry.currentPageID = pages[1]
+        #expect(ImportJournal.pageToGiveUp(in: &entry, pending: pages) == pages[1])
+        #expect(entry.interruptedPageIDs == [pages[2], pages[0]])
+
+        // Ended with nothing being read but a page ahead, which has been read since.
+        var other = self.entry()
+        other.aheadPageIDs = [pages[3]]
+        #expect(ImportJournal.pageToGiveUp(in: &other, pending: [pages[0]]) == nil)
+        #expect(other.interruptedPageIDs == nil && other.aheadPageIDs == nil)
+    }
+
+    @Test func quittingSaysNothingAboutThePagesBeingRead() throws {
+        let defaults = Fixtures.defaults("ImportJournalRecovery-quit")
+        let project = UUID()
+        let (suspect, pages) = (UUID(), [UUID(), UUID()])
+        var entry = entry()
+        entry.interruptedPageIDs = [suspect]
+        ImportJournal.set(entry, for: project, in: defaults)
+        ImportJournal.setCurrentPage(pages[0], ahead: [pages[1]], for: project, in: defaults)
+
+        ImportJournal.forgetPagesBeingRead(in: defaults)
+        var stored = try #require(ImportJournal.load(from: defaults)[project])
+        #expect(ImportJournal.pageToGiveUp(in: &stored, pending: pages + [suspect]) == nil)
+        #expect(stored.interruptedPageIDs == [suspect])
     }
 
     @Test func aPageThatIsReadStartsTheCountOfLaunchesOver() throws {

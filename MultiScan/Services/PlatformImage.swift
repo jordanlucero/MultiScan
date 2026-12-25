@@ -457,9 +457,14 @@ final class ThumbnailCache {
 
     private let cache: NSCache<KeyBox, Entry> = {
         let cache = NSCache<KeyBox, Entry>()
-        cache.countLimit = 800
+        cache.totalCostLimit = byteLimit
         return cache
     }()
+
+    /// How much memory the thumbnails may take, by what the device has: 100 MB with 4 GB, 400 MB at most. One takes about half a megabyte, so that is some two hundred on the smallest iPhone and all of an ordinary book on a Mac. A thumbnail that had to go is decoded again when it is scrolled to, in about a millisecond and off the main actor, and looks the same.
+    ///
+    /// By bytes and not by number: 800 of them, the limit before, came to 375 MB on every device.
+    private static let byteLimit = Int(min(ProcessInfo.processInfo.physicalMemory / 40, 400 << 20))
 
     private init() {}
 
@@ -468,7 +473,7 @@ final class ThumbnailCache {
     }
 
     func store(_ image: CGImage, for key: Key) {
-        cache.setObject(Entry(image), forKey: KeyBox(key))
+        cache.setObject(Entry(image), forKey: KeyBox(key), cost: image.bytesPerRow * image.height)
     }
 
     /// Decodes thumbnail bytes into a bitmap that is ready to draw (EXIF orientation applied, pixels decoded now rather than at first draw), off the main actor.

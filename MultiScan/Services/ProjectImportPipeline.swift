@@ -18,7 +18,14 @@
 //
 //  ## Home's import queue
 //  What Home is handed (file picker, drop, Photos picker) goes through `importProjects(from:)` / `importProject(fromPhotos:)`, which decide how many projects the input makes (`ImportPlan`: every PDF picked or dropped directly is its own project; images and folders go into one project together). Each project waiting for its turn is a `PendingProject` (Home shows a placeholder card), and anything the user should hear about — a file type MultiScan can't read, a PDF that wouldn't open, pages that couldn't be read — is an `ImportNotice`. A notice never holds the queue up: it is posted and the rest of the import carries on.
+//  The files that were picked can be moved or deleted while their import waits: it reads copies made as it was queued (QueuedFiles.swift). So do pages waiting to be added to an open project.
 //  A project that was asked for on Home can be called off for as long as it is a placeholder card (`cancelPending(_:)`). From the moment it has a card of its own it is stopped by deleting it.
+//
+//  ## Folders become chapters
+//  Pages that were in a subfolder open a chapter named after it, and folders picked side by side count as subfolders. The scan of the files works it out (`FilePlace.chapterTitle`), `prepare` puts the title on the first page of each chapter (`ImportedScan.chapterTitle`), and the mark goes in along with the page. From then on it is a mark like one made by hand: `ChapterMark.isAutomatic` is for what the app guessed from the text, which a later guess may take back.
+//  - Pages in front of the first subfolder have no chapter. A chapter lasts until the next one begins, so loose files *behind* a subfolder would be taken for part of it: they get a chapter of their own, named after the first of them, the only name there is.
+//  - A folder in a subfolder is named with the way to it, "Part One — Chapter 1". By its own name alone, "Chapter 1/Scans" and "Chapter 2/Scans" would both be "Scans".
+//  - Pages added in the middle of a chapter join it, as pages do that are dragged there (ChapterSections.swift), and no chapters are made: the last of them would take over the pages behind (`importAdditionalPages`). Nor are any made in the middle of pages without a chapter.
 //
 //  ## When saving fails
 //  Before anything is inserted the import asks whether the store takes it and whether there is room (`PageSeparationService.makeSureItCanBeSaved`): what was waiting to be inserted when a save failed can't be taken back (`StoreSaving.swift`). Pages that can't go in end the import with that reason, and nothing is left of it: a new project is discarded, and the pages of an addition that did go in are taken out again (`takeOutInsertedPages`), so that the user can add the same files once more. For a new project the first thing written is this device's own record, which finds out the same (`recordDevice`). A two-page scan is asked about as well before it is separated, because that inserts a page; if the answer is no, it stays one page with its text, and the import says so at the end (`unseparatedNotice`).
@@ -42,9 +49,17 @@ import UniformTypeIdentifiers
 final class ProjectImportPipeline {
     static let shared = ProjectImportPipeline()
 
+    /// The image of one page on its way into a project.
+    nonisolated struct ImportedScan: Sendable {
+        let data: Data
+        let fileName: String
+        /// The chapter this page opens, when the folders the files were in make one (see the file comment).
+        var chapterTitle: String?
+    }
+
     /// Images ready for OCR plus naming hints gathered while scanning the input.
     nonisolated struct PreparedImport: Sendable {
-        let images: [(data: Data, fileName: String)]
+        let images: [ImportedScan]
         let suggestedName: String?
         /// What the caller should tell the user: files that were left out because they couldn't be read (only when `prepare` was asked to tolerate failures — otherwise the first such failure is thrown), and — always — PDFs that were imported without some of their pages (`isPartial`).
         var failures: [ImportFailure] = []
@@ -165,8 +180,8 @@ final class ProjectImportPipeline {
     /// Projects Home asked for that don't have a `Document` yet, in the order they will be created.
     private(set) var pendingProjects: [PendingProject] = []
 
-    /// The jobs of the projects asked for on Home, by `PendingProject.id`, while they are waiting or running.
-    @ObservationIgnored private var homeJobs: [UUID: Task<Void, Error>] = [:]
+    /// The jobs of the projects asked for on Home, by `PendingProject.id`, while they are waiting or running, and the files each is to read.
+    @ObservationIgnored private var homeJobs: [UUID: (task: Task<Void, Error>, files: QueuedFiles?)] = [:]
     /// The projects among them that were called off.
     @ObservationIgnored private var cancelledProjects: Set<UUID> = []
 
@@ -200,7 +215,8 @@ final class ProjectImportPipeline {
     @ObservationIgnored private let isResponding: (OCREngineConfiguration) async -> Bool
     @ObservationIgnored private let makeTranscriber: (OCREngineConfiguration) -> (any PageTranscribing)?
     @ObservationIgnored private let presence: AppPresence
-    @ObservationIgnored private let notePageBeingRead: (_ page: UUID?, _ project: UUID) -> Void
+    @ObservationIgnored private let holdFiles: ([URL]) -> QueuedFiles
+    @ObservationIgnored private let notePageBeingRead: (_ page: UUID?, _ ahead: [UUID], _ project: UUID) -> Void
 
     /// The app has one, `shared`. Tests make their own.
     /// - Parameters:
@@ -213,7 +229,8 @@ final class ProjectImportPipeline {
     ///   - isResponding: whether a model server answers. Under test every server does; a test about one that doesn't says so.
     ///   - makeTranscriber: where the model that reads the pages comes from. A test hands in one that needs no model.
     ///   - presence: whether the app is in front. A test hands in one that isn't.
-    ///   - notePageBeingRead: names a project's page in the journal, or none (`noteReading`). Tests don't write to the journal; one about these notes takes them itself.
+    ///   - holdFiles: keeps the files picked on Home until they are read. A test hands in one that finds them too large.
+    ///   - notePageBeingRead: names a project's page in the journal, or none, and the pages looked at ahead of their turn (`noteReading`). Tests don't write to the journal; one about these notes takes them itself.
     init(
         save: @escaping (ModelContext) throws -> Void = { try $0.save() },
         makeSureItCanBeSaved: @escaping (_ document: Document, _ bytes: Int, _ largest: Int, ModelContext) throws -> Void = { try PageSeparationService.makeSureItCanBeSaved($0, writing: $1, largest: $2, in: $3) },
@@ -224,7 +241,8 @@ final class ProjectImportPipeline {
         isResponding: @escaping (OCREngineConfiguration) async -> Bool = { AppModelContainer.isRunningTests ? true : await ModelServerAPI.isResponding(baseURL: $0.serverBaseURL, apiKey: $0.serverAPIKey) },
         makeTranscriber: @escaping (OCREngineConfiguration) -> (any PageTranscribing)? = { ModelTranscriber.make(for: $0) },
         presence: AppPresence = .live,
-        notePageBeingRead: @escaping (_ page: UUID?, _ project: UUID) -> Void = { if !AppModelContainer.isHostingTestsOrCanvas { ImportJournal.setCurrentPage($0, for: $1) } }
+        holdFiles: @escaping ([URL]) -> QueuedFiles = { QueuedFiles($0) },
+        notePageBeingRead: @escaping (_ page: UUID?, _ ahead: [UUID], _ project: UUID) -> Void = { if !AppModelContainer.isHostingTestsOrCanvas { ImportJournal.setCurrentPage($0, ahead: $1, for: $2) } }
     ) {
         saveContext = save
         self.makeSureItCanBeSaved = makeSureItCanBeSaved
@@ -235,6 +253,7 @@ final class ProjectImportPipeline {
         self.isResponding = isResponding
         self.makeTranscriber = makeTranscriber
         self.presence = presence
+        self.holdFiles = holdFiles
         self.notePageBeingRead = notePageBeingRead
     }
 
@@ -479,10 +498,10 @@ final class ProjectImportPipeline {
 
         var projects: [(pending: PendingProject, source: ImportJob.Source)] = []
         if !plan.combined.isEmpty {
-            projects.append((PendingProject(canBeCancelled: true), .files(plan.combined)))
+            projects.append((PendingProject(canBeCancelled: true), .files(holdFiles(plan.combined))))
         }
         for pdf in plan.pdfs {
-            projects.append((PendingProject(name: Self.projectName(forPDF: pdf), canBeCancelled: true), .pdf(pdf)))
+            projects.append((PendingProject(name: Self.projectName(forPDF: pdf), canBeCancelled: true), .pdf(pdf, holdFiles([pdf]))))
         }
         // One answer to "which model?" covers every project this selection makes — asked now, however long the projects wait their turn.
         let engine = makeEngineChoice(asksForModel: asksForModel, projects: Set(projects.map(\.pending.id)))
@@ -503,7 +522,8 @@ final class ProjectImportPipeline {
     @discardableResult
     func cancelPending(_ id: PendingProject.ID) -> Bool {
         guard let pending = pendingProjects.first(where: { $0.id == id }), let job = homeJobs[id] else { return false }
-        job.cancel()
+        job.task.cancel()
+        job.files?.release()
         // Here, and not left to the job: one that is stopped while it waits ends before `run(_:)` begins (`turn(after:)`).
         homeJobs[id] = nil
         removePending(pending)
@@ -524,7 +544,7 @@ final class ProjectImportPipeline {
         let allowsAutomaticTitle: Bool
         fileprivate let scans: ScanSupply
 
-        init(name: String, images: [(data: Data, fileName: String)], allowsAutomaticTitle: Bool) {
+        init(name: String, images: [ImportedScan], allowsAutomaticTitle: Bool) {
             self.name = name
             self.allowsAutomaticTitle = allowsAutomaticTitle
             scans = ScanSupply(images)
@@ -537,15 +557,21 @@ final class ProjectImportPipeline {
     fileprivate final class ScanSupply {
         /// How many there were to begin with.
         let count: Int
-        private var waiting: [(data: Data, fileName: String)]
+        private var waiting: [ImportedScan]
 
-        init(_ images: [(data: Data, fileName: String)]) {
+        init(_ images: [ImportedScan]) {
             count = images.count
             waiting = images
         }
 
-        func next(_ limit: Int) -> [(data: Data, fileName: String)] {
-            let batch = Array(waiting.prefix(limit))
+        /// - Parameter bytes: the batch ends with the scan that reaches this many.
+        func next(_ limit: Int, bytes: Int = .max) -> [ImportedScan] {
+            var size = 0
+            let batch = Array(waiting.prefix(limit).prefix { scan in
+                guard size < bytes else { return false }
+                size += scan.data.count
+                return true
+            })
             waiting.removeFirst(batch.count)
             return batch
         }
@@ -601,10 +627,17 @@ final class ProjectImportPipeline {
     private struct ImportJob {
         enum Source {
             /// Images and folders, merged into one project.
-            case files([URL])
+            case files(QueuedFiles)
             /// A single PDF, named after its file.
-            case pdf(URL)
+            case pdf(URL, QueuedFiles)
             case photos([PhotosPickerItem])
+
+            var files: QueuedFiles? {
+                switch self {
+                case .files(let files), .pdf(_, let files): files
+                case .photos: nil
+                }
+            }
         }
 
         let pending: PendingProject
@@ -614,12 +647,12 @@ final class ProjectImportPipeline {
         /// What the user would know this by, should it never be imported (`ImportJournal.Waiting`).
         var label: String {
             switch source {
-            case .pdf(let url): url.lastPathComponent
+            case .pdf(let url, _): url.lastPathComponent
             case .photos(let items): String(localized: "\(items.count) photos", comment: "One line in a list of what couldn't be imported")
-            case .files(let urls):
-                urls.count == 1
-                    ? urls[0].lastPathComponent
-                    : String(localized: "\(urls[0].lastPathComponent) and \(urls.count - 1) more", comment: "One line in a list of what couldn't be imported: the name of the first file or folder, and how many were picked with it")
+            case .files(let files):
+                files.originals.count == 1
+                    ? files.originals[0].lastPathComponent
+                    : String(localized: "\(files.originals[0].lastPathComponent) and \(files.originals.count - 1) more", comment: "One line in a list of what couldn't be imported: the name of the first file or folder, and how many were picked with it")
             }
         }
     }
@@ -631,7 +664,7 @@ final class ProjectImportPipeline {
         // Every job takes its place in the queue now, so a second import started meanwhile lines up behind all of them.
         let tasks = jobs.map { job in
             let task = schedule(label: job.label) { await self.run(job) }
-            homeJobs[job.pending.id] = task
+            homeJobs[job.pending.id] = (task, job.source.files)
             return task
         }
         for task in tasks {
@@ -719,17 +752,17 @@ final class ProjectImportPipeline {
             // The file was imported: the alert is about the project.
             notices.append(Self.failureNotice(fileName: nil, message: ImportError.notSaved(project: project, reason: reason).localizedDescription))
         } catch {
-            let fileName: String? = if case .pdf(let url) = job.source { url.lastPathComponent } else { nil }
+            let fileName: String? = if case .pdf(let url, _) = job.source { url.lastPathComponent } else { nil }
             notices.append(Self.failureNotice(fileName: fileName, message: error.localizedDescription))
         }
     }
 
-    /// Reads a queued project's files, and reports those that couldn't be read. `nil` when that leaves nothing to import, and the user has been told why.
+    /// Reads a queued project's files, and reports those that couldn't be read. `nil` when that leaves nothing to import, and the user has been told why, or needn't be (`prepare(_:)`).
     private func readInput(of job: ImportJob) async throws -> QueuedInput? {
         switch job.source {
-        case .files(let urls):
+        case .files(let files):
             // A folder with one unreadable PDF in it still makes a project from everything else.
-            let prepared = try await prepare(urls: urls, toleratingFailures: true, onEstimate: Self.announceEstimate)
+            guard let prepared = try await prepare(files, toleratingFailures: true, onEstimate: Self.announceEstimate) else { return nil }
             // Called off as the last file was read: nothing is said about any of them.
             try Task.checkCancellation()
             report(prepared.failures)
@@ -741,8 +774,8 @@ final class ProjectImportPipeline {
             // A picked folder names the project; otherwise the date placeholder goes in and the on-device model may propose a real title afterwards.
             return QueuedInput(name: prepared.suggestedName ?? Self.defaultProjectName(), images: prepared.images, allowsAutomaticTitle: prepared.suggestedName == nil)
 
-        case .pdf(let url):
-            let prepared = try await prepare(urls: [url], onEstimate: Self.announceEstimate)
+        case .pdf(let url, let files):
+            guard let prepared = try await prepare(files, onEstimate: Self.announceEstimate) else { return nil }
             try Task.checkCancellation()
             // The PDF opened; any page of it that wouldn't render is said so, and the rest is imported.
             report(prepared.failures)
@@ -1012,6 +1045,19 @@ final class ProjectImportPipeline {
 
     // MARK: Input preparation
 
+    /// `prepare(urls:)` for files that were held while their import waited. They are let go of afterwards.
+    /// - Returns: `nil` when all of them were too large to hold and are gone. Nothing is said about that (QueuedFiles.swift).
+    func prepare(
+        _ files: QueuedFiles,
+        toleratingFailures: Bool = false,
+        onEstimate: ((Int) -> Void)? = nil
+    ) async throws -> PreparedImport? {
+        defer { files.release() }
+        let urls = await files.urls()
+        guard !urls.isEmpty else { return nil }
+        return try await prepare(urls: urls, toleratingFailures: toleratingFailures, onEstimate: onEstimate)
+    }
+
     /// Scans files/folders, renders PDFs to page images, and returns everything ready for OCR — **in filename order**, folder by folder (`FilePlace`), images and PDFs alike: a PDF's pages take the place its file has among the others.
     /// - Parameters:
     ///   - toleratingFailures: `false` (the default) throws when a file can't be read, so a caller with a single input gets that file's own error. `true` leaves the file out, records it in `PreparedImport.failures`, and carries on with the rest.
@@ -1033,22 +1079,32 @@ final class ProjectImportPipeline {
         if !toleratingFailures, scanned.failures.contains(where: \.isUnreadable) { throw ImportError.unreadable }
         onEstimate?(scanned.estimatedPageCount)
 
-        var images: [(data: Data, fileName: String)] = []
+        var images: [ImportedScan] = []
         var failures = scanned.failures
-        for item in scanned.items {
+        /// The file the last page came from. Not simply the file before: one that gives no page (a PDF that won't open) neither opens a chapter nor ends one.
+        var last: FilePlace?
+        func append(_ pages: [(data: Data, fileName: String)], from place: FilePlace) {
+            guard let first = pages.first else { return }
+            images.append(ImportedScan(data: first.data, fileName: first.fileName, chapterTitle: place.chapterTitle(after: last)))
+            images.append(contentsOf: pages.dropFirst().map { ImportedScan(data: $0.data, fileName: $0.fileName) })
+            last = place
+        }
+        for (place, item) in scanned.files.flatMap({ file in file.items.map { (file.place, $0) } }) {
             switch item {
             case .image(let data, let fileName):
-                images.append((data: data, fileName: fileName))
+                append([(data, fileName)], from: place)
             case .pdf(let url, _):
                 do {
                     let rendered = try await PDFImportService.renderPDF(at: url)
-                    images.append(contentsOf: rendered.pages)
+                    append(rendered.pages, from: place)
                     // Never silently: a PDF that arrives short of pages is reported whether or not the caller tolerates failures.
                     if let skipped = Self.skippedPagesFailure(fileName: url.lastPathComponent, pages: rendered.failedPages) {
                         failures.append(skipped)
                     }
                 } catch {
                     guard toleratingFailures, !(error is CancellationError) else { throw error }
+                    // Deleted while the files before it were read, as only one that was too large to hold can be.
+                    if !FileManager.default.fileExists(atPath: url.path) { continue }
                     failures.append(ImportFailure(fileName: url.lastPathComponent, message: error.localizedDescription))
                 }
             }
@@ -1059,22 +1115,31 @@ final class ProjectImportPipeline {
 
     /// Loads Photos picker selections into image data (with the original filename when Photos provides one), **in the order the photos were taken** — see `photoPageOrder`. How many couldn't be loaded is in the result's failures, for the caller to report; Photos doesn't say which.
     ///
+    /// A few are asked for at once (`photosAtOnce`). Most of the time a photo takes is waiting for iCloud.
+    ///
     /// When the import is stopped, this ends at the next photo and returns nothing: hundreds of photos were fetched from iCloud for a project that had been deleted, with the next import waiting. Nor are any reported missing then. Loading may fail *because* the import was stopped.
     func loadPhotos(_ items: [PhotosPickerItem]) async -> PreparedImport {
         let stopped = PreparedImport(images: [], suggestedName: nil)
-        var loaded: [LoadedPhoto] = []
-        for (index, item) in items.enumerated() {
-            if Task.isCancelled { return stopped }
-            guard let photo = await Self.loadPhoto(item, index: index) else { continue }
-            loaded.append(photo)
+        let answers = await withTaskGroup(of: (index: Int, photo: LoadedPhoto?).self) { group in
+            // In the order they were picked, which `photoPageOrder` goes by where the dates don't decide.
+            var answers = [LoadedPhoto?](repeating: nil, count: items.count)
+            for (index, item) in items.enumerated() {
+                if index >= Self.photosAtOnce, let answer = await group.next() { answers[answer.index] = answer.photo }
+                if Task.isCancelled { break }
+                group.addTask { (index, await Self.loadPhoto(item, index: index)) }
+            }
+            for await answer in group { answers[answer.index] = answer.photo }
+            return answers
         }
+        if Task.isCancelled { return stopped }
+        let loaded = answers.compactMap(\.self)
 
-        var images: [(data: Data, fileName: String)] = []
+        var images: [ImportedScan] = []
         var failures: [ImportFailure] = []
         for index in Self.photoPageOrder(loaded.map { (fileName: $0.fileName, captureDate: $0.captureDate) }) {
             if Task.isCancelled { return stopped }
             let file = await Self.pages(ofImage: loaded[index].data, fileName: loaded[index].fileName)
-            images.append(contentsOf: file.images)
+            images.append(contentsOf: file.images.map { ImportedScan(data: $0.data, fileName: $0.fileName) })
             if let skipped = file.failure { failures.append(skipped) }
         }
         // Stopped during the last one.
@@ -1082,6 +1147,8 @@ final class ProjectImportPipeline {
         if let missing = Self.missingPhotosFailure(count: items.count - loaded.count) { failures.append(missing) }
         return PreparedImport(images: images, suggestedName: nil, failures: failures)
     }
+
+    private static let photosAtOnce = 4
 
     /// What to report when `count` of the picked photos couldn't be loaded, or `nil` for none.
     nonisolated static func missingPhotosFailure(count: Int) -> ImportFailure? {
@@ -1175,7 +1242,7 @@ final class ProjectImportPipeline {
 
         do {
             try await cancellable(for: document) {
-                try await self.insertPendingPages(scans, startingAt: 1, session: session)
+                try await self.insertPendingPages(scans, startingAt: 1, makingChapters: true, session: session)
                 self.markPagesInserted(session)
                 try await self.read(session)
             }
@@ -1194,7 +1261,7 @@ final class ProjectImportPipeline {
         if !AppModelContainer.isHostingTestsOrCanvas {
             MultiScanShortcuts.updateAppShortcutParameters()
         }
-        // Post-import intelligence. (Automatic chapter detection used to run here; it is on hold — see ChapterDetector.swift. Chapters are marked by hand.)
+        // Post-import intelligence. (Automatic chapter detection used to run here; it is on hold — see ChapterDetector.swift. Chapters come from folders, or are marked by hand.)
         if allowsAutomaticTitle {
             // Never wait for the title: the import is done and the project is usable under its placeholder name. The suggester works off the main actor, at low priority, and re-fetches the project before renaming it (see ProjectTitleSuggester.swift).
             Task(priority: .utility) { await ProjectTitleSuggester.suggestAndApply(to: document, placeholderName: name) }
@@ -1229,7 +1296,7 @@ final class ProjectImportPipeline {
         insertion: PageInsertion? = nil,
         evenIfIncomplete: Bool = false,
         engine: EngineChoice,
-        input: @escaping @MainActor () async throws -> [(data: Data, fileName: String)]
+        input: @escaping @MainActor () async throws -> PreparedImport
     ) async throws {
         let label = String(localized: "Pages for “\(document.name)”", comment: "One line in a list of what couldn't be imported: pages that were to be added to a project; the placeholder is its name")
         try await runSerially(for: document, label: label) {
@@ -1237,7 +1304,7 @@ final class ProjectImportPipeline {
             guard document.existsInStore else { throw CancellationError() }
             // Reading the files is part of what a deletion stops: a long PDF would be rendered to the end for nothing, with every other import waiting behind it.
             try await self.cancellable(for: document) {
-                let scans = ScanSupply(try await input())
+                let scans = ScanSupply(try await input().images)
                 guard scans.count > 0 else { return }
                 try await self.importAdditionalPages(scans, into: document, insertion: insertion, evenIfIncomplete: evenIfIncomplete, engine: engine)
             }
@@ -1263,9 +1330,11 @@ final class ProjectImportPipeline {
         let end = session.isArriving ? max(highest, document.totalPages) : highest
         // Where that is *now*.
         let place = session.isArriving && !evenIfIncomplete ? nil : insertion?.place(in: document)
+        // The page behind the new ones, if there is one, would end up in the last of their chapters, unless it opens a chapter itself.
+        let next = document.unwrappedPages.filter { $0.pageNumber > place ?? end }.min { $0.pageNumber < $1.pageNumber }
 
         do {
-            try await insertPendingPages(scans, startingAt: (place ?? end) + 1, session: session)
+            try await insertPendingPages(scans, startingAt: (place ?? end) + 1, makingChapters: next == nil || next?.chapterMark != nil, session: session)
         } catch {
             let noneIsLeft = takeOutInsertedPages(of: session)
             throw noneIsLeft && !(error is CancellationError) ? ImportError.notAdded(reason: error.localizedDescription) : error
@@ -1423,6 +1492,24 @@ final class ProjectImportPipeline {
 
     // MARK: - Reading sessions
 
+    /// A page that comes next, with what is needed to begin on it (`pagesToReadAhead`).
+    private struct NextPage {
+        let page: Page
+        let id: PersistentIdentifier
+        let uuid: UUID?
+        let fileName: String
+        let splitPosition: Int
+        let smartSeparate: Bool
+    }
+
+    /// Stage 1 of a page whose turn hasn't come (`readAhead`).
+    private struct LayoutAhead {
+        /// The page, and what this was begun with. When its turn comes and any of it is different, it is a picture of something else.
+        let of: NextPage
+        /// `nil` when it didn't work out. The page is then read in its turn, which also deals with why.
+        let work: Task<(source: PageImageSource, pass: OCRService.LayoutPass)?, Never>
+    }
+
     /// The state of one job while it runs.
     private final class ReadingSession {
         let document: Document
@@ -1453,6 +1540,10 @@ final class ProjectImportPipeline {
         var unseparatedScans = 0
         /// A separated scan's second page went in without being saved, so its identifier is still a temporary one (`markDone`).
         var hasUnsavedPage = false
+        /// The pages that are looked at ahead of their turn, in order (`readAhead`).
+        var ahead: [LayoutAhead] = []
+        /// Pages the app has ended on before. They are read by themselves (see `ImportJournal`).
+        var suspects: Set<UUID> = []
         /// Looks for page numbers on what has been read so far (`showPageNumbers`), and whether a page was read since it last began to.
         var numberSearch: Task<Void, Never>?
         var hasUnseenPages = false
@@ -1510,6 +1601,7 @@ final class ProjectImportPipeline {
             // A resumed import has no pages left to insert (and has said so if it lost any).
             entry.pagesInserted = settings?.pagesInserted ?? false
             entry.interruptedPageIDs = settings?.interruptedPageIDs
+            session.suspects = Set(settings?.interruptedPageIDs ?? [])
             if settings == nil { session.replacedEntry = ImportJournal.load()[uuid] }
             ImportJournal.set(entry, for: uuid)
         }
@@ -1557,9 +1649,11 @@ final class ProjectImportPipeline {
     }
 
     /// Notes in the journal which page is about to be decoded and read, and `nil` when it is out of the way again: what the next launch goes by if the app ends in between (see `ImportJournal`). `markDone` clears it too. Not while a page is held until the app is in front again: iOS often ends the app then, and the page has nothing to do with it.
-    private func noteReading(_ page: Page?, session: ReadingSession) {
+    /// - Parameter ahead: pages that are about to be looked at beside it (`readAhead`), besides those that are already.
+    private func noteReading(_ page: Page?, ahead: [NextPage] = [], session: ReadingSession) {
         guard let uuid = session.document.uuid else { return }
-        notePageBeingRead(page?.uuid, uuid)
+        let beside = Set((session.ahead.compactMap(\.of.uuid) + ahead.compactMap(\.uuid)).filter { $0 != page?.uuid })
+        notePageBeingRead(page?.uuid, beside.sorted { $0.uuidString < $1.uuidString }, uuid)
     }
 
     /// Moves the project's storage figure by `bytes`. Along with the change that made the difference, so that both are saved together: kept until the end, the figure lost all the images of an import that was interrupted.
@@ -1584,7 +1678,8 @@ final class ProjectImportPipeline {
     /// **After every batch the project is whole**: the pages behind the insertion point, their cache entries and the page count move by that batch and are saved with it. Moved for all of the scans up front, an insertion that ended early (the disk full, the app quit) left a gap in the page numbers and a count of pages that weren't there.
     ///
     /// Moving pages is what takes time: it writes the row of each, and the text cache of the whole project. In front of 3,000 pages a batch holds the interface up for a second, whether it brings 16 scans or 128 (measured on an M5 Pro). So where there are pages to move, the batches are large (`movingBatchSize`).
-    private func insertPendingPages(_ scans: ScanSupply, startingAt start: Int, session: ReadingSession) async throws {
+    /// - Parameter makingChapters: whether the scans' chapter titles are used.
+    private func insertPendingPages(_ scans: ScanSupply, startingAt start: Int, makingChapters: Bool, session: ReadingSession) async throws {
         let document = session.document
         let context = AppModelContainer.shared.mainContext
         let activity = session.activity
@@ -1594,7 +1689,7 @@ final class ProjectImportPipeline {
         var number = start
         while true {
             try Task.checkCancellation()
-            let batch = scans.next(movesPages ? Self.movingBatchSize : Self.insertionBatchSize)
+            let batch = movesPages ? scans.next(Self.movingBatchSize) : scans.next(Self.insertionBatchSize, bytes: Self.insertionBatchBytes)
             guard !batch.isEmpty else { return }
 
             let thumbnails = await OCRService.thumbnails(for: batch.map(\.data))
@@ -1612,6 +1707,7 @@ final class ProjectImportPipeline {
             var bytes: Int64 = 0
             for (offset, (scan, thumbnail)) in zip(batch, thumbnails).enumerated() {
                 let page = Page(pending: number + offset, imageData: scan.data, originalFileName: scan.fileName, thumbnailData: thumbnail)
+                if makingChapters, let title = scan.chapterTitle { page.chapterMark = ChapterMark(title: title, isAutomatic: false) }
                 page.document = document
                 document.pages?.append(page)
                 inserted.append(page)
@@ -1656,10 +1752,16 @@ final class ProjectImportPipeline {
     }
 
     private static let insertionBatchSize = 16
+    /// A batch is written in one save, on the main actor: 16 uncompressed TIFFs can be 640 MB. (Not where pages move, which takes longer than the writing.)
+    private static let insertionBatchBytes = 50_000_000
     private static let movingBatchSize = 128
 
     /// Reads the session's pages in order: layout for each, and its text as soon as the engine is known. While the user hasn't answered "which model?", layout runs ahead and the pages wait for their text.
     private func read(_ session: ReadingSession) async throws {
+        defer {
+            session.ahead.forEach { $0.work.cancel() }
+            session.ahead = []
+        }
         session.activity.phase = .reading
         // A resumed import has pages that were read before.
         if session.activity.isNewProject, session.document.unwrappedPages.contains(where: { $0.recognitionState != .pending }) { showPageNumbers(session) }
@@ -1685,7 +1787,7 @@ final class ProjectImportPipeline {
             let page = session.pages[index]
             index += 1
 
-            let produced = try await readLayout(of: page, session: session)
+            let produced = try await readLayout(of: page, followedBy: session.pages[index...], session: session)
             // A separated scan's second page is read right after its first.
             if produced.count > 1 {
                 session.pages.insert(contentsOf: produced.dropFirst(), at: index)
@@ -1709,7 +1811,65 @@ final class ProjectImportPipeline {
         // `finish` writes next.
         try await waitWhileStoreIsOffLimits()
         guard session.document.existsInStore else { throw CancellationError() }
-        if let numbers { applyPageNumbers(numbers, session: session) }
+        if let numbers {
+            applyPageNumbers(numbers, session: session)
+            // `finish` looks the pages up again, and one with a change that isn't saved is asked about by itself: with a new number on nearly every page of a long book, half a second in which nothing else happened. A save that fails here is made up for by the one there.
+            try? save(AppModelContainer.shared.mainContext)
+        }
+    }
+
+    // MARK: Looking ahead
+
+    /// How many pages are looked at while another is being read. Vision isn't busy with one page: three at once take 118 ms a page instead of 205, for the same amount of work (12 megapixels, M5 Pro), and a fourth gains nothing. Each has its picture in memory, 150 to 250 MB for a page from a phone's camera. So on iPhone and iPad it is one, and none with less than 8 GB.
+    private static let pagesAhead: Int = {
+        #if os(macOS)
+        2
+        #else
+        // What a device with 8 GB says it has is a little less.
+        ProcessInfo.processInfo.physicalMemory > 7_000_000_000 ? 1 : 0
+        #endif
+    }()
+
+    /// Which of the pages that come next may be looked at while `page` is being read.
+    ///
+    /// - Not while a language model reads the pages: it takes thirty times as long as this, and wants the memory.
+    /// - None beside a page the app has ended on before, nor such a page itself (`ImportJournal`).
+    /// - None that has its layout already (a resumed import), and none that isn't waiting to be read any more.
+    /// - None that is being looked at already.
+    private func pagesToReadAhead(of page: Page, among next: ArraySlice<Page>, session: ReadingSession) -> [NextPage] {
+        guard Self.pagesAhead > 0, session.engine.resolved?.usesTransformer != true, page.uuid.map(session.suspects.contains) != true else { return [] }
+        return next.prefix(Self.pagesAhead).compactMap { next in
+            let id = next.persistentModelID
+            guard !session.ahead.contains(where: { $0.of.id == id }), isWaiting(next, session: session),
+                  next.visionLayoutData == nil, next.uuid.map(session.suspects.contains) != true else { return nil }
+            // Read now, with the page just looked up. It can be gone a moment later (ModelLiveness.swift).
+            return NextPage(
+                page: next, id: id, uuid: next.uuid, fileName: next.originalFileName ?? next.title, splitPosition: next.splitPosition,
+                smartSeparate: session.smartSeparate && PageSeparationService.canSeparate(next)
+            )
+        }
+    }
+
+    /// Begins stage 1 for `pages`, whose turn hasn't come: reads the picture and has Vision look at it. Nothing is written to them, and what comes of it is only used if the page is still what it was (`takeAhead`).
+    private func readAhead(_ pages: [NextPage], session: ReadingSession) {
+        for next in pages {
+            session.ahead.append(LayoutAhead(of: next, work: Task {
+                guard let source = await next.page.loadImageSource(), !Task.isCancelled,
+                      let pass = try? await OCRService.readLayout(of: source.data, fileName: next.fileName, smartSeparate: next.smartSeparate) else { return nil }
+                return (source, pass)
+            }))
+        }
+    }
+
+    /// What was found out about `page` ahead of its turn, if it still holds. Waits for it when it isn't done.
+    private func takeAhead(_ page: Page, smartSeparate: Bool, session: ReadingSession) async -> (source: PageImageSource, pass: OCRService.LayoutPass)? {
+        guard let index = session.ahead.firstIndex(where: { $0.of.id == page.persistentModelID }) else { return nil }
+        let ahead = session.ahead.remove(at: index)
+        guard ahead.of.splitPosition == page.splitPosition, ahead.of.smartSeparate == smartSeparate else {
+            ahead.work.cancel()
+            return nil
+        }
+        return await ahead.work.value
     }
 
     /// The numbers printed on the project's pages, once the last one has been read: they are found by how they go on from page to page (`PageNumberDetector`). Read from the store, where every page has been saved by now. `nil` when the project doesn't go by them.
@@ -1777,7 +1937,8 @@ final class ProjectImportPipeline {
     }
 
     /// Stage 1 for one page. Returns the pages it stands for now: the page itself, or — when Smart Separate split the scan — the page and its new facing page.
-    private func readLayout(of page: Page, session: ReadingSession) async throws -> [Page] {
+    /// - Parameter next: the pages after it, of which some are looked at meanwhile (`readAhead`).
+    private func readLayout(of page: Page, followedBy next: ArraySlice<Page> = [], session: ReadingSession) async throws -> [Page] {
         // Read by hand in the meantime (a resumed import can wait a long time for its turn), or gone: nothing to do, and one page fewer to go. The same after every wait below.
         guard isWaiting(page, session: session) else {
             markDone(page, session: session)
@@ -1788,9 +1949,15 @@ final class ProjectImportPipeline {
         // Resumed imports: the layout was stored before the interruption.
         if page.visionLayoutData != nil, page.visionTranscript != nil { return [page] }
 
-        noteReading(page, session: session)
         let splitPosition = page.splitPosition
-        let source = await page.loadImageSource()
+        let smartSeparate = session.smartSeparate && PageSeparationService.canSeparate(page)
+        // Named in the journal before any of them is decoded: this page, and those beside it.
+        let beside = pagesToReadAhead(of: page, among: next, session: session)
+        noteReading(page, ahead: beside, session: session)
+        // (An answer that is already on its way for this page stays the first to be waited for.)
+        readAhead(beside, session: session)
+        let found = await takeAhead(page, smartSeparate: smartSeparate, session: session)
+        let source = if let found { found.source } else { await page.loadImageSource() }
         guard isWaiting(page, session: session) else {
             markDone(page, session: session)
             return []
@@ -1801,11 +1968,9 @@ final class ProjectImportPipeline {
         }
         let departures = presence.departures()
         do {
-            var pass = try await OCRService.readLayout(
-                of: source.data,
-                fileName: page.originalFileName ?? page.title,
-                smartSeparate: session.smartSeparate && PageSeparationService.canSeparate(page)
-            )
+            var pass = if let found { found.pass } else {
+                try await OCRService.readLayout(of: source.data, fileName: page.originalFileName ?? page.title, smartSeparate: smartSeparate)
+            }
             try await waitWhileStoreIsOffLimits()
             // Still the page that was sent off: alive, unread, and showing the same part of its scan (a page separated or rejoined meanwhile is a different picture from the one this layout describes).
             guard isWaiting(page, session: session), page.splitPosition == splitPosition else {
@@ -2152,6 +2317,20 @@ final class ProjectImportPipeline {
         let pickedItem: Int
         let path: [String]
 
+        /// The folders the file is in, from the outside in. Not the one folder that was picked: that names the project.
+        private var folders: ArraySlice<String> { path.dropLast() }
+
+        /// The title of the chapter that begins with this file, `previous` being the file in front of it, or `nil` when it begins none. See the file comment.
+        func chapterTitle(after previous: FilePlace?) -> String? {
+            guard !folders.isEmpty else {
+                guard let previous, !previous.folders.isEmpty, let fileName = path.last else { return nil }
+                return (fileName as NSString).deletingPathExtension
+            }
+            // Two picked folders can have the same name.
+            if let previous, previous.folders == folders, previous.pickedItem == pickedItem { return nil }
+            return folders.joined(separator: " — ")
+        }
+
         static func < (a: FilePlace, b: FilePlace) -> Bool {
             for (depth, (name, other)) in zip(a.path, b.path).enumerated() {
                 // The last part of a path is the file; those before it are folders.
@@ -2175,10 +2354,8 @@ final class ProjectImportPipeline {
         var failures: [ImportFailure] = []
         var suggestedName: String?
 
-        var items: [ScannedItem] { files.flatMap(\.items) }
-
         var estimatedPageCount: Int {
-            items.reduce(0) { $0 + $1.pageCount }
+            files.flatMap(\.items).reduce(0) { $0 + $1.pageCount }
         }
     }
 

@@ -419,10 +419,12 @@ struct DocumentCardAccessibilityActions: View {
     }
 }
 
-/// What VoiceOver says for a project card. Apart from `DocumentCard`, and given nothing but the project and whether to say it, because it looks at every page: the card is evaluated each time the selection changes, and a selection rectangle stalled for a tenth of a second at each card it reached.
+/// What VoiceOver says for a project card. Apart from `DocumentCard`, and given nothing but the project and whether to say it: the card is evaluated each time the selection changes, and has no reason to put this together again.
 private struct DocumentCardAccessibilityLabel: ViewModifier {
     let document: Document
     let isEnabled: Bool
+
+    @ProjectsInStore private var library
 
     func body(content: Content) -> some View {
         content.accessibilityLabel(label, isEnabled: isEnabled)
@@ -434,17 +436,15 @@ private struct DocumentCardAccessibilityLabel: ViewModifier {
         let pageCount = document.totalPages == 1
             ? String(localized: "1 page")
             : String(localized: "\(document.totalPages) pages")
-        // One read of the pages' small columns for both figures.
-        let pages = document.lightweightPages()
-        let modified = [pages.lazy.map(\.lastModified).max(), document.lastModified, document.createdAt].compactMap { $0 }.max() ?? document.createdAt
-        let dateString = modified.formatted(date: .abbreviated, time: .shortened)
-        let percentage = Document.percentReviewed(pages.count(where: \.isDone), of: document.totalPages)
+        let figures = library.figures(of: document)
+        let dateString = figures.lastModifiedDate(of: document).formatted(date: .abbreviated, time: .shortened)
+        let percentage = Document.percentReviewed(figures.values.reviewedPageCount, of: document.totalPages)
 
         return String(localized: "\(emojiPrefix)\(document.name), \(pageCount), \(percentage.formatted(.percent)) reviewed, last modified \(dateString)", comment: "VoiceOver label for a project card: emoji, name, page count, percent reviewed, last-modified date")
     }
 }
 
-/// What is happening to the project — an import, a download, its images being optimized — as the card's value: what the fill and the spinner show. Apart from the label, which looks at every page and must not do so again at each step of an import.
+/// What is happening to the project — an import, a download, its images being optimized — as the card's value: what the fill and the spinner show. Apart from the label, which has no reason to be put together again at each step of an import.
 ///
 /// Set also when there is nothing to say. Merged into one element, the card otherwise takes the value of a button inside it, and every card's was "Default document icon".
 private struct DocumentCardAccessibilityValue: ViewModifier {
@@ -551,16 +551,27 @@ struct ImportProgressFill: View {
 
 /// The page the project was last worked on, as the page lists show it (`PageThumbnailImage`): turned and adjusted like the page itself. Nothing where that page has no thumbnail.
 ///
-/// A view of its own so that the look for `lastModifiedPage` doesn't run when the card invalidates for hover, focus, or rename.
+/// A view of its own so that the page isn't looked up when the card invalidates for hover, focus, or rename.
 struct DocumentCardPreviewImage: View {
     let document: Document
 
+    @Environment(\.modelContext) private var modelContext
+    @ProjectsInStore private var library
+
     var body: some View {
-        if let page = document.lastModifiedPage, page.thumbnailData != nil {
+        if let page = page(library.figures(of: document).values.newestPage), page.thumbnailData != nil {
             PageThumbnailImage(page: page)
         } else {
             Color.clear
         }
+    }
+
+    /// From the store and not from what is registered here: another device may have deleted the page, and a deleted model can't be read.
+    private func page(_ id: PersistentIdentifier?) -> Page? {
+        guard let id else { return nil }
+        var descriptor = FetchDescriptor<Page>(predicate: #Predicate { $0.persistentModelID == id })
+        descriptor.fetchLimit = 1
+        return (try? modelContext.fetch(descriptor))?.first
     }
 }
 
@@ -728,6 +739,8 @@ struct DocumentCardName: View {
         let trimmed = editedName.trimmingCharacters(in: .whitespacesAndNewlines)
         // An unchanged name is not a rename: ending the field by tapping away (or Return) without typing anything must not bump `lastModified`, which moves the project up Home's order and sends a change through iCloud.
         if !trimmed.isEmpty, trimmed != document.name {
+            // The save writes the whole row: an emoji given on another device a moment ago would be taken back.
+            document.refetch()
             document.name = trimmed
             document.lastModified = Date()
             modelContext.saveOrReport()
@@ -877,6 +890,8 @@ struct DocumentCardEmojiPicker: View {
     private func setEmoji(_ emoji: String?) {
         // Clear on a project without an emoji, or the emoji it has already, is no change: like an unchanged name (`commitRename`), it must not bump `lastModified`.
         if (document.emoji ?? "") != (emoji ?? "") {
+            // As in `commitRename`.
+            document.refetch()
             document.emoji = emoji
             document.lastModified = Date()
             modelContext.saveOrReport()
@@ -893,13 +908,14 @@ struct DocumentCardMetadata: View {
     /// The project is being imported on this device (so pages that aren't here yet are not an iCloud download).
     var isImporting = false
 
+    @ProjectsInStore private var library
+
     var body: some View {
-        // One look at the pages for everything this view says about them (`lastModifiedDate`, the reviewed count, and the percentage each walked the whole project on their own) — and a look at two small columns, not at whole rows: see `Document.lightweightPages()`.
-        let pages = document.lightweightPages()
-        let reviewed = pages.count(where: \.isDone)
+        let figures = library.figures(of: document)
+        let reviewed = figures.values.reviewedPageCount
         let total = document.totalPages
         let percentage = Document.percentReviewed(reviewed, of: total)
-        let lastModified = [pages.lazy.map(\.lastModified).max(), document.lastModified, document.createdAt].compactMap { $0 }.max() ?? document.createdAt
+        let lastModified = figures.lastModifiedDate(of: document)
 
         VStack(alignment: .leading, spacing: 4) {
             // Last edited date (absolute format with timezone support)

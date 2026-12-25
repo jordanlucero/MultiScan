@@ -99,16 +99,22 @@ nonisolated enum TextExporter {
     ///
     /// An export of some pages is named after the project and the pages ("Field Notes — pages 3–7"), and its separators still say where each page is in the whole project ("Page 4 of 180").
     static func export(_ document: Document, options: ExportOptions, only pageIDs: Set<PersistentIdentifier>? = nil) async -> TextExportResult {
+        let input = input(for: document, options: options, only: pageIDs)
+        guard !input.snapshots.isEmpty else { return .empty }
+        return await buildResult(from: input.snapshots, options: options, documentName: input.name)
+    }
+
+    /// Everything about a project that an export needs, read on the actor that owns it: its pages, and what the export is called. Of the options only `includeCaptures` makes a difference to it, so whoever exports again with others can keep it (`ExportPanelView`).
+    static func input(for document: Document, options: ExportOptions, only pageIDs: Set<PersistentIdentifier>? = nil) -> ProjectInput {
         let snapshots = snapshots(for: document, options: options, only: pageIDs)
-        guard !snapshots.isEmpty else { return .empty }
         var name = document.name
-        if pageIDs != nil {
+        if pageIDs != nil, !snapshots.isEmpty {
             let listed = document.pageLabels().rangeDescription(ofPages: snapshots.map(\.pageNumber))
             name = snapshots.count == 1
                 ? String(localized: "\(document.name) — page \(listed)", comment: "Name of an export of one page: the project's name and the page's number")
                 : String(localized: "\(document.name) — pages \(listed)", comment: "Name of an export of some pages: the project's name and the pages' numbers, e.g. “Field Notes — pages 3–7”")
         }
-        return await buildResult(from: snapshots, options: options, documentName: name)
+        return ProjectInput(name: name, snapshots: snapshots)
     }
 
     // MARK: - Several projects
@@ -126,14 +132,12 @@ nonisolated enum TextExporter {
     ///
     /// Projects without any text to export are left out. Everything is read from the models before the first wait, so a project deleted while the texts are put together is never looked at again.
     static func export(_ documents: [Document], options: ExportOptions, combined: Bool) async -> [TextExportResult] {
-        let inputs = documents
-            .map { ProjectInput(name: $0.name, snapshots: snapshots(for: $0, options: options)) }
-            .filter { !$0.snapshots.isEmpty }
-        return await buildResults(from: inputs, options: options, combined: combined)
+        await buildResults(from: documents.map { input(for: $0, options: options) }, options: options, combined: combined)
     }
 
     @concurrent
     static func buildResults(from inputs: [ProjectInput], options: ExportOptions, combined: Bool) async -> [TextExportResult] {
+        let inputs = inputs.filter { !$0.snapshots.isEmpty }
         guard !inputs.isEmpty else { return [] }
         guard combined else {
             let names = uniqueNames(inputs.map(\.name))
@@ -152,7 +156,7 @@ nonisolated enum TextExporter {
             guard let built = combinedText(from: input.snapshots, options: options) else { return [] }
             // Each project starts a paragraph of its own.
             if all.text.length > 0 {
-                all.text.append(NSAttributedString(string: all.text.string.hasSuffix("\n") ? "\n" : "\n\n", attributes: [.font: baseFont]))
+                all.text.append(NSAttributedString(string: all.text.mutableString.hasSuffix("\n") ? "\n" : "\n\n", attributes: [.font: baseFont]))
             }
             if options.includeChapterHeadings, !input.name.isEmpty {
                 all.text.append(heading(input.name, styledAs: 1, level: 1))
@@ -208,9 +212,10 @@ nonisolated enum TextExporter {
             return result
         }
 
+        // A page or two that were typed on since the cache was written are read by themselves.
         if let data = document.textExportCache,
-           let cache = TextExportCacheService.decodeCache(from: data),
-           TextExportCacheService.isFresh(cache, against: TextExportCacheService.fingerprints(of: document)) {
+           let stored = TextExportCacheService.decodeCache(from: data),
+           let cache = TextExportCacheService.broughtUpToDate(stored, for: document)?.cache {
             // An entry knows its page by the number, and in a fresh cache each number is there once.
             let entries = Dictionary(cache.pages.map { ($0.pageNumber, $0) }, uniquingKeysWith: { first, _ in first })
             return pages.compactMap { page in
@@ -341,7 +346,8 @@ nonisolated enum TextExporter {
 
             // Chapter heading on its own paragraph before the page's text.
             if let heading {
-                if combined.length > 0, !combined.string.hasSuffix("\n") {
+                // (`string` would copy the whole text so far, once per chapter.)
+                if combined.length > 0, !combined.mutableString.hasSuffix("\n") {
                     combined.append(NSAttributedString(string: options.createVisualSeparation ? "\n" : "\n\n", attributes: separatorAttributes))
                 }
                 combined.append(Self.heading(heading, styledAs: 2, level: 2))

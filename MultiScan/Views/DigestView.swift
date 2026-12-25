@@ -13,7 +13,7 @@
 //  The size in the settings is the one at the system's default text size, and the text is shown larger or smaller with that setting, like everything around it (`DigestView.shownTypography`). Neither the settings nor a shared Digest ever get the scaled size.
 //
 //  ## Presentation
-//  `ReviewView` presents it as a sheet or full-screen cover (compact size class?). The text sits in a reading column capped at `DigestView.maximumColumnWidth`. Every change of the typography sets the whole text again; the words at the top of the window stay there (`ThemedRichTextView.Coordinator.show`).
+//  `ReviewView` presents it over its project, and `HomeView` for the one project selected there (View ▸ Read in Digest), as a sheet or full-screen cover (`DigestPresentation`). Over Home nothing has loaded the project's pages yet or kept them up to date, and nothing closes this view before the project is deleted, so it asks whether things still exist before it reads them. The text sits in a reading column capped at `DigestView.maximumColumnWidth`. Every change of the typography sets the whole text again; the words at the top of the window stay there (`ThemedRichTextView.Coordinator.show`).
 //
 //  ## VoiceOver
 //  The whole book is one text view, in which a chapter title is only larger text. `DigestChapterRotor` lists the titles in the Headings rotor. It goes by an attribute the composer puts on them (`chapterTitleAttribute`), which doesn't leave the app: in what is shared, the titles are real headings (`ExportedHeadings`).
@@ -389,6 +389,28 @@ nonisolated enum DigestComposer {
 
 // MARK: - View
 
+/// Digest: full-screen on iPhone, a large sheet elsewhere.
+struct DigestPresentation<Digest: View>: ViewModifier {
+    @Binding var isPresented: Bool
+    let isCompact: Bool
+    let onDismiss: () -> Void
+    @ViewBuilder let digest: () -> Digest
+
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        if isCompact {
+            content.fullScreenCover(isPresented: $isPresented, onDismiss: onDismiss, content: digest)
+        } else {
+            content.sheet(isPresented: $isPresented, onDismiss: onDismiss) {
+                digest().presentationSizing(.page)
+            }
+        }
+        #else
+        content.sheet(isPresented: $isPresented, onDismiss: onDismiss, content: digest)
+        #endif
+    }
+}
+
 struct DigestView: View {
     let document: Document
     @Environment(\.dismiss) private var dismiss
@@ -427,7 +449,8 @@ struct DigestView: View {
     var body: some View {
         NavigationStack {
             reader
-                .navigationTitle(document.name)
+                // Drawn again while it closes because the project was deleted, whose name can't be read any more.
+                .navigationTitle(document.isLive ? document.name : "")
                 #if os(iOS)
                 .navigationBarTitleDisplayMode(.inline)
                 #endif
@@ -469,6 +492,15 @@ struct DigestView: View {
         }
     }
 
+    /// Where the reading controls go. ⚠️ On the Mac not `.primaryAction`: a sheet's bar has room for one of those, shows the first and drops the others without a word (macOS 27.4). Font, Typography and Share weren't there. This puts them at the leading end, opposite Done.
+    private static var controlsPlacement: ToolbarItemPlacement {
+        #if os(macOS)
+        .automatic
+        #else
+        .primaryAction
+        #endif
+    }
+
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
         ToolbarItem(placement: .cancellationAction) {
@@ -478,7 +510,7 @@ struct DigestView: View {
             .keyboardShortcut(.cancelAction)
         }
 
-        ToolbarItemGroup(placement: .primaryAction) {
+        ToolbarItemGroup(placement: Self.controlsPlacement) {
             Menu {
                 Picker("Theme", selection: Bindable(settings).theme) {
                     ForEach(DigestTheme.allCases, id: \.self) { Text($0.label).tag($0) }
@@ -526,13 +558,24 @@ struct DigestView: View {
 
     /// The attachment views draw an illustration from `CaptureImageStore`, which otherwise only the editor fills — and only for the page it has open. The Digest shows every page, so it has the store hold them all for as long as it is open. The thumbnails are decoded off the main actor; each illustration appears when its own is ready.
     private func registerIllustrations() async {
-        // Asked of the pages: they are in memory already (the Digest opens over the review view, whose page list holds them). A single fetch of `PageCapture` by `page.document` was tried and returned other projects' illustrations.
-        let borrowed = await CaptureImageStore.shared.holdForReading(document.unwrappedPages.flatMap(\.unwrappedCaptures))
+        let borrowed = await CaptureImageStore.shared.holdForReading(Self.illustrations(of: document))
         // Closed in the meantime: `onDisappear` has already run and found nothing to give back.
         if Task.isCancelled {
             CaptureImageStore.shared.release(borrowed)
         } else {
             borrowedCaptures.formUnion(borrowed)
+        }
+    }
+
+    /// The project's illustrations that the store still has, as they are there: those another device has deleted or captured again can't be read from the objects here (ModelLiveness.swift).
+    ///
+    /// Asked of the pages. A single fetch of `PageCapture` by `page.document` was tried and returned other projects' illustrations.
+    static func illustrations(of document: Document) -> [PageCapture] {
+        guard document.existsInStore else { return [] }
+        return document.pagesInStore().flatMap(\.unwrappedCaptures).filter { capture in
+            guard capture.existsInStore else { return false }
+            capture.refetch()
+            return true
         }
     }
 
@@ -577,6 +620,8 @@ struct DigestView: View {
             if let snapshots {
                 pages = snapshots
             } else {
+                // Deleted since the Digest was asked for. Whoever presents this view closes it.
+                guard document.existsInStore else { return }
                 pages = TextExporter.snapshots(for: document)
                 snapshots = pages
             }

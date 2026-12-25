@@ -45,6 +45,8 @@ struct ExportPanelView: View {
     @State private var loadingSince = ContinuousClock.now
     @State private var exportTask: Task<Void, Never>?
     @State private var debounceTask: Task<Void, Never>?
+    /// The pages as they were read last. In an object, because nothing is drawn from it.
+    @State private var source = ExportSource()
 
     init(document: Document, selectedPageIDs: [PersistentIdentifier] = [], startsWithSelection: Bool = false) {
         self.document = document
@@ -125,9 +127,14 @@ struct ExportPanelView: View {
             .onChange(of: projects.map(\.persistentModelID)) { schedulePreviewUpdate(immediate: true) }
             // The settings reads live in a modifier: reading them here would make every toggle invalidate the (expensive) preview pane as well.
             .modifier(ExportSettingsObserver(settings: settings) { schedulePreviewUpdate() })
+            // Core Data's; SwiftData has none. An import that goes on behind the panel, another window or another device has changed something, perhaps these pages.
+            .onReceive(NotificationCenter.default.publisher(for: .NSPersistentStoreRemoteChange).receive(on: DispatchQueue.main)) { [source] _ in
+                source.forget()
+            }
             .onDisappear {
                 exportTask?.cancel()
                 debounceTask?.cancel()
+                source.forget()
             }
     }
 
@@ -229,18 +236,22 @@ struct ExportPanelView: View {
             guard !Task.isCancelled else { return }
             // A project deleted since the panel opened (a change from iCloud) is left out; a deleted model must not be read. The store is asked, because the context may not know yet.
             let existing = projects.filter(\.existsInStore)
-            guard let first = existing.first else {
+            guard !existing.isEmpty else {
                 dismiss()
                 return
             }
 
             let pageIDs = isSeveralProjects ? nil : exportedPageIDs
-            let unread = Self.unreadPageCount(in: existing, only: pageIDs)
+            let options = settings.options
+            let pages = source.pages(of: existing, only: pageIDs, options: options)
+            let unread = pages.unreadCount
             let exported: [TextExportResult]
             if isSeveralProjects {
-                exported = await TextExporter.export(existing, options: settings.options, combined: combinesProjects)
+                exported = await TextExporter.buildResults(from: pages.inputs, options: options, combined: combinesProjects)
+            } else if let input = pages.inputs.first, !input.snapshots.isEmpty {
+                exported = [await TextExporter.buildResult(from: input.snapshots, options: options, documentName: input.name)]
             } else {
-                exported = [await TextExporter.export(first, options: settings.options, only: pageIDs)]
+                exported = [.empty]
             }
 
             // Cancelled: something has been changed since, and another export is on its way.
@@ -259,10 +270,48 @@ struct ExportPanelView: View {
     /// The pages an export of `projects` holds that are still waiting to be read: during an import, or left over from one that was interrupted.
     static func unreadPageCount(in projects: [Document], only pageIDs: Set<PersistentIdentifier>?) -> Int {
         projects.reduce(0) { count, project in
-            count + project.lightweightPages().count { page in
-                page.recognitionState == .pending && pageIDs?.contains(page.persistentModelID) != false
-            }
+            guard let context = project.modelContext else { return count }
+            let id = project.persistentModelID
+            let pending = PageRecognitionState.pending.rawValue
+            // Written like `Page.isPage(ofProject:)`. Asked of the store: there usually are none, and the pages needn't be looked at for that.
+            let unread = FetchDescriptor<Page>(predicate: #Predicate { $0.document != nil && $0.document!.persistentModelID == id && $0.recognitionStateRaw == pending })
+            let found = (try? context.fetchIdentifiers(unread)) ?? []
+            return count + (pageIDs.map { ids in found.count(where: ids.contains) } ?? found.count)
         }
+    }
+}
+
+/// The pages an export panel works from, read once and kept while its options are tried out. Reading them looks up every page of the project, on the main actor, and each switch did that twice: 80 ms at 489 pages.
+///
+/// They are as they were when they were read. So they are forgotten as soon as anything in the store changes, and when another choice of projects or pages is made; the next switch reads them again. The count of unread pages is from the same moment, so that the note about them fits the text.
+private final class ExportSource {
+    struct Pages {
+        var inputs: [TextExporter.ProjectInput]
+        var unreadCount: Int
+    }
+
+    /// What the kept pages were read for. The illustrations are only read when they are wanted.
+    private struct Choice: Equatable {
+        var projects: [PersistentIdentifier]
+        var pageIDs: Set<PersistentIdentifier>?
+        var includesCaptures: Bool
+    }
+
+    private var kept: (choice: Choice, pages: Pages)?
+
+    func pages(of projects: [Document], only pageIDs: Set<PersistentIdentifier>?, options: ExportOptions) -> Pages {
+        let choice = Choice(projects: projects.map(\.persistentModelID), pageIDs: pageIDs, includesCaptures: options.includeCaptures)
+        if let kept, kept.choice == choice { return kept.pages }
+        let pages = Pages(
+            inputs: projects.map { TextExporter.input(for: $0, options: options, only: pageIDs) },
+            unreadCount: ExportPanelView.unreadPageCount(in: projects, only: pageIDs)
+        )
+        kept = (choice, pages)
+        return pages
+    }
+
+    func forget() {
+        kept = nil
     }
 }
 

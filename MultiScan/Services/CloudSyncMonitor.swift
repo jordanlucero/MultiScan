@@ -14,6 +14,7 @@
 import CoreData
 import Foundation
 import Observation
+import SwiftData
 
 @Observable
 final class CloudSyncMonitor {
@@ -24,6 +25,8 @@ final class CloudSyncMonitor {
 
     /// A CloudKit import (records coming down into the local store) is running.
     private(set) var isDownloading = false
+    /// How many times `isDownloading` has become true. A short download can be over before a view has looked; this still tells it that there was one.
+    private(set) var downloadCount = 0
 
     /// Import events that have started and not finished.
     private var activeImports: Set<UUID> = []
@@ -64,7 +67,10 @@ final class CloudSyncMonitor {
             UserDefaults.standard.set(finishedAt, forKey: Self.lastSuccessfulImportKey)
         }
         let downloading = !activeImports.isEmpty
-        if downloading != isDownloading { isDownloading = downloading }
+        if downloading != isDownloading {
+            isDownloading = downloading
+            if downloading { downloadCount += 1 }
+        }
         if !isRunning { AppModelContainer.downloadDidEnd() }
     }
 }
@@ -72,10 +78,18 @@ final class CloudSyncMonitor {
 extension Document {
     /// Whether this project's own records show that part of it hasn't reached this device: the project says it has more pages than are here, or a separated page is here without the scan it shows.
     ///
-    /// CloudKit delivers `Document`, `Page`, and `SharedScan` records separately and in no guaranteed order, so both gaps are ordinary while a project is syncing down. A `Page` record carries its image and text with it, so a page that is present is complete. Stored columns and relationship faults only — no image is read.
+    /// CloudKit delivers `Document`, `Page`, and `SharedScan` records separately and in no guaranteed order, so both gaps are ordinary while a project is syncing down. A `Page` record carries its image and text with it, so a page that is present is complete.
+    ///
+    /// Two counts by the store, which look at no page's row: Home asks this for every project while iCloud is downloading. Pages that aren't saved yet are counted too.
     var isAwaitingCloudData: Bool {
-        let pages = lightweightPages()
-        if totalPages > pages.count { return true }
-        return pages.contains { $0.splitPosition != 0 && $0.sharedScan == nil }
+        guard let modelContext else {
+            return totalPages > unwrappedPages.count || unwrappedPages.contains { $0.splitPosition != 0 && $0.sharedScan == nil }
+        }
+        let id = persistentModelID
+        let pages = (try? modelContext.fetchCount(FetchDescriptor<Page>(predicate: Page.isPage(ofProject: id)))) ?? unwrappedPages.count
+        if totalPages > pages { return true }
+        // Written like `Page.isPage(ofProject:)`.
+        let withoutScan = FetchDescriptor<Page>(predicate: #Predicate { $0.document != nil && $0.document!.persistentModelID == id && $0.splitPosition != 0 && $0.sharedScan == nil })
+        return ((try? modelContext.fetchCount(withoutScan)) ?? 0) > 0
     }
 }

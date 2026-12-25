@@ -79,8 +79,7 @@ struct MultiScanCommands: Commands {
         #endif
 
         CommandGroup(replacing: .help) {
-            Link("MultiScan Documentation", destination: URL(string: "https://multiscan.jservices.co/help")!)
-            Link("Open MultiScan Repository on GitHub", destination: URL(string: "https://github.com/jordanlucero/MultiScan")!)
+            Link("MultiScan Help", destination: URL(string: "https://multiscan.jservices.co/help")!)
         }
     }
 
@@ -396,12 +395,17 @@ struct MultiScanCommands: Commands {
             LineGuideToggle(isOn: $showLineGuide)
                 .disabled(navigationState == nil)
 
+            // In a project: its text. On Home: the text of the selected project.
             Button("Read in Digest", systemImage: "book.pages") {
-                textController?.saveNow()
-                showDigest = true
+                if let home, document == nil {
+                    home.readInDigest?()
+                } else {
+                    textController?.saveNow()
+                    showDigest = true
+                }
             }
             .keyboardShortcut("D", modifiers: [.command, .shift])
-            .disabled(showDigest == nil)
+            .disabled(document == nil ? home?.readInDigest == nil : showDigest == nil)
 
             #if DEBUG
             // What the analysis takes for footnotes on this page (`FootnotesDebugView`). Mac and iPad: an iPhone has no menu bar.

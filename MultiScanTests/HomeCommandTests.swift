@@ -114,6 +114,28 @@ struct ImageOptimizerTests {
         #expect(try #require(third.unwrappedPages.first?.imageData) == first.unwrappedPages.first?.imageData)
     }
 
+    /// What was saved is taken off once a second, and by then its page can be in another project.
+    @Test func whatWasSavedIsTakenOffWhereThePageIsNow() throws {
+        let context = container.mainContext
+        let first = try scannedProject(), second = try scannedProject(), deleted = try scannedProject()
+        let page = try #require(second.unwrappedPages.first)
+        let before = first.cachedStorageBytes
+        var saved = SavedBytes()
+        saved.add(100, for: page, in: second)
+        saved.add(20, for: try #require(first.unwrappedPages.first), in: first)
+        saved.add(7, for: try #require(deleted.unwrappedPages.first), in: deleted)
+
+        page.document = first
+        context.delete(second)
+        context.delete(deleted)
+        try context.save()
+        saved.takeOff(in: context)
+        #expect(first.cachedStorageBytes == before - 120)
+        // Once.
+        saved.takeOff(in: context)
+        #expect(first.cachedStorageBytes == before - 120)
+    }
+
     @Test func onlyAWorthwhileSavingReplacesAnImage() {
         #expect(Page.isWorthReplacing(byteCount: 1000, with: 900))
         #expect(!Page.isWorthReplacing(byteCount: 1000, with: 901))

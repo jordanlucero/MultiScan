@@ -27,6 +27,14 @@
 //  - A folder in a subfolder is named with the way to it, "Part One — Chapter 1". By its own name alone, "Chapter 1/Scans" and "Chapter 2/Scans" would both be "Scans".
 //  - Pages added in the middle of a chapter join it, as pages do that are dragged there (ChapterSections.swift), and no chapters are made: the last of them would take over the pages behind (`importAdditionalPages`). Nor are any made in the middle of pages without a chapter.
 //
+//  ## Project bundles
+//  A `.jservicesmultiscan` file (ProjectBundle.swift) is picked, dropped, opened and queued like any other file, and always makes a project of its own. Its pages come with their text, so there is no engine, no question about one, and no `read`: they go in finished (`insertPages(of:…)`), and the import ends with the last of them. The checking is done in ProjectBundleImport.swift. Added to an open project, the pages of a bundle go where other pages would (`addBundle(_:to:…)`); the review view asks which of the two is meant.
+//  Such an import is all or nothing, like an addition of files. When the app quits in the middle of it, the project that was being made is taken away at the next launch: the file is still where it was, and can be imported again.
+//
+//  ## Separating scans of a finished project
+//  Smart Separate in Project Options, and a line someone has drawn on a scan, are jobs in the same queue (`startSeparating`): the project's page structure is changed and pages are read, which is what an import does, and all that shows an import shows this (`ImportActivity.Work.separating`). From the moment it is asked for until it is done, the scans can't be edited. **All of them are separated first** (`separateScans`), then the new pages are read, in order (`read`).
+//  It isn't all or nothing. A scan that can't be separated stays as it is, with its text, and so do those that were still waiting when it was stopped or the app quit. Pages that have been separated and not read are read at the next launch, like an import's; when it was stopped by hand they stay unread, each with its Recognize Text button.
+//
 //  ## When saving fails
 //  Before anything is inserted the import asks whether the store takes it and whether there is room (`PageSeparationService.makeSureItCanBeSaved`): what was waiting to be inserted when a save failed can't be taken back (`StoreSaving.swift`). Pages that can't go in end the import with that reason, and nothing is left of it: a new project is discarded, and the pages of an addition that did go in are taken out again (`takeOutInsertedPages`), so that the user can add the same files once more. For a new project the first thing written is this device's own record, which finds out the same (`recordDevice`). A two-page scan is asked about as well before it is separated, because that inserts a page; if the answer is no, it stays one page with its text, and the import says so at the end (`unseparatedNotice`).
 //  A save that fails while pages are read (the disk is full) stops nothing: what was read stays in the context, and the next save takes it along. Only the last one counts. If that fails too, the import ends with `ImportError.notSaved` where it would have ended with "Scan complete", and keeps its journal entry, so the pages are read again at the next launch instead of standing there unread with nothing to say why.
@@ -48,6 +56,9 @@ import UniformTypeIdentifiers
 @Observable
 final class ProjectImportPipeline {
     static let shared = ProjectImportPipeline()
+
+    /// What can be picked to be imported.
+    nonisolated static let fileTypes: [UTType] = [.image, .pdf, .multiScanBundle, .folder]
 
     /// The image of one page on its way into a project.
     nonisolated struct ImportedScan: Sendable {
@@ -85,6 +96,8 @@ final class ProjectImportPipeline {
         var combined: [URL] = []
         /// PDFs picked or dropped directly: one project each, in filename order.
         var pdfs: [URL] = []
+        /// Project bundles: one project each, in filename order. One in a folder is passed over, like any file there that isn't a scan.
+        var bundles: [URL] = []
         /// Names of the picked or dropped files MultiScan can't import. Files *inside* a folder are never listed — a folder's stray files are skipped quietly.
         var unsupported: [String] = []
     }
@@ -161,6 +174,8 @@ final class ProjectImportPipeline {
         var withoutText: OCREngineOption?
         /// The projects on Home whose import asks (`PendingProject.id`), for `cancelPending(_:)`: the question goes away with the last of them. Empty for everything else that asks.
         var projects: Set<UUID> = []
+        /// The job that asks because its model isn't responding (`askForReplacement`): the question goes away when that is stopped.
+        var asker: UUID?
 
         /// Whether the sheet also asks about the import itself: a Smart Separate switch for this import alone, beside "Don’t Recognize Text" in the list. Only for an import started with Option held — not when the question comes up by itself, and never for Recognize Text Again.
         var offersImportOptions: Bool { withoutText != nil }
@@ -181,7 +196,7 @@ final class ProjectImportPipeline {
     private(set) var pendingProjects: [PendingProject] = []
 
     /// The jobs of the projects asked for on Home, by `PendingProject.id`, while they are waiting or running, and the files each is to read.
-    @ObservationIgnored private var homeJobs: [UUID: (task: Task<Void, Error>, files: QueuedFiles?)] = [:]
+    @ObservationIgnored private var homeJobs: [UUID: (task: Task<Void, Error>, source: ImportJob.Source)] = [:]
     /// The projects among them that were called off.
     @ObservationIgnored private var cancelledProjects: Set<UUID> = []
 
@@ -194,6 +209,9 @@ final class ProjectImportPipeline {
     private var engineContinuation: CheckedContinuation<OCREngineConfiguration?, Never>?
     private var engineRequestTail: Task<Void, Never>?
 
+    /// Jobs that were stopped before their question could be asked (`EngineRequest.asker`).
+    @ObservationIgnored private var stoppedAskers: Set<UUID> = []
+
     /// The end of the job queue. Jobs run one after another — see the file comment.
     private var jobTail: Task<Void, Never>?
 
@@ -202,6 +220,12 @@ final class ProjectImportPipeline {
 
     /// How many jobs in the queue are for each project that already exists, the one that is running included.
     private var queuedWork: [PersistentIdentifier: Int] = [:]
+
+    /// How many jobs there are altogether, waiting or running.
+    @ObservationIgnored private var jobCount = 0
+
+    /// How to stop the separation of a project's scans, while it is waiting or running (`stopSeparating(in:)`).
+    @ObservationIgnored private var separations: [PersistentIdentifier: () -> Void] = [:]
 
     /// The running job's note in `ImportJournal`'s list of waiting imports, until the job has a journal entry of its own.
     private var runningWaitingID: UUID?
@@ -285,6 +309,27 @@ final class ProjectImportPipeline {
         isImporting(document) || queuedWork[document.persistentModelID] != nil
     }
 
+    /// The job that is at work, if one is that has a project. Not one whose scans wait for their turn (`ImportActivity.Phase.waiting`): any number of those can be there besides.
+    var runningActivity: ImportActivity? {
+        activities.values.first { $0.phase != .waiting }
+    }
+
+    /// The projects in which pages are being read again or rejoined, which is the review view's work and no job of this queue (`ReviewView.perform`). Their scans can't be separated meanwhile.
+    private var pageOperations: [PersistentIdentifier: Int] = [:]
+
+    func isRunningPageOperation(in document: Document) -> Bool {
+        pageOperations[document.persistentModelID] != nil
+    }
+
+    func pageOperationBegan(inProject id: PersistentIdentifier) {
+        pageOperations[id, default: 0] += 1
+    }
+
+    func pageOperationEnded(inProject id: PersistentIdentifier) {
+        guard let count = pageOperations[id] else { return }
+        pageOperations[id] = count > 1 ? count - 1 : nil
+    }
+
     // MARK: Stopping an import
 
     /// Stops everything importing into `document`: the files still being read for it, the page being read — a model server stops generating when its request is dropped, a model it was still loading is abandoned — and the pages still waiting.
@@ -293,6 +338,7 @@ final class ProjectImportPipeline {
     func cancelImport(of document: Document) {
         let documentID = document.persistentModelID
         if let runningImport, runningImport.documentID == documentID { runningImport.cancel() }
+        stopSeparating(in: document)
         guard activities[documentID] != nil else { return }
         // Nothing to resume at the next launch, and no card left showing progress.
         if let uuid = document.uuid, !AppModelContainer.isHostingTestsOrCanvas {
@@ -351,14 +397,22 @@ final class ProjectImportPipeline {
 
     /// The model for something the user asked for just now on a page that is already there (Recognize Text Again): what Settings says, the remembered answer, or their answer to the question — asked under the same rules as an import's (`makeEngineChoice`), after any question already up.
     ///
+    /// **In a project from a bundle** (`Document.isFromBundle`) neither Settings nor a remembered answer decides: it is asked once, even where there is only one model to choose, and the answer is kept with the project for all of its pages. It is asked again when the user holds Option, or when this device doesn't have the model. Someone who has chosen to be asked every time is asked every time here as well.
+    ///
     /// `nil` when the question was turned down. An import that isn't answered goes on, because it is already under way; here nothing has happened yet, and closing the sheet is how to keep it that way.
-    func chooseEngine(asksForModel: Bool = false) async -> OCREngineConfiguration? {
+    func chooseEngine(asksForModel: Bool = false, for document: Document? = nil) async -> OCREngineConfiguration? {
         let settings = OCREngineSettings.shared
         // Under unit tests: Apple Vision, as in `makeEngineChoice`.
         if AppModelContainer.isRunningTests {
             var configuration = settings.configuration
             configuration.kind = .vision
             return configuration
+        }
+        if let document, document.isLive, document.isFromBundle, !settings.shouldAskEachImport {
+            return await inTurn {
+                let (options, catalog) = await settings.engineChoices()
+                return await self.chooseEngine(forBundled: document, asksForModel: asksForModel, among: options, catalog: catalog)
+            }
         }
         guard asksForModel || settings.shouldAskEachImport || settings.rememberedEngineChoice != nil else { return settings.configuration }
         return await inTurn {
@@ -368,6 +422,25 @@ final class ProjectImportPipeline {
                 return await self.answer(to: EngineRequest(options: options, catalog: catalog, allowsCancel: true))
             }
         }
+    }
+
+    /// The model for a project from a bundle: the one that was chosen for it, or the answer to the question, which is kept. `options` is what this device has at the moment.
+    func chooseEngine(forBundled document: Document, asksForModel: Bool, among options: [OCREngineOption], catalog: ModelServerCatalog? = nil) async -> OCREngineConfiguration? {
+        guard document.existsInStore else { return nil }
+        if !asksForModel, let model = document.rereadingModel, let option = options.first(where: { $0.configuration.modelIdentifier == model }) {
+            return OCREngineSettings.shared.configuration(choosing: option)
+        }
+        guard !options.isEmpty else { return nil }
+        var request = EngineRequest(options: options, catalog: catalog, allowsCancel: true)
+        request.subject = String(localized: "MultiScan will use this model whenever it reads pages of “\(document.name)” again.", comment: "Choose a Model sheet, Recognize Text Again in a project that was imported from a project file; the placeholder is the project's name")
+        guard let chosen = await answer(to: request) else { return nil }
+        // Deleted while the question was up. What reads the pages finds that out as well.
+        guard document.existsInStore else { return nil }
+        // The whole row is written, and it can have changed on another device meanwhile.
+        document.refetch()
+        document.rereadingModel = chosen.modelIdentifier
+        document.modelContext?.saveOrReport()
+        return chosen
     }
 
     /// Finds out what there is to choose from and asks — unless the answer is already known (`standingAnswer`). One question at a time, so an import queued while the question is up for another is covered by that one's answer when it is remembered.
@@ -408,13 +481,35 @@ final class ProjectImportPipeline {
     }
 
     /// Asks for another model because `unresponsive` — a model server — didn't answer at all. Answered with `unresponsive` itself when the person chose to try it again. Queued behind any question already up, like `askForEngine`.
-    private func askForReplacement(of unresponsive: OCREngineConfiguration) async -> OCREngineConfiguration {
-        await inTurn {
-            let settings = OCREngineSettings.shared
-            let (options, catalog) = await settings.engineChoices()
-            let request = Self.replacementRequest(for: unresponsive, among: options, catalog: catalog)
-            return await self.answer(to: request) ?? request.options.first?.configuration ?? settings.configuration
+    ///
+    /// Throws when the job that asks is stopped, and takes the question away. Without that, Stop did nothing until someone had answered, and every import behind the job waited along.
+    private func askForReplacement(of unresponsive: OCREngineConfiguration) async throws -> OCREngineConfiguration {
+        let asker = UUID()
+        let answer = Task {
+            await inTurn {
+                defer { self.stoppedAskers.remove(asker) }
+                let settings = OCREngineSettings.shared
+                let (options, catalog) = await settings.engineChoices()
+                // Stopped while another question was up, or the model server was asked what it has.
+                guard !self.stoppedAskers.contains(asker) else { return unresponsive }
+                var request = Self.replacementRequest(for: unresponsive, among: options, catalog: catalog)
+                request.asker = asker
+                return await self.answer(to: request) ?? request.options.first?.configuration ?? settings.configuration
+            }
         }
+        // Ends with the answer, or when the job is stopped, which waiting for the answer itself wouldn't notice (as in `turn(after:)`).
+        let (answered, continuation) = AsyncStream<Never>.makeStream()
+        Task {
+            _ = await answer.value
+            continuation.finish()
+        }
+        for await _ in answered {}
+        if Task.isCancelled {
+            stoppedAskers.insert(asker)
+            if engineRequest?.asker == asker { dismissEngineRequest() }
+        }
+        try Task.checkCancellation()
+        return await answer.value
     }
 
     /// Runs `question` when the questions asked before it have been answered: one is up at a time, in the order they were asked.
@@ -493,9 +588,6 @@ final class ProjectImportPipeline {
             notices.append(notice)
         }
 
-        // Nothing here that can be imported: nothing to ask about either.
-        guard !plan.combined.isEmpty || !plan.pdfs.isEmpty else { return }
-
         var projects: [(pending: PendingProject, source: ImportJob.Source)] = []
         if !plan.combined.isEmpty {
             projects.append((PendingProject(canBeCancelled: true), .files(holdFiles(plan.combined))))
@@ -503,10 +595,38 @@ final class ProjectImportPipeline {
         for pdf in plan.pdfs {
             projects.append((PendingProject(name: Self.projectName(forPDF: pdf), canBeCancelled: true), .pdf(pdf, holdFiles([pdf]))))
         }
-        // One answer to "which model?" covers every project this selection makes — asked now, however long the projects wait their turn.
-        let engine = makeEngineChoice(asksForModel: asksForModel, projects: Set(projects.map(\.pending.id)))
-        await enqueue(projects.map { ImportJob(pending: $0.pending, source: $0.source, engine: engine) })
+        var jobs: [ImportJob] = []
+        // Nothing here that has to be read: nothing to ask about either.
+        if !projects.isEmpty {
+            // One answer to "which model?" covers every project this selection makes — asked now, however long the projects wait their turn.
+            let engine = makeEngineChoice(asksForModel: asksForModel, projects: Set(projects.map(\.pending.id)))
+            jobs = projects.map { ImportJob(pending: $0.pending, source: $0.source, engine: engine) }
+        }
+        jobs += plan.bundles.map { url in
+            ImportJob(pending: PendingProject(name: Self.projectName(forPDF: url), canBeCancelled: true), source: .bundle(url, holdFiles([url])), engine: Self.noEngine)
+        }
+        await enqueue(jobs)
     }
+
+    /// Imports files the system asked the app to open: project bundles, the only type the app is registered for. Home comes forward, where their cards appear.
+    func importOpenedFiles(_ urls: [URL]) {
+        // The recovery screen is up. The files are where they were.
+        guard isStoreUsable(), !urls.isEmpty else { return }
+        AppRouter.shared.wantsHome = true
+        Task { await importProjects(from: urls) }
+    }
+
+    /// iPhone and iPad: a file handed over by AirDrop or another app can be a copy, made for this app and put into its own folder, where nobody would ever see it again. It goes when its import is over, whether that worked, failed or was called off. Any other file is the user's and isn't touched. (One whose import the app didn't live to end goes at a later launch: `ImportScratch.removeLeftovers`.)
+    static func removeDeliveredCopy(_ url: URL, inbox: URL = .documentsDirectory.appending(path: "Inbox", directoryHint: .isDirectory)) {
+        #if os(iOS)
+        func path(_ folder: URL) -> String { folder.resolvingSymlinksInPath().standardizedFileURL.path(percentEncoded: false) }
+        guard path(url.deletingLastPathComponent()) == path(inbox) else { return }
+        try? FileManager.default.removeItem(at: url)
+        #endif
+    }
+
+    /// For an import that reads nothing.
+    private static var noEngine: EngineChoice { EngineChoice(configuration: OCREngineSettings.shared.configuration) }
 
     /// One project from Photos picker selections.
     func importProject(fromPhotos items: [PhotosPickerItem], asksForModel: Bool = false) async {
@@ -523,7 +643,8 @@ final class ProjectImportPipeline {
     func cancelPending(_ id: PendingProject.ID) -> Bool {
         guard let pending = pendingProjects.first(where: { $0.id == id }), let job = homeJobs[id] else { return false }
         job.task.cancel()
-        job.files?.release()
+        job.source.files?.release()
+        if case .bundle(let url, _) = job.source { Self.removeDeliveredCopy(url) }
         // Here, and not left to the job: one that is stopped while it waits ends before `run(_:)` begins (`turn(after:)`).
         homeJobs[id] = nil
         removePending(pending)
@@ -630,11 +751,13 @@ final class ProjectImportPipeline {
             case files(QueuedFiles)
             /// A single PDF, named after its file.
             case pdf(URL, QueuedFiles)
+            /// A project bundle.
+            case bundle(URL, QueuedFiles)
             case photos([PhotosPickerItem])
 
             var files: QueuedFiles? {
                 switch self {
-                case .files(let files), .pdf(_, let files): files
+                case .files(let files), .pdf(_, let files), .bundle(_, let files): files
                 case .photos: nil
                 }
             }
@@ -647,7 +770,7 @@ final class ProjectImportPipeline {
         /// What the user would know this by, should it never be imported (`ImportJournal.Waiting`).
         var label: String {
             switch source {
-            case .pdf(let url, _): url.lastPathComponent
+            case .pdf(let url, _), .bundle(let url, _): url.lastPathComponent
             case .photos(let items): String(localized: "\(items.count) photos", comment: "One line in a list of what couldn't be imported")
             case .files(let files):
                 files.originals.count == 1
@@ -664,7 +787,7 @@ final class ProjectImportPipeline {
         // Every job takes its place in the queue now, so a second import started meanwhile lines up behind all of them.
         let tasks = jobs.map { job in
             let task = schedule(label: job.label) { await self.run(job) }
-            homeJobs[job.pending.id] = (task, job.source.files)
+            homeJobs[job.pending.id] = (task, job.source)
             return task
         }
         for task in tasks {
@@ -682,6 +805,7 @@ final class ProjectImportPipeline {
     private func schedule<T: Sendable>(for document: Document? = nil, byUser: Bool = true, label: String? = nil, _ work: @escaping @MainActor () async throws -> T) -> Task<T, Error> {
         let documentID = document?.persistentModelID
         if let documentID { queuedWork[documentID, default: 0] += 1 }
+        jobCount += 1
         let waitingID = AppModelContainer.isHostingTestsOrCanvas ? nil : label.map { ImportJournal.addWaiting($0) }
         #if os(iOS)
         if !AppModelContainer.isHostingTestsOrCanvas { ImportBackgroundTime.shared.jobWasQueued(byUser: byUser) }
@@ -692,6 +816,7 @@ final class ProjectImportPipeline {
             defer {
                 // Only now, not when the job starts: until then its files are being read, and a project that went away meanwhile would take the pages with it.
                 if let documentID, let count = queuedWork[documentID] { queuedWork[documentID] = count > 1 ? count - 1 : nil }
+                jobCount -= 1
                 if let waitingID { ImportJournal.removeWaiting(waitingID) }
                 #if os(iOS)
                 if !AppModelContainer.isHostingTestsOrCanvas { ImportBackgroundTime.shared.jobEnded() }
@@ -737,9 +862,15 @@ final class ProjectImportPipeline {
         defer {
             removePending(job.pending)
             homeJobs[job.pending.id] = nil
+            // However it ended: a damaged file is of no use, and nobody could find the copy to try it again.
+            if case .bundle(let url, _) = job.source { Self.removeDeliveredCopy(url) }
         }
 
         do {
+            if case .bundle(_, let files) = job.source {
+                try await importBundle(files, pending: job.pending)
+                return
+            }
             guard let input = try await readInput(of: job) else { return }
             // Swap the placeholder for the project's own card: the document is inserted before the first suspension.
             removePending(job.pending)
@@ -752,7 +883,10 @@ final class ProjectImportPipeline {
             // The file was imported: the alert is about the project.
             notices.append(Self.failureNotice(fileName: nil, message: ImportError.notSaved(project: project, reason: reason).localizedDescription))
         } catch {
-            let fileName: String? = if case .pdf(let url, _) = job.source { url.lastPathComponent } else { nil }
+            let fileName: String? = switch job.source {
+            case .pdf(let url, _), .bundle(let url, _): url.lastPathComponent
+            case .files, .photos: nil
+            }
             notices.append(Self.failureNotice(fileName: fileName, message: error.localizedDescription))
         }
     }
@@ -784,6 +918,10 @@ final class ProjectImportPipeline {
             // The filename is the title — unless it is what a scanner calls everything, in which case the model may do better.
             let name = Self.projectName(forPDF: url)
             return QueuedInput(name: name, images: prepared.images, allowsAutomaticTitle: Self.isGenericFileName(name))
+
+        case .bundle:
+            // Has no scans to read: `importBundle`.
+            return nil
 
         case .photos(let items):
             let prepared = await loadPhotos(items)
@@ -821,6 +959,10 @@ final class ProjectImportPipeline {
 
     private static func announceEnd(of session: ReadingSession) {
         let activity = session.activity
+        if activity.work == .separating {
+            AccessibilityNotification.Announcement(String(localized: "Separated \(activity.separatedPageIDs.count) scans into two pages each.")).post()
+            return
+        }
         guard session.engine.isAttended,
               let count = readyPageCount(isNewProject: activity.isNewProject, projectPages: session.document.totalPages, importedPages: activity.totalCount, failures: session.failures) else { return }
         AccessibilityNotification.Announcement(String(localized: "Scan complete. \(count) pages ready for review.")).post()
@@ -841,16 +983,23 @@ final class ProjectImportPipeline {
         for url in urls {
             switch kind(of: url) {
             case .pdf: plan.pdfs.append(url)
+            case .bundle: plan.bundles.append(url)
             case .image, .folder: plan.combined.append(url)
             case .unsupported: plan.unsupported.append(url.lastPathComponent)
             }
         }
         plan.pdfs.sort { FileNameOrder.compare($0.lastPathComponent, $1.lastPathComponent) == .orderedAscending }
+        plan.bundles.sort { FileNameOrder.compare($0.lastPathComponent, $1.lastPathComponent) == .orderedAscending }
         return plan
     }
 
+    /// Whether `url` is a project bundle.
+    nonisolated static func isBundle(_ url: URL) -> Bool {
+        kind(of: url) == .bundle
+    }
+
     private nonisolated enum ItemKind {
-        case image, pdf, folder, unsupported
+        case image, pdf, bundle, folder, unsupported
     }
 
     private nonisolated static func kind(of url: URL) -> ItemKind {
@@ -861,7 +1010,10 @@ final class ProjectImportPipeline {
         if let contentType {
             if contentType.conforms(to: .pdf) { return .pdf }
             if contentType.conforms(to: .image) { return .image }
+            if contentType.conforms(to: .multiScanBundle) { return .bundle }
         }
+        // Another app on this Mac could claim the extension.
+        if url.pathExtension.lowercased() == ProjectBundle.fileExtension, values?.isDirectory != true { return .bundle }
         // A package (an .rtfd, an app, a Pages document) is a directory on disk but a file to the person who dropped it.
         if values?.isDirectory == true, values?.isPackage != true { return .folder }
         return .unsupported
@@ -944,7 +1096,7 @@ final class ProjectImportPipeline {
         guard !labels.isEmpty else { return nil }
         return ImportNotice(
             title: String(localized: "Import Interrupted"),
-            message: String(localized: "MultiScan closed before the following was imported. Import it again.\n\n\(shortList(of: labels))", comment: "Alert message; placeholder is a list of filenames and the like, one per line")
+            message: String(localized: "MultiScan quit before the import began. Please try again.\n\n\(shortList(of: labels))", comment: "Alert message; placeholder is a list of filenames and the like, one per line")
         )
     }
 
@@ -960,7 +1112,7 @@ final class ProjectImportPipeline {
     nonisolated static func unseparatedNotice(scans: Int, projectName: String) -> ImportNotice {
         ImportNotice(
             title: String(localized: "Some Scans Weren’t Separated"),
-            message: String(localized: "\(scans) two-page scans in “\(projectName)” were each kept as one page, because the project couldn’t be saved or storage space was low. To separate them, make some room and choose Smart Separate Pages.", comment: "Alert message; placeholders are a number of scans and a project name")
+            message: String(localized: "\(scans) two-page scans in “\(projectName)” were each kept as one page, because the project couldn’t be saved or storage space was low.", comment: "Alert message; placeholders are a number of scans and a project name")
         )
     }
 
@@ -968,7 +1120,7 @@ final class ProjectImportPipeline {
     nonisolated static func givenUpPageNotice(page: String, projectName: String) -> ImportNotice {
         ImportNotice(
             title: String(localized: "A Page Couldn’t Be Read"),
-            message: String(localized: "MultiScan closed twice while reading this page of “\(projectName)”, so the page was left without text: \(page). The other pages aren’t affected.", comment: "Alert message; placeholders are a project name and what a page is called, e.g. Page 40")
+            message: String(localized: "MultiScan quit repeatedly while processing “\(projectName)”, so this page was included without text: \(page). Other pages were not affected.", comment: "Alert message; placeholders are a project name and what a page is called, e.g. Page 40")
         )
     }
 
@@ -997,8 +1149,8 @@ final class ProjectImportPipeline {
         ImportNotice(
             title: String(localized: "Import Interrupted"),
             message: pagesPresent == 0
-                ? String(localized: "MultiScan closed before any page of “\(projectName)” was added. Import it again.", comment: "Alert message; placeholder is a project name")
-                : String(localized: "MultiScan closed while pages were being added to “\(projectName)”. It has \(pagesPresent) of \(pagesExpected) pages; add the missing ones again.", comment: "Alert message; placeholders are a project name, how many pages the project has, and how many it should have")
+                ? String(localized: "MultiScan quit before importing “\(projectName)”. Please try again.", comment: "Alert message; placeholder is a project name")
+                : String(localized: "MultiScan quit while adding pages to “\(projectName)”. \(pagesPresent) of \(pagesExpected) pages were added.", comment: "Alert message; placeholders are a project name, how many pages the project has, and how many it should have")
         )
     }
 
@@ -1326,15 +1478,9 @@ final class ProjectImportPipeline {
         let session = beginSession(for: document, isNewProject: false, engine: engine, placeholderName: nil, expectedPageCount: document.unwrappedPages.count + scans.count)
         defer { endSession(session) }
 
-        let highest = document.unwrappedPages.map(\.pageNumber).max() ?? 0
-        let end = session.isArriving ? max(highest, document.totalPages) : highest
-        // Where that is *now*.
-        let place = session.isArriving && !evenIfIncomplete ? nil : insertion?.place(in: document)
-        // The page behind the new ones, if there is one, would end up in the last of their chapters, unless it opens a chapter itself.
-        let next = document.unwrappedPages.filter { $0.pageNumber > place ?? end }.min { $0.pageNumber < $1.pageNumber }
-
+        let place = place(for: insertion, evenIfIncomplete: evenIfIncomplete, session: session)
         do {
-            try await insertPendingPages(scans, startingAt: (place ?? end) + 1, makingChapters: next == nil || next?.chapterMark != nil, session: session)
+            try await insertPendingPages(scans, startingAt: place.start, makingChapters: place.takesChapters, session: session)
         } catch {
             let noneIsLeft = takeOutInsertedPages(of: session)
             throw noneIsLeft && !(error is CancellationError) ? ImportError.notAdded(reason: error.localizedDescription) : error
@@ -1342,6 +1488,183 @@ final class ProjectImportPipeline {
         markPagesInserted(session)
         try await read(session)
         try finish(session)
+    }
+
+    /// The number of the first page of an addition, and whether chapters can begin on its pages.
+    private func place(for insertion: PageInsertion?, evenIfIncomplete: Bool, session: ReadingSession) -> (start: Int, takesChapters: Bool) {
+        let document = session.document
+        let highest = document.unwrappedPages.map(\.pageNumber).max() ?? 0
+        let end = session.isArriving ? max(highest, document.totalPages) : highest
+        // Where that is *now*.
+        let place = session.isArriving && !evenIfIncomplete ? nil : insertion?.place(in: document)
+        // The page behind the new ones, if there is one, would end up in the last of their chapters, unless it opens a chapter itself.
+        let next = document.unwrappedPages.filter { $0.pageNumber > place ?? end }.min { $0.pageNumber < $1.pageNumber }
+        return ((place ?? end) + 1, next == nil || next?.chapterMark != nil)
+    }
+
+    // MARK: Project bundles
+
+    /// Makes a project from a bundle, for a caller whose turn in the job queue it is. Without a word when the file was too large to hold and is gone (QueuedFiles.swift).
+    private func importBundle(_ files: QueuedFiles, pending: PendingProject) async throws {
+        defer { files.release() }
+        guard let url = await files.urls().first else { return }
+        let bundle = try await BundledProject.open(url)
+        try await waitWhileStoreIsOffLimits()
+        try Task.checkCancellation()
+        let context = AppModelContainer.shared.mainContext
+        // As in `importNewProject`.
+        guard recordDevice(context) else { throw PageSeparationError.notSaved(StoreSaveStatus.shared.failure ?? "") }
+        // Now, and not when half of the pages are in.
+        guard context.hasRoom(forBytes: bundle.byteCount, largest: bundle.largestPicture) else { throw PageSeparationError.notEnoughSpace }
+
+        let document = Document(name: bundle.name, totalPages: bundle.pageCount)
+        document.emoji = bundle.emoji
+        document.createdAt = bundle.createdAt
+        document.lastModified = bundle.lastModified
+        document.printedNumbering = bundle.numbering
+        document.usesDetectedPageNumbers = bundle.usesDetectedPageNumbers
+        document.isFromBundle = true
+        // The project's own card takes the placeholder's place.
+        removePending(pending)
+        context.insert(document)
+        do {
+            try save(context)
+        } catch {
+            context.delete(document)
+            throw error
+        }
+
+        let session = beginSession(for: document, isNewProject: true, engine: Self.noEngine, placeholderName: nil, expectedPageCount: bundle.pageCount, isBundle: true)
+        session.lastModified = bundle.lastModified
+        defer { endSession(session) }
+        do {
+            try await cancellable(for: document) {
+                try await self.insertPages(of: bundle, startingAt: 1, makingChapters: true, session: session)
+            }
+        } catch {
+            await discard(document)
+            throw error
+        }
+        markPagesInserted(session)
+        try finish(session)
+        reportUnreadablePictures(in: session)
+        if !AppModelContainer.isHostingTestsOrCanvas { MultiScanShortcuts.updateAppShortcutParameters() }
+    }
+
+    /// Adds the pages of a bundle to an existing project, in its turn. They bring everything that is theirs (text, illustrations, review marks, what read them); what the project says about all of its pages stays the project's: its name, its page ranges, and the model for reading pages again. For `insertion` and `evenIfIncomplete` see `addPages`.
+    func addBundle(_ files: QueuedFiles, to document: Document, insertion: PageInsertion? = nil, evenIfIncomplete: Bool = false) async throws {
+        let label = String(localized: "Pages for “\(document.name)”", comment: "One line in a list of what couldn't be imported: pages that were to be added to a project; the placeholder is its name")
+        try await runSerially(for: document, label: label) {
+            defer { files.release() }
+            guard document.existsInStore else { throw CancellationError() }
+            try await self.cancellable(for: document) {
+                guard let url = await files.urls().first else { return }
+                let bundle = try await BundledProject.open(url)
+                try await self.waitWhileStoreIsOffLimits()
+                guard document.existsInStore else { throw CancellationError() }
+                guard AppModelContainer.shared.mainContext.hasRoom(forBytes: bundle.byteCount, largest: bundle.largestPicture) else { throw PageSeparationError.notEnoughSpace }
+
+                let session = self.beginSession(for: document, isNewProject: false, engine: Self.noEngine, placeholderName: nil, expectedPageCount: document.unwrappedPages.count + bundle.pageCount, isBundle: true)
+                defer { self.endSession(session) }
+                let place = self.place(for: insertion, evenIfIncomplete: evenIfIncomplete, session: session)
+                do {
+                    try await self.insertPages(of: bundle, startingAt: place.start, makingChapters: place.takesChapters, session: session)
+                } catch {
+                    let noneIsLeft = self.takeOutInsertedPages(of: session)
+                    throw noneIsLeft && !(error is CancellationError) ? ImportError.notAdded(reason: error.localizedDescription) : error
+                }
+                self.markPagesInserted(session)
+                try self.finish(session)
+                self.reportUnreadablePictures(in: session)
+                // Where the project goes by detected numbers, the new pages have theirs looked for.
+                await PageNumberDetector.refresh(document)
+            }
+        }
+    }
+
+    /// Puts a bundle's pages into the project, numbered from `start`: `insertPendingPages`, whose comment has the reasons, for pages that are finished.
+    private func insertPages(of bundle: BundledProject, startingAt start: Int, makingChapters: Bool, session: ReadingSession) async throws {
+        let document = session.document
+        let context = AppModelContainer.shared.mainContext
+        let activity = session.activity
+        activity.totalCount = bundle.pageCount
+        let movesPages = !activity.isNewProject && document.unwrappedPages.contains { $0.pageNumber >= start }
+
+        var done = 0
+        while done < bundle.pageCount {
+            let batch = try await bundle.batch(from: done, limit: movesPages ? Self.movingBatchSize : nil, having: Set(session.insertedScans.keys))
+            try await waitWhileStoreIsOffLimits()
+            guard document.existsInStore else { throw CancellationError() }
+            try makeSureItCanBeSaved(document, batch.bytes, batch.largest, context)
+
+            let number = start + done
+            let pageCount = document.totalPages
+            let pageNumbers = movesPages ? PageNumberKeeper(document) : nil
+            Self.movePages(from: number, by: batch.pages.count, in: document)
+            let scans = batch.scans.mapValues { $0.insert(into: document) }
+            session.insertedScans.merge(scans) { known, _ in known }
+            let inserted = batch.pages.enumerated().map { offset, page in
+                page.insert(into: document, as: number + offset, scans: session.insertedScans, keepsChapter: makingChapters)
+            }
+            pageNumbers?.settle(except: inserted)
+            if !activity.isNewProject { Self.updatePageCount(of: document, adding: inserted.count, isArriving: session.isArriving) }
+            let sizes = inserted.map(\.storageBytes)
+            let bytes = sizes.reduce(0, +) + batch.scans.values.reduce(0) { $0 + Int64($1.imageData?.count ?? 0) }
+            Self.count(bytes, in: document)
+
+            do {
+                try save(context)
+            } catch {
+                // As in `insertPendingPages`.
+                document.pages?.removeAll { page in inserted.contains { $0 === page } }
+                for page in inserted { context.delete(page) }
+                for (place, scan) in scans {
+                    session.insertedScans[place] = nil
+                    document.sharedScans?.removeAll { $0 === scan }
+                    context.delete(scan)
+                }
+                Self.movePages(from: number + inserted.count, by: -inserted.count, in: document)
+                document.totalPages = pageCount
+                Self.count(-bytes, in: document)
+                throw error
+            }
+            for (index, page) in inserted.enumerated() {
+                session.insertedBytes[page.persistentModelID] = sizes[index]
+                session.known[page.persistentModelID] = batch.pages[index].cacheEntry?.renumbered(to: page.pageNumber)
+            }
+            session.unreadablePictures += batch.unreadablePictures
+            done += inserted.count
+            activity.completedCount = done
+            activity.structureVersion += 1
+            progress = activity.fraction
+            await Task.yield()
+        }
+    }
+
+    private func reportUnreadablePictures(in session: ReadingSession) {
+        guard session.unreadablePictures > 0 else { return }
+        notices.append(ImportNotice(
+            title: String(localized: "Some Images Couldn’t Be Imported"),
+            message: String(localized: "\(session.unreadablePictures) images of “\(session.document.name)” were left out because MultiScan could not read them. Their pages were imported with their text.", comment: "Alert message; placeholders are a number of images and a project name")
+        ))
+    }
+
+    /// At launch: deals with a bundle that was being imported when the app quit. A project that is short of pages goes, and the user is told to import the file again. In a project that got some of them as an addition they stay, because it can have been worked on since, and the user is told how many there are.
+    private func settleInterruptedBundle(_ entry: ImportJournal.Entry, in document: Document, uuid: UUID) {
+        let pagesPresent = document.unwrappedPages.count
+        if entry.lacksPages(pagesPresent: pagesPresent), let expected = entry.expectedPageCount {
+            notices.append(Self.interruptedImportNotice(projectName: document.name, pagesPresent: entry.isNewProject ? 0 : pagesPresent, pagesExpected: expected))
+            if entry.isNewProject {
+                Task { await self.discard(document) }
+                return
+            }
+        }
+        Self.updatePageCount(of: document, isArriving: isArriving(document, isNewProject: entry.isNewProject))
+        document.refetch()
+        if document.textExportCache == nil {
+            Self.countingTextCache(of: document) { TextExportCacheService.reconcile(document) }
+        }
+        if (try? save(AppModelContainer.shared.mainContext)) != nil { ImportJournal.remove(uuid) }
     }
 
     /// Takes the pages of an addition that couldn't be finished out of the project again. **All of the files or none**: which scans went in could hardly be told in a way that lets someone add just the others (they may be the pages of one PDF), and the same files added again would be in the project twice.
@@ -1355,7 +1678,8 @@ final class ProjectImportPipeline {
         // The pages behind them move back, which writes their rows.
         document.refetchWithPages()
         let inserted = document.sortedPages.filter { session.insertedBytes[$0.persistentModelID] != nil }
-        let leaving = inserted.filter { $0.recognitionState == .pending }
+        // The pages of a bundle came with their text.
+        let leaving = inserted.filter { session.isBundle || $0.recognitionState == .pending }
         if !leaving.isEmpty {
             let ids = Set(leaving.map(\.persistentModelID))
             let numbers = leaving.map(\.pageNumber)
@@ -1369,6 +1693,12 @@ final class ProjectImportPipeline {
             Self.updatePageCount(of: document, adding: -leaving.count, isArriving: session.isArriving)
             Self.count(-ids.reduce(0) { $0 + (session.insertedBytes[$1] ?? 0) }, in: document)
             for page in leaving { document.modelContext?.delete(page) }
+            for scan in session.insertedScans.values where scan.isLive {
+                Self.count(-Int64(scan.imageData?.count ?? 0), in: document)
+                document.sharedScans?.removeAll { $0 === scan }
+                document.modelContext?.delete(scan)
+            }
+            session.insertedScans = [:]
             session.activity.queuedPageIDs.subtract(ids)
             session.activity.structureVersion += 1
         }
@@ -1402,6 +1732,11 @@ final class ProjectImportPipeline {
             // **Not interrupted at all.** Every job writes its journal entry when it *starts*, so an import that is running right now is in the journal too. Treating it as interrupted would queue a second reading of it, use up its resume allowance — or, for a new project whose first pages aren't in yet, delete it (just below).
             // (An addition that is still reading its files has no activity and no entry yet: the one found here is an older import's, and that is picked up after it.)
             if activities[document.persistentModelID] != nil { continue }
+
+            if entry.isBundle == true {
+                settleInterruptedBundle(entry, in: document, uuid: uuid)
+                continue
+            }
 
             // **Interrupted while its pages were still going in.** The scans that hadn't been inserted were only in memory, so the project is short of pages and nothing can bring them back — which the user has to be told. Finishing quietly with what is there is the "300 pages arrive as 298" mistake, at a larger scale.
             var entry = entry
@@ -1490,6 +1825,174 @@ final class ProjectImportPipeline {
     /// How many launches in a row may start on an interrupted import again, without a page of it being read, before it is left to the user.
     static let maximumAutomaticResumes = 2
 
+    // MARK: - Separating scans
+
+    /// What came of separating scans.
+    struct SeparationResult: Equatable {
+        /// How many were to be separated, and how many were.
+        let scanCount: Int
+        var separatedCount = 0
+        /// Why the others weren't, or what else went wrong: one or more whole sentences, already localized. `nil` when nothing did, and when it was stopped.
+        var problem: String?
+    }
+
+    /// Separates scans of `document` and reads the new pages (see the file comment). The project shows them as taken from this very turn on, whenever their turn in the queue comes.
+    ///
+    /// The user has been told that the text of these pages is replaced.
+    /// - Parameter engine: what reads the new pages.
+    /// - Returns: how it went, when it is over. `nil` when it can't begin, because something is importing into the project or waiting to, or because pages of it are being read again.
+    func startSeparating(_ candidates: [SeparationCandidate], in document: Document, engine: EngineChoice? = nil) -> Task<SeparationResult, Never>? {
+        guard document.isLive, !candidates.isEmpty, !hasImportWork(document), !isRunningPageOperation(in: document) else { return nil }
+        let engine = engine ?? EngineChoice(configuration: OCREngineSettings.shared.configuration)
+        let documentID = document.persistentModelID
+        let activity = ImportActivity(
+            documentID: documentID,
+            work: .separating,
+            isNewProject: false,
+            phase: jobCount > 0 ? .waiting : .separating,
+            queuedPageIDs: Set(candidates.map(\.pageID)),
+            totalCount: candidates.count * 2,
+            engineName: engine.resolved?.engineDisplayName
+        )
+        activity.scanCount = candidates.count
+        // Which numbers the new pages have is only known when they have been read, as at an import.
+        if document.usesDetectedPageNumbers { activity.seenPageNumbers = [:] }
+        activities[documentID] = activity
+
+        let job = schedule(for: document) { try await self.separate(candidates, in: document, engine: engine, activity: activity) }
+        separations[documentID] = { job.cancel() }
+        return Task {
+            defer {
+                // Not those of another that has begun since: the project was let go of when this one was stopped.
+                if activities[documentID] === activity || activities[documentID] == nil { separations[documentID] = nil }
+                if activities[documentID] === activity { activities[documentID] = nil }
+            }
+            do {
+                return try await job.value
+            } catch {
+                // Stopped before its turn, or the project is gone.
+                return SeparationResult(scanCount: candidates.count, problem: error is CancellationError ? nil : error.localizedDescription)
+            }
+        }
+    }
+
+    /// Ends the separation of a project's scans: after the scans that are being cut, or in the middle of the page that is being read. What has been separated stays separated.
+    func stopSeparating(in document: Document) {
+        separations.removeValue(forKey: document.persistentModelID)?()
+    }
+
+    /// Tells the user on Home about scans that weren't separated, when nobody is there to be told in the project.
+    func report(_ result: SeparationResult, projectName: String) {
+        guard let problem = result.problem else { return }
+        notices.append(ImportNotice(title: String(localized: "Some Scans Weren’t Separated"), message: "“\(projectName)”\n\n\(problem)"))
+    }
+
+    private func separate(_ candidates: [SeparationCandidate], in document: Document, engine: EngineChoice, activity: ImportActivity) async throws -> SeparationResult {
+        // The project may have been deleted while this waited.
+        guard document.existsInStore, activities[activity.documentID] === activity else { throw CancellationError() }
+        // What a launch goes by after this was interrupted. There is nothing left to separate then, and the pictures stay as they are.
+        var settings = ImportJournal.Entry(configuration: engine.resolved ?? OCREngineSettings.shared.configuration, smartSeparate: false, optimize: false, isNewProject: false, placeholderName: nil)
+        settings.pagesInserted = true
+        let earlier = AppModelContainer.isHostingTestsOrCanvas ? nil : document.uuid.flatMap { ImportJournal.load()[$0] }
+        let session = beginSession(for: document, isNewProject: false, engine: engine, placeholderName: nil, settings: settings, activity: activity)
+        session.replacedEntry = earlier
+        defer { endSession(session) }
+
+        var result = SeparationResult(scanCount: candidates.count)
+        do {
+            try await cancellable(for: document) {
+                try await self.separateScans(candidates, session: session)
+                if !session.pages.isEmpty { try await self.read(session) }
+            }
+            if session.pages.isEmpty { closeJournalEntry(of: session) } else { try finish(session) }
+        } catch is CancellationError {
+            guard document.existsInStore else { throw CancellationError() }
+            // Stopped. The pages that weren't read wait for someone to read them, and not for the next launch. For the others it is over like any reading of pages.
+            session.numberSearch?.cancel()
+            Self.countingTextCache(of: document) { TextExportCacheService.reconcile(document, known: session.known) }
+            closeJournalEntry(of: session)
+            document.modelContext?.saveOrReport()
+            await PageNumberDetector.refresh(document)
+        } catch {
+            session.separationProblem = error.localizedDescription
+        }
+        result.separatedCount = activity.separatedPageIDs.count
+        result.problem = session.separationProblem
+        return result
+    }
+
+    /// Makes two pages of each scan, a few scans at a time: each save writes their pictures and the row of every page behind them, on the main actor (`insertPendingPages` has the figures). They are `session.pages` afterwards, waiting to be read.
+    private func separateScans(_ candidates: [SeparationCandidate], session: ReadingSession) async throws {
+        let (document, activity) = (session.document, session.activity)
+        activity.phase = .separating
+        var prepared: [PreparedSeparation] = []
+        let candidates = candidates.sorted { $0.pageNumber < $1.pageNumber }
+        for (index, candidate) in candidates.enumerated() {
+            try Task.checkCancellation()
+            activity.currentPageID = candidate.pageID
+            activity.currentPlace = index + 1
+            do {
+                if let scan = try await PageSeparationService.prepare(candidate, in: document) {
+                    prepared.append(scan)
+                } else {
+                    letGo(of: [candidate.pageID], activity: activity)
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                session.separationProblem = error.localizedDescription
+                letGo(of: [candidate.pageID], activity: activity)
+            }
+            try Task.checkCancellation()
+            try await waitWhileStoreIsOffLimits()
+            guard document.existsInStore else { throw CancellationError() }
+
+            let bytes = prepared.flatMap(\.pictureSizes).reduce(0, +)
+            guard index == candidates.count - 1 || prepared.count >= Self.insertionBatchSize || bytes >= Self.insertionBatchBytes else { continue }
+            do {
+                try separate(prepared, session: session)
+            } catch {
+                // The store takes no more. What has been separated is read all the same.
+                session.separationProblem = error.localizedDescription
+                letGo(of: prepared.map(\.pageID) + candidates[(index + 1)...].map(\.pageID), activity: activity)
+                break
+            }
+            prepared = []
+            await Task.yield()
+        }
+        activity.currentPageID = nil
+        activity.currentPlace = 0
+    }
+
+    /// These scans aren't separated after all: they can be edited again, and there are two pages fewer to read for each.
+    private func letGo(of scans: [PersistentIdentifier], activity: ImportActivity) {
+        activity.queuedPageIDs.subtract(scans)
+        activity.totalCount -= scans.count * 2
+    }
+
+    /// - Throws: when the store wouldn't take it. Nothing has changed then.
+    private func separate(_ scans: [PreparedSeparation], session: ReadingSession) throws {
+        guard !scans.isEmpty, let context = session.document.modelContext else { return }
+        let (document, activity) = (session.document, session.activity)
+        let sizes = scans.flatMap(\.pictureSizes)
+        try makeSureItCanBeSaved(document, sizes.reduce(0, +), sizes.max() ?? 0, context)
+
+        var separated: [PageSeparationService.SeparatedPages] = []
+        Self.countingTextCache(of: document) { separated = PageSeparationService.separate(scans, in: document, context: context) }
+        Self.updatePageCount(of: document, adding: separated.count, isArriving: session.isArriving)
+        Self.count(separated.reduce(0) { $0 + $1.bytesAdded }, in: document)
+        // A save that fails is no reason to leave them unread, as in `apply`.
+        do { try save(context) } catch { session.hasUnsavedPage = true }
+
+        let firstIDs = separated.map(\.first.persistentModelID)
+        letGo(of: scans.map(\.pageID).filter { !firstIDs.contains($0) }, activity: activity)
+        session.pages.append(contentsOf: separated.flatMap { [$0.first, $0.second] })
+        // After the save: until then a new page's identifier is a temporary one.
+        activity.queuedPageIDs.formUnion(separated.map(\.second.persistentModelID))
+        activity.separatedPageIDs += firstIDs
+        activity.structureVersion += 1
+    }
+
     // MARK: - Reading sessions
 
     /// A page that comes next, with what is needed to begin on it (`pagesToReadAhead`).
@@ -1499,6 +2002,7 @@ final class ProjectImportPipeline {
         let uuid: UUID?
         let fileName: String
         let splitPosition: Int
+        let rotation: Int
         let smartSeparate: Bool
     }
 
@@ -1534,10 +2038,19 @@ final class ProjectImportPipeline {
         var fallbacks: [RecognitionProblem] = []
         /// The pages this job has put into the project, with the bytes each brought along.
         var insertedBytes: [PersistentIdentifier: Int64] = [:]
+        /// The pages come from a project bundle, with their text.
+        var isBundle = false
+        /// What the project is to say afterwards about when it was last changed; `nil` is now.
+        var lastModified: Date?
+        /// The scans this job has put into the project for several pages to share, by their place in the bundle.
+        var insertedScans: [Int: SharedScan] = [:]
+        var unreadablePictures = 0
         /// The journal entry of an earlier import into the project, which this job's own took the place of (`closeJournalEntry`).
         var replacedEntry: ImportJournal.Entry?
         /// Two-page scans that stayed one page because the store wouldn't take another.
         var unseparatedScans = 0
+        /// Why scans of a finished project weren't separated, the last reason there was (`separateScans`).
+        var separationProblem: String?
         /// A separated scan's second page went in without being saved, so its identifier is still a temporary one (`markDone`).
         var hasUnsavedPage = false
         /// The pages that are looked at ahead of their turn, in order (`readAhead`).
@@ -1567,10 +2080,13 @@ final class ProjectImportPipeline {
         engine: EngineChoice,
         placeholderName: String?,
         settings: ImportJournal.Entry? = nil,
-        expectedPageCount: Int? = nil
+        expectedPageCount: Int? = nil,
+        isBundle: Bool = false,
+        activity: ImportActivity? = nil
     ) -> ReadingSession {
         let documentID = document.persistentModelID
-        let activity = ImportActivity(documentID: documentID, isNewProject: isNewProject)
+        // One that was published when the job was asked for, or a new one.
+        let activity = activity ?? ImportActivity(documentID: documentID, isNewProject: isNewProject)
         // Known from the start unless the user is still being asked; until then the status says Apple Vision, which is what is reading the layout meanwhile.
         if let resolved = engine.resolved {
             activity.engineName = resolved.engineDisplayName
@@ -1587,7 +2103,12 @@ final class ProjectImportPipeline {
             optimize: settings?.optimize ?? optimizesImages(),
             isArriving: isArriving(document, isNewProject: isNewProject)
         )
-        if wantsPageNumbers(session) { activity.seenPageNumbers = [:] }
+        session.isBundle = isBundle
+        if isBundle {
+            activity.engineName = nil
+        } else if wantsPageNumbers(session) {
+            activity.seenPageNumbers = [:]
+        }
         if let uuid = document.uuid, !AppModelContainer.isHostingTestsOrCanvas {
             var entry = ImportJournal.Entry(
                 configuration: engine.resolved ?? engineSettings.configuration,
@@ -1596,6 +2117,7 @@ final class ProjectImportPipeline {
                 isNewProject: isNewProject,
                 placeholderName: placeholderName
             )
+            entry.isBundle = isBundle ? true : nil
             entry.resumeCount = settings?.resumeCount
             entry.expectedPageCount = expectedPageCount ?? settings?.expectedPageCount
             // A resumed import has no pages left to insert (and has said so if it lost any).
@@ -1844,7 +2366,7 @@ final class ProjectImportPipeline {
                   next.visionLayoutData == nil, next.uuid.map(session.suspects.contains) != true else { return nil }
             // Read now, with the page just looked up. It can be gone a moment later (ModelLiveness.swift).
             return NextPage(
-                page: next, id: id, uuid: next.uuid, fileName: next.originalFileName ?? next.title, splitPosition: next.splitPosition,
+                page: next, id: id, uuid: next.uuid, fileName: next.originalFileName ?? next.title, splitPosition: next.splitPosition, rotation: next.rotation,
                 smartSeparate: session.smartSeparate && PageSeparationService.canSeparate(next)
             )
         }
@@ -1855,17 +2377,24 @@ final class ProjectImportPipeline {
         for next in pages {
             session.ahead.append(LayoutAhead(of: next, work: Task {
                 guard let source = await next.page.loadImageSource(), !Task.isCancelled,
-                      let pass = try? await OCRService.readLayout(of: source.data, fileName: next.fileName, smartSeparate: next.smartSeparate) else { return nil }
+                      let pass = try? await Self.lookAt(source, fileName: next.fileName, splitPosition: next.splitPosition, rotation: next.rotation, smartSeparate: next.smartSeparate) else { return nil }
                 return (source, pass)
             }))
         }
+    }
+
+    /// Stage 1 for the picture of one page. A half that hasn't been read is only its part of the scan, the way up it is displayed; it was separated in a finished project, where a scan that lies on its side has long been turned.
+    private static func lookAt(_ source: PageImageSource, fileName: String, splitPosition: Int, rotation: Int, smartSeparate: Bool) async throws -> OCRService.LayoutPass {
+        guard splitPosition != 0 else { return try await OCRService.readLayout(of: source.data, fileName: fileName, smartSeparate: smartSeparate) }
+        return try await OCRService.readLayout(ofHalf: source, rotation: rotation, fileName: fileName)
     }
 
     /// What was found out about `page` ahead of its turn, if it still holds. Waits for it when it isn't done.
     private func takeAhead(_ page: Page, smartSeparate: Bool, session: ReadingSession) async -> (source: PageImageSource, pass: OCRService.LayoutPass)? {
         guard let index = session.ahead.firstIndex(where: { $0.of.id == page.persistentModelID }) else { return nil }
         let ahead = session.ahead.remove(at: index)
-        guard ahead.of.splitPosition == page.splitPosition, ahead.of.smartSeparate == smartSeparate else {
+        // A half is read the way up it is displayed (`lookAt`).
+        guard ahead.of.splitPosition == page.splitPosition, ahead.of.smartSeparate == smartSeparate, page.splitPosition == 0 || ahead.of.rotation == page.rotation else {
             ahead.work.cancel()
             return nil
         }
@@ -1949,7 +2478,7 @@ final class ProjectImportPipeline {
         // Resumed imports: the layout was stored before the interruption.
         if page.visionLayoutData != nil, page.visionTranscript != nil { return [page] }
 
-        let splitPosition = page.splitPosition
+        let (splitPosition, rotation) = (page.splitPosition, page.rotation)
         let smartSeparate = session.smartSeparate && PageSeparationService.canSeparate(page)
         // Named in the journal before any of them is decoded: this page, and those beside it.
         let beside = pagesToReadAhead(of: page, among: next, session: session)
@@ -1969,7 +2498,7 @@ final class ProjectImportPipeline {
         let departures = presence.departures()
         do {
             var pass = if let found { found.pass } else {
-                try await OCRService.readLayout(of: source.data, fileName: page.originalFileName ?? page.title, smartSeparate: smartSeparate)
+                try await Self.lookAt(source, fileName: page.originalFileName ?? page.title, splitPosition: splitPosition, rotation: rotation, smartSeparate: smartSeparate)
             }
             try await waitWhileStoreIsOffLimits()
             // Still the page that was sent off: alive, unread, and showing the same part of its scan (a page separated or rejoined meanwhile is a different picture from the one this layout describes).
@@ -1978,6 +2507,8 @@ final class ProjectImportPipeline {
                 return []
             }
             noteReading(nil, session: session)
+            // A half that was turned meanwhile was looked at the wrong way up.
+            if splitPosition != 0, page.rotation != rotation { return try await readLayout(of: page, session: session) }
             // Two pages: the scan is written again under a record of its own, and a page is inserted. When the store won't take that, nothing is wrong with the scan: it stays one page, and is read like any other.
             if pass.regions.count == 2, let unseparated = pass.unseparated {
                 do {
@@ -2104,7 +2635,7 @@ final class ProjectImportPipeline {
         while configuration.kind == .modelServer, await !isResponding(configuration) {
             try Task.checkCancellation()
             ModelTranscriber.logger.info("Model server at \(ModelServerCredentialStore.displayAddress(of: configuration.serverBaseURL), privacy: .public) isn't responding; asking for another model")
-            configuration = await askForReplacement(of: configuration)
+            configuration = try await askForReplacement(of: configuration)
             // The project may have been deleted while the question was up.
             try Task.checkCancellation()
             guard session.document.existsInStore else { throw CancellationError() }
@@ -2274,7 +2805,7 @@ final class ProjectImportPipeline {
 
         Self.countingTextCache(of: document) { TextExportCacheService.reconcile(document, known: session.known) }
         Self.updatePageCount(of: document, isArriving: session.isArriving)
-        document.lastModified = Date()
+        document.lastModified = session.lastModified ?? Date()
         do {
             try save(AppModelContainer.shared.mainContext)
         } catch {

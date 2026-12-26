@@ -144,7 +144,7 @@ final class ImportBackgroundTime: NSObject {
 
     private func update() {
         let work = NewProjectProgress.Work.done
-        progress.update(finishedJobs: finishedJobs, jobs: jobs, reading: ProjectImportPipeline.shared.activities.isEmpty ? 0 : work.pagesRead, somethingGotDone: work != lastWork)
+        progress.update(finishedJobs: finishedJobs, jobs: jobs, reading: ProjectImportPipeline.shared.runningActivity == nil ? 0 : work.pagesRead, somethingGotDone: work != lastWork)
         lastWork = work
         showProgress()
 
@@ -165,7 +165,7 @@ final class ImportBackgroundTime: NSObject {
             return
         }
         requested = identifier
-        let title = String(localized: "Importing Pages", comment: "Title of the Live Activity iOS shows while an import goes on in the background")
+        let title = String(localized: "Processing Pages", comment: "Title of the Live Activity iOS shows while an import, or the separation of scans, goes on in the background")
         let subtitle = self.subtitle
         Task {
             do {
@@ -214,9 +214,8 @@ final class ImportBackgroundTime: NSObject {
         if task.subtitle != subtitle { task.updateTitle(task.title, subtitle: subtitle) }
     }
 
-    /// Jobs run one at a time, so there is one activity at most.
     private var subtitle: String {
-        guard let activity = ProjectImportPipeline.shared.activities.values.first, activity.phase == .reading else {
+        guard let activity = ProjectImportPipeline.shared.runningActivity, activity.phase == .reading else {
             return String(localized: "Preparing…", comment: "Import status before the first page is being read")
         }
         return String(localized: "Pages read: \(activity.completedCount) of \(activity.totalCount)", comment: "Subtitle of the Live Activity iOS shows while an import goes on in the background")

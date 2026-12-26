@@ -34,12 +34,21 @@ private struct IncompleteProjectQuestionAlert: ViewModifier {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            if navigationState.isSyncing {
-                Text("Pages of this project are still missing from this device. If you change its pages before iCloud has delivered them all, the order of the pages will be mixed up on all your devices.", comment: "Alert before pages are moved, deleted, separated, joined or added in a project that is still downloading from iCloud")
-            } else {
-                // Nothing is on its way.
-                Text(ProjectCombiner.Obstacle.incomplete.message)
-            }
+            IncompleteProjectMessage(isSyncing: navigationState.isSyncing)
+        }
+    }
+}
+
+/// What the question says. Project Options asks it, too, and has no `NavigationState`.
+struct IncompleteProjectMessage: View {
+    let isSyncing: Bool
+
+    var body: some View {
+        if isSyncing {
+            Text("Pages of this project are still missing from this device. If you change its pages before iCloud has delivered them all, the order of the pages will be mixed up on all your devices.", comment: "Alert before pages are moved, deleted, separated, joined or added in a project that is still downloading from iCloud")
+        } else {
+            // Nothing is on its way.
+            Text(ProjectCombiner.Obstacle.incomplete.message)
         }
     }
 }

@@ -22,10 +22,12 @@ nonisolated enum DefaultsKey {
     /// The Line Guide is on (View ▸ Line Guide, the review toolbar's Line Guide tool). Default off.
     static let showLineGuide = "showLineGuide"
     static let viewerBackground = "viewerBackground"
+    /// The Project Options pane that was on screen last, where the Mac's next window begins (`ProjectOptionsPane`'s raw value).
+    static let projectOptionsPane = "projectOptionsSelectedPane"
     static let viewerShowsHDR = "viewerShowsHDR"
     /// Suggest a project title with the on-device model after a new import (Foundation Models). Default on; silently inert where Apple Intelligence is unavailable.
     static let autoTitleProjects = "autoTitleProjects"
-    /// Call the pages of a new project by the numbers printed on them (Settings ▸ Import & Storage ▸ Detect page numbers, `PageNumberDetector`). Default on; projects are switched one by one in their Page Numbering sheet.
+    /// Call the pages of a new project by the numbers printed on them (Settings ▸ Import & Storage ▸ Detect page numbers, `PageNumberDetector`). Default on; projects are switched one by one in Project Options ▸ Page Numbering.
     static let detectPageNumbers = "detectPageNumbers"
     /// Offer names from the on-device model while a chapter's title is typed in the page list (Settings ▸ Editor ▸ Suggest chapter titles). Default on; silently inert where Apple Intelligence is unavailable.
     static let suggestChapterTitles = "suggestChapterTitles"

@@ -41,9 +41,9 @@ enum ProjectCombiner {
 
         var message: LocalizedStringResource {
             switch self {
-            case .importing: "A project that is still importing can’t be combined. Try again when the import has finished."
-            case .downloading: "A project that is still downloading from iCloud can’t be combined. Try again when all of its pages have arrived."
-            case .incomplete: "Some pages of this project are still in iCloud. Turn on iCloud sync in Settings and let them download, then try again."
+            case .importing: "A project that is still importing can’t be combined. Please try again when finished."
+            case .downloading: "A project that is still downloading from iCloud can’t be combined. Please try again when all of its pages have been downloaded."
+            case .incomplete: "Some pages of this project are still in iCloud. Please turn on iCloud sync in Settings, then try again."
             }
         }
     }

@@ -230,42 +230,6 @@ struct HardeningTests {
         #expect(none.message != partial.message)
     }
 
-    // MARK: The export cache when a scan is separated
-
-    /// What `PageSeparationService.separate` does to the page list: the first page keeps its number, a new page goes in right after it, later pages move up.
-    private func separateFirstPage(of document: Document) -> (first: Page, second: Page) {
-        let pages = Fixtures.sortedPages(of: document)
-        for page in pages where page.pageNumber > 1 { page.pageNumber += 1 }
-        let second = Page(pageNumber: 2, text: "A2", imageData: nil)
-        second.document = document
-        document.pages?.append(second)
-        document.totalPages += 1
-        pages[0].attributedText = NSAttributedString(string: "A1", attributes: [.font: PageTextStyle.storageFont])
-        return (pages[0], second)
-    }
-
-    @Test func separatingUpdatesTheCacheInOneStep() throws {
-        let document = Fixtures.makeProject(texts: ["A", "B", "C"], in: container.mainContext)
-        let halves = separateFirstPage(of: document)
-        TextExportCacheService.recordSeparation(of: halves.first, into: halves.second, in: document)
-
-        let cache = try #require(TextExportCacheService.loadFreshCache(from: document))
-        #expect(cache.pages.map(\.pageNumber) == [1, 2, 3, 4])
-        #expect(cache.pages.map(\.plainText) == ["A1", "A2", "B", "C"])
-    }
-
-    @Test func separatingAProjectWithoutACacheDoesNotAddThePageTwice() throws {
-        let document = Fixtures.makeProject(texts: ["A", "B", "C"], in: container.mainContext)
-        // A project from before the cache existed (or one whose cache is an older version).
-        document.textExportCache = nil
-        let halves = separateFirstPage(of: document)
-        TextExportCacheService.recordSeparation(of: halves.first, into: halves.second, in: document)
-
-        // Rebuilt from the pages as they are. Done as "replace the first entry, then insert the second", the rebuild was shifted again and the second page added once more: five entries, a cache that never matched the pages afterwards.
-        let cache = try #require(TextExportCacheService.loadFreshCache(from: document))
-        #expect(cache.pages.map(\.plainText) == ["A1", "A2", "B", "C"])
-    }
-
     // MARK: Windows and requests
 
     @Test func oneWindowTakesAnOpenRequest() {

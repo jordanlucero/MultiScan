@@ -252,9 +252,9 @@ struct SlideGridView: View {
                 }
 
                 // Back to the Import Status view, for as long as there is an import to look at.
-                if activity != nil {
+                if let activity {
                     ToolbarItem(placement: .bottomBar) {
-                        ImportStatusButton {
+                        ImportStatusButton(work: activity.work) {
                             navigationState.showImportStatus()
                             dismiss()
                         }
@@ -284,7 +284,7 @@ struct SlideGridView: View {
             }
             .fileImporter(
                 isPresented: $showFileImporter,
-                allowedContentTypes: [.image, .pdf, .folder],
+                allowedContentTypes: ProjectImportPipeline.fileTypes,
                 allowsMultipleSelection: true
             ) { result in
                 switch result {

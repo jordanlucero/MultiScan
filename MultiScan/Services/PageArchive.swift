@@ -74,6 +74,7 @@ nonisolated struct SharedScanArchive: Sendable {
     let uuid: UUID
     var createdAt: Date
     var originalFileName: String?
+    var cutLine: ScanCutLine?
     var imageData: Data?
 }
 
@@ -210,6 +211,8 @@ nonisolated struct PageStructureRecord: Sendable {
         let pagesThere = Set(document.unwrappedPages.compactMap(\.uuid))
         let scansThere = Set(document.unwrappedSharedScans.compactMap(\.uuid))
         var pieces = scans.filter { !scansThere.contains($0.uuid) }.map(\.imageData)
+        // The page that stayed gets the picture of its half back.
+        pieces += pages.filter { pagesThere.contains($0.uuid) && $0.splitPosition != 0 }.map(\.imageData)
         for page in pages where !pagesThere.contains(page.uuid) {
             pieces += [page.imageData, page.thumbnailData, page.richTextData, page.visionLayoutData, page.boundingBoxesData]
             pieces += page.captures.flatMap { [$0.imageData, $0.thumbnailData] }
@@ -234,6 +237,7 @@ enum PageArchiveService {
                 uuid: scan.uuid ?? UUID(),
                 createdAt: scan.createdAt,
                 originalFileName: scan.originalFileName,
+                cutLine: scan.cutLine,
                 imageData: imageData(of: scan).map(ImportScratch.spilled)
             ))
         }
@@ -310,6 +314,7 @@ enum PageArchiveService {
             let scan = SharedScan(imageData: bytes, originalFileName: archive.originalFileName, document: document)
             scan.uuid = archive.uuid
             scan.createdAt = archive.createdAt
+            scan.cutLine = archive.cutLine
             context.insert(scan)
             document.sharedScans?.append(scan)
             scansByUUID[archive.uuid] = scan
@@ -344,7 +349,7 @@ enum PageArchiveService {
             }
         }
         let newNumbers = places.assignNumbers()
-        place(newerCaptures, among: record.pages, pages: pagesByUUID)
+        place(newerCaptures, among: record.pages, of: record.scans, pages: pagesByUUID)
         TextExportCacheService.replaceEntries(for: touched, renumbering: newNumbers, in: document)
 
         // What the operation handed to the pages around it goes back, where it still is as the operation left it.
@@ -483,14 +488,17 @@ enum PageArchiveService {
     }
 
     /// Puts each newer illustration on the page it lies on now that the pages are as they were, and has the texts refer to what their pages have.
-    private static func place(_ captures: [NewerCapture], among archives: [PageArchive], pages: [UUID: Page]) {
+    private static func place(_ captures: [NewerCapture], among archives: [PageArchive], of scans: [SharedScanArchive], pages: [UUID: Page]) {
         var changed = Set<UUID>()
         for newer in captures {
             guard let holder = archives.first(where: { $0.uuid == newer.holder }), let current = newer.capture.page else { continue }
             // The halves of the scan it was captured from.
             let halves = holder.sharedScanID == nil ? [holder] : archives.filter { $0.sharedScanID == holder.sharedScanID }
             let regions = halves.map { $0.imageCrop ?? NormalizedGeometry.unit }
-            let index = PageSeparationService.nearestRegion(to: CGPoint(x: newer.onScan.midX, y: newer.onScan.midY), among: regions)
+            let index = PageSeparationService.half(
+                at: CGPoint(x: newer.onScan.midX, y: newer.onScan.midY), among: regions,
+                cut: scans.first { $0.uuid == holder.sharedScanID }?.cutLine
+            )
             guard let page = pages[halves[index].uuid] else { continue }
             let onPage = NormalizedGeometry.relative(newer.onScan, to: regions[index])
             newer.capture.normalizedRect = NormalizedGeometry.clampedToUnit(NormalizedGeometry.rotated(onPage, clockwise: halves[index].rotation))

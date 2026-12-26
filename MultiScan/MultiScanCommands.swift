@@ -39,7 +39,6 @@ struct MultiScanCommands: Commands {
     @FocusedBinding(\.showDeletePageConfirmation) private var showDeletePageConfirmation
     @FocusedBinding(\.showArtworkCapture) private var showArtworkCapture
     @FocusedBinding(\.showDigest) private var showDigest
-    @FocusedBinding(\.showPageNumbering) private var showPageNumbering
     #if DEBUG
     @FocusedBinding(\.showFootnotes) private var showFootnotes
     #endif
@@ -66,6 +65,7 @@ struct MultiScanCommands: Commands {
         fileCommands
         editCommands
         formatCommands
+        scanCommands
         imageCommands
         viewCommands
         // View ▸ Customize Toolbar… (and Show / Hide Toolbar on the Mac) for the review toolbar. It is unavailable where the toolbar in front isn't customizable (Home).
@@ -111,9 +111,9 @@ struct MultiScanCommands: Commands {
                 }
             } label: {
                 if document == nil, let count = home?.selectedCount, count > 1 {
-                    Label("Export Text of \(count) Projects…", systemImage: "square.and.arrow.up")
+                    Label("Export \(count) Projects…", systemImage: "square.and.arrow.up")
                 } else {
-                    Label("Export Project Text…", systemImage: "square.and.arrow.up")
+                    Label("Export Project…", systemImage: "square.and.arrow.up")
                 }
             }
             .keyboardShortcut("C", modifiers: [.command, .option])
@@ -135,18 +135,15 @@ struct MultiScanCommands: Commands {
 
             Divider()
 
-            Button("Page Numbering…", systemImage: "number") {
-                showPageNumbering = true
+            // The project's name and figures, its page numbering, and Smart Separate for all of its scans (ProjectOptionsView.swift). On Home: of the selected project, while it is the only one.
+            Button("Project Options…", systemImage: "document.badge.gearshape") {
+                if let home, document == nil {
+                    home.openOptions?()
+                } else {
+                    pageActions?.perform(.openProjectOptions(nil))
+                }
             }
-            // Nor while the project is importing, like Smart Separate below: the sheet works on the project's pages as they are.
-            .disabled(showPageNumbering == nil || navigationState?.isStructureLocked == true)
-
-            // Looks through the whole project for scans that show two facing pages; nothing changes until the sheet is confirmed.
-            Button("Smart Separate Pages…", systemImage: "rectangle.split.2x1") {
-                pageActions?.perform(.separateProject)
-            }
-            // Not while the project is importing: the import owns the page structure until it finishes.
-            .disabled(pageActions == nil || navigationState?.isStructureLocked == true)
+            .disabled(document == nil ? home?.openOptions == nil : pageActions == nil)
         }
     }
 
@@ -192,22 +189,6 @@ struct MultiScanCommands: Commands {
 
             Divider()
 
-            // Things done *to the page's content* live here rather than under Image, which is display options for the picture only.
-            // Starts capturing artwork on the page (or, while that is what the viewer is doing, stops); right-click on the viewer starts it with a rectangle at the pointer instead.
-            CaptureArtworkButton(page: showArtworkCapture == nil ? nil : currentPage, action: { showArtworkCapture = true }, showsKeyboardShortcut: true)
-
-            // Smart Separate for the page — or, with several pages selected, rejoining the separated ones among them — as its own submenu: separate / rejoin, and look at the original scan. (The project-wide command is File ▸ Smart Separate Pages….)
-            // With no project in front, or with a sheet over it, the items stay in the menus, disabled (placeholder actions, no page).
-            let scanPages = pageActions == nil ? [] : pages
-            let scanActions = pageActions ?? PageActions()
-            Menu("Smart Separate", systemImage: "rectangle.split.2x1") {
-                SmartSeparateMenuItems(pages: scanPages, actions: scanActions)
-            }
-
-            PageRecognitionMenuItems(pages: scanPages, actions: scanActions)
-
-            Divider()
-
             Button(isSeveral ? "Move Pages Up" : "Move Page Up", systemImage: "arrow.up") {
                 navigationState?.movePages(pages, by: -1)
             }
@@ -222,8 +203,7 @@ struct MultiScanCommands: Commands {
 
             Divider()
 
-            // The page list's selection (⌘A is the text editor's). On the Mac pages are also selected with ⌘- and ⇧-click; on iPad, Select All turns Select mode on.
-            // On Home the same two commands are about its projects.
+            // Home's selection of projects (⌘A is the text editor's). A project's pages have no Select All: they are selected with ⌘- and ⇧-click, on iPhone and iPad in Select mode, and what is about the whole project doesn't need a selection.
             if let home, document == nil {
                 Button("Select All Projects") {
                     endTextEditing()
@@ -246,19 +226,13 @@ struct MultiScanCommands: Commands {
                 .keyboardShortcut(deleteShortcut)
                 .disabled(home.selectedCount == 0)
             } else {
-                Button("Select All Pages") {
-                    selectAllPages()
-                }
-                .keyboardShortcut("A", modifiers: [.command, .option])
-                .disabled(document == nil)
-
                 if navigationState?.selection.isEmpty == false {
                     Button("Deselect All Pages") {
                         navigationState?.deselectAllPages()
                     }
-                }
 
-                Divider()
+                    Divider()
+                }
 
                 Button(isSeveral ? "Delete Pages…" : "Delete Page…", systemImage: "trash", role: .destructive) {
                     showDeletePageConfirmation = true
@@ -276,17 +250,6 @@ struct MultiScanCommands: Commands {
         case (true, true): "Mark Pages as Not Reviewed"
         case (false, true): "Mark Pages as Reviewed"
         }
-    }
-
-    /// Selects every page the page list shows. On iOS a selection lives in Select mode, so that is turned on first; the list has to be showing either way.
-    private func selectAllPages() {
-        guard let navigationState else { return }
-        endTextEditing()
-        showThumbnails = true
-        #if os(iOS)
-        navigationState.selection.begin()
-        #endif
-        navigationState.selectAllPages()
     }
 
     /// What was just selected is what ⌘⌫ is about, not the text that had the keyboard until now.
@@ -343,9 +306,29 @@ struct MultiScanCommands: Commands {
         }
     }
 
+    // MARK: - Scan
+
+    /// What is done with the scan a page came from, and changes the page's content or structure: capturing artwork, separating and rejoining, reading the text again. The page menus have the same under the same name (`PageScanMenu`).
+    private var scanCommands: some Commands {
+        CommandMenu("Scan") {
+            // Starts capturing artwork on the page (or, while that is what the viewer is doing, stops); right-click on the viewer starts it with a rectangle at the pointer instead.
+            CaptureArtworkButton(page: showArtworkCapture == nil ? nil : currentPage, action: { showArtworkCapture = true }, showsKeyboardShortcut: true)
+
+            // Smart Separate for the page — or, with several pages selected, rejoining the separated ones among them — as its own submenu: separate / rejoin, and look at the original scan. (For the whole project it is in File ▸ Project Options….)
+            // With no project in front, or with a sheet over it, the items stay in the menus, disabled (placeholder actions, no page).
+            let pages = pageActions == nil ? [] : actionPages
+            let actions = pageActions ?? PageActions()
+            Menu("Separate Pages", systemImage: "rectangle.split.2x1") {
+                SmartSeparateMenuItems(pages: pages, actions: actions)
+            }
+
+            PageRecognitionMenuItems(pages: pages, actions: actions)
+        }
+    }
+
     // MARK: - Image
 
-    /// Display options for the page image only: rotation, the two adjustments, HDR. Anything that changes the page's content or structure (capturing artwork, separating / rejoining a scan, reading the text again) is under Edit.
+    /// Display options for the page image only: rotation, the two adjustments, HDR. Anything that changes the page's content or structure is under Scan.
     private var imageCommands: some Commands {
         CommandMenu("Image") {
             PageRotationButtons(pages: actionPages, navigationState: navigationState, showsKeyboardShortcuts: true)

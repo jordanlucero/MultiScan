@@ -196,14 +196,31 @@ struct ImportSafetyTests {
         let manager = FileManager.default
         let directory = manager.temporaryDirectory.appending(path: "leftovers-\(UUID().uuidString)", directoryHint: .isDirectory)
         defer { try? manager.removeItem(at: directory) }
-        for folder in ["DroppedImports/one", "DroppedImports/two", "intent-import-1", "Something else"] {
+        // Two folders the system could have made: one with a project bundle for the save dialog, one with something else beside it.
+        let (exported, mixed) = (UUID().uuidString, UUID().uuidString)
+        for folder in ["DroppedImports/one", "DroppedImports/two", "intent-import-1", "Something else", exported, mixed, UUID().uuidString] {
             try manager.createDirectory(at: directory.appending(path: folder), withIntermediateDirectories: true)
         }
         try Data([1]).write(to: directory.appending(path: "ImportScratch-1"))
         try Data([1]).write(to: directory.appending(path: "MultiScan Export 1"))
+        try Data([1]).write(to: directory.appending(path: "\(exported)/Ledger.jservicesmultiscan"))
+        try Data([1]).write(to: directory.appending(path: "\(mixed)/Ledger.jservicesmultiscan"))
+        try Data([1]).write(to: directory.appending(path: "\(mixed)/Ledger.txt"))
 
         let found = ImportScratch.leftovers(in: directory)
-        #expect(Set(found.map(\.lastPathComponent)) == ["one", "two", "intent-import-1", "ImportScratch-1"])
+        #expect(Set(found.map(\.lastPathComponent)) == ["one", "two", "intent-import-1", "ImportScratch-1", exported])
+    }
+
+    /// iPhone and iPad: a project file that was handed over, and whose import never ended.
+    @Test func aDeliveredFileIsClearedWhenItIsNoLongerTheLatest() throws {
+        let inbox = FileManager.default.temporaryDirectory.appending(path: "Inbox-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: inbox) }
+        try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+        for name in ["Ledger.jservicesmultiscan", "Notes.txt"] { try Data([1]).write(to: inbox.appending(path: name)) }
+        // The app may just be opening it.
+        #expect(ImportScratch.abandonedDeliveries(in: inbox, before: Date(timeIntervalSinceNow: -86_400)).isEmpty)
+        #expect(ImportScratch.abandonedDeliveries(in: inbox, before: Date(timeIntervalSinceNow: 60)).map(\.lastPathComponent) == ["Ledger.jservicesmultiscan"])
+        #expect(ImportScratch.abandonedDeliveries(in: inbox.appending(path: "missing"), before: .now).isEmpty)
     }
 
     @Test func aFileThatIsCutShortAfterwardsDoesNotReachTheImport() throws {

@@ -4,6 +4,8 @@
 //
 //  What a project shows about an import that is still running in it. All of it reads an `ImportActivity` (see `ImportActivity.swift`); none of it changes anything.
 //
+//  All of it is there for a separation of scans as well (`ImportActivity.Work.separating`), under the name of Smart Separate.
+//
 //  - `ImportStatusView` — fills the viewer while "Import Status" is selected: a spinner, which page is being read, and with what.
 //  - `ImportStatusRow` — the "Import Status" entry pinned above the page list in the thumbnail sidebar. Deliberately *not* a row of the list: the list is a lazy, reorderable, sectioned stack, and this is neither a page nor reorderable.
 //  - `ImportStatusButton` — the same entry as a toolbar button, for the iPhone page grid.
@@ -23,8 +25,17 @@ struct ImportStatusView: View {
 
     /// Which page is being read, or what is happening before any is.
     private var headline: String {
-        if activity.phase == .adding {
+        switch activity.phase {
+        case .adding:
             return String(localized: "Adding pages…")
+        case .waiting:
+            return String(localized: "Waiting for another import to finish…", comment: "Import status: scans are to be separated, and something else is being imported first")
+        case .separating:
+            // Before the first there is no scan to count.
+            guard activity.currentPlace > 0 else { break }
+            return String(localized: "Separating Scan \(PageDisplayLabel.numeral(activity.currentPlace)) of \(PageDisplayLabel.numeral(activity.scanCount))…", comment: "Import status: the scan of two pages that is being cut in two, and how many there are")
+        case .reading:
+            break
         }
         guard activity.currentPageID != nil else {
             return String(localized: "Preparing…", comment: "Import status before the first page is being read")
@@ -47,10 +58,13 @@ struct ImportStatusView: View {
                 .multilineTextAlignment(.center)
                 .contentTransition(.numericText())
 
-            Text("Using \(activity.engineName)", comment: "Import status: the OCR engine or model reading the pages")
-                .font(.body)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
+            // Nothing is read while scans are cut.
+            if let engineName = activity.engineName, activity.phase != .separating, activity.phase != .waiting {
+                Text("Using \(engineName)", comment: "Import status: the OCR engine or model reading the pages")
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
         }
         .padding()
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -65,6 +79,7 @@ struct ImportStatusView: View {
 
 /// "Import Status", pinned above the page list while the project is being imported into.
 struct ImportStatusRow: View {
+    var work = ImportActivity.Work.importing
     let isSelected: Bool
     let action: () -> Void
 
@@ -73,7 +88,7 @@ struct ImportStatusRow: View {
             HStack(spacing: 8) {
                 ProgressView()
                     .controlSize(.small)
-                Text("Import Status")
+                Text(work.statusTitle)
                     .font(.callout.weight(.medium))
                     .lineLimit(1)
                 Spacer(minLength: 0)
@@ -97,6 +112,7 @@ struct ImportStatusRow: View {
 
 /// "Import Status" as a toolbar button — the iPhone page grid's way back to the status view.
 struct ImportStatusButton: View {
+    var work = ImportActivity.Work.importing
     let action: () -> Void
 
     var body: some View {
@@ -104,10 +120,20 @@ struct ImportStatusButton: View {
             HStack(spacing: 6) {
                 ProgressView()
                     .controlSize(.small)
-                Text("Import Status")
+                Text(work.statusTitle)
             }
         }
         .accessibilityHint("Shows which page is being read")
+    }
+}
+
+private extension ImportActivity.Work {
+    /// What the entry is called.
+    var statusTitle: LocalizedStringKey {
+        switch self {
+        case .importing: "Import Status"
+        case .separating: "Smart Separate"
+        }
     }
 }
 

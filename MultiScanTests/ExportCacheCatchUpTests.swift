@@ -115,12 +115,16 @@ struct ExportCacheCatchUpTests {
             #expect(TextExportCacheService.loadCache(from: document)?.pages.contains { $0.pageNumber == 5 && $0.plainText == "three" } == true, "the old text, under the page's new number")
             TextExportCacheService.reconcile(document)
         case "separate":
-            for page in pages[2...] { page.pageNumber += 1 }
-            let half = Page(pageNumber: 3, text: "two b", imageData: nil)
-            context.insert(half)
-            half.document = document
+            let halves = [0, 0.5].map { PreparedSeparation.Half(region: CGRect(x: $0, y: 0, width: 0.5, height: 1), picture: nil, thumbnailData: nil) }
+            let scan = PreparedSeparation(pageID: pages[1].persistentModelID, scanData: Data([1]), halves: halves, cut: nil)
+            let separated = try #require(PageSeparationService.separate([scan], in: document, context: context).first)
             document.totalPages = 7
-            TextExportCacheService.recordSeparation(of: pages[1], into: half, in: document)
+            // Then they are read, and the job writes the cache.
+            for (page, text) in [(separated.first, "two a"), (separated.second, "two b")] {
+                page.attributedText = NSAttributedString(string: text, attributes: [.font: PageTextStyle.storageFont])
+                page.recognitionState = .recognized
+            }
+            TextExportCacheService.reconcile(document)
         case "put back":
             for page in pages[1...] { page.pageNumber += 1 }
             let back = Page(pageNumber: 2, text: "was deleted", imageData: nil)

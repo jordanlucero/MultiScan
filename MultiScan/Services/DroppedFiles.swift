@@ -21,7 +21,7 @@ import os
 
 nonisolated enum DroppedFiles {
     /// What a drop target should accept. `.fileURL` covers any dragged file; the content types cover drags that carry data instead.
-    static let acceptedTypes: [UTType] = [.fileURL, .pdf, .image, .folder]
+    static let acceptedTypes: [UTType] = [.fileURL, .pdf, .image, .multiScanBundle, .folder]
 
     /// The files of one drop.
     struct Loaded: Sendable {
@@ -123,7 +123,7 @@ nonisolated enum DroppedFiles {
 
     /// The provider's type for a PDF, image, or folder, when it has the contents of one to give.
     private static func contentType(of provider: NSItemProvider) -> UTType? {
-        let wanted: [UTType] = [.pdf, .image, .folder]
+        let wanted: [UTType] = [.pdf, .image, .multiScanBundle, .folder]
         return wanted.lazy.compactMap { provider.registeredContentTypes(conformingTo: $0).first }.first
     }
 

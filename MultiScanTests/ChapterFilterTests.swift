@@ -2,7 +2,7 @@
 //  ChapterFilterTests.swift
 //  MultiScanTests
 //
-//  Filtering the page lists by chapter (and the filters being the open project's own): which pages a set of chapters comes to (alone, and with the status filter and the search), what a filter that is out of date does (nothing), what the filter control is told, and — in `NavigationState` — Previous/Next, Select All, and the filter staying on its chapters when their marks move to other pages (a move, a deletion, and the undo of each).
+//  Filtering the page lists by chapter (and the filters being the open project's own): which pages a set of chapters comes to (alone, and with the status filter and the search), what a filter that is out of date does (nothing), what the filter control is told, and — in `NavigationState` — Previous/Next, what a range runs through, and the filter staying on its chapters when their marks move to other pages (a move, a deletion, and the undo of each).
 //
 
 import Foundation
@@ -176,7 +176,7 @@ struct ChapterFilterTests {
         #expect(state.currentPageNumber == 8)
     }
 
-    @Test func selectAllSelectsWhatTheListShows() {
+    @Test func aRangeRunsThroughWhatTheListShows() {
         let (state, _, pages) = makeState()
         state.setChapters([key(pages[2])], shown: true)
         #expect(state.listedPageIDs == pages[2...4].map(\.persistentModelID))

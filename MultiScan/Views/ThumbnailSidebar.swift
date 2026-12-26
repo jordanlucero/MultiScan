@@ -156,8 +156,8 @@ struct ThumbnailSidebar: View {
             }
             // Import Status: pinned above the list for as long as the project is being imported into. Declared last, so it is the outermost inset — above the filter bar where that is at the top too (iOS).
             .safeAreaInset(edge: .top, spacing: 0) {
-                if activity != nil {
-                    ImportStatusRow(isSelected: navigationState.showsImportStatus) {
+                if let activity {
+                    ImportStatusRow(work: activity.work, isSelected: navigationState.showsImportStatus) {
                         navigationState.showImportStatus()
                     }
                     .padding(.horizontal, 12)
@@ -1161,7 +1161,7 @@ extension Page {
         var parts = [isDone
             ? String(localized: "Reviewed", comment: "Accessibility value for reviewed page")
             : String(localized: "Not reviewed", comment: "Accessibility value for unreviewed page")]
-        if hasDraftCaptures { parts.append(String(localized: "Has draft illustrations")) }
+        if hasDraftCaptures { parts.append(String(localized: "Has draft scans")) }
         switch reading {
         case .reading, .queued: parts.append(String(localized: "Being processed"))
         case .waiting: parts.append(String(localized: "Not Recognized Yet"))

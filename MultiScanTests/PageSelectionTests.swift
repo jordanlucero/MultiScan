@@ -170,7 +170,7 @@ struct PageSelectionTests {
         #expect(state.currentPage === pages[4])
 
         state.showImportStatus()
-        state.selectAllPages()
+        state.selectPages(state.listedPageIDs)
         #expect(state.selection.count == 5)
         #expect(state.currentPage === pages[0])
     }
@@ -197,20 +197,20 @@ struct PageSelectionTests {
         #expect(state.actionPages.map(\.plainText) == ["C"])
     }
 
-    @Test func selectAllTakesWhatTheListShows() {
+    @Test func aListWithoutAPageDoesNotSelectIt() {
         let (state, _, pages) = makeState(["A", "B", "C", "D"])
         pages[1].isDone = true
         pages[2].sectionTitle = "Folded"
         state.setChapter(pages[2].persistentModelID, collapsed: true)
 
         // Not the pages of a folded chapter…
-        state.selectAllPages()
+        state.selectPages(state.listedPageIDs)
         #expect(state.selectedPages.map(\.plainText) == ["A", "B"])
 
         // …and not the pages a filter hides.
         state.setChapter(pages[2].persistentModelID, collapsed: false)
         state.activeStatusFilter = .notDone
-        state.selectAllPages()
+        state.selectPages(state.listedPageIDs)
         #expect(state.selectedPages.map(\.plainText) == ["A", "C", "D"])
 
         // A selected page the list stops showing stops being selected.

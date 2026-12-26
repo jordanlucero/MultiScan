@@ -314,7 +314,7 @@ final class NavigationState {
         }
     }
 
-    /// The pages the page list shows, top to bottom: those matching the filter and the search, without the pages of folded chapters. What Select All selects and what a ⇧-click's range runs through — never a page that can't be seen.
+    /// The pages the page list shows, top to bottom: those matching the filter and the search, without the pages of folded chapters. What a ⇧-click's range runs through — never a page that can't be seen.
     var listedPageIDs: [PersistentIdentifier] {
         selectedDocument.map { listedPageIDs(in: listedSections(of: $0)) } ?? []
     }
@@ -325,11 +325,6 @@ final class NavigationState {
             .filter { !$0.isFolded(in: collapsedChapters) }
             .flatMap(\.pages)
             .map(\.persistentModelID)
-    }
-
-    /// Selects every page the list shows (`listedPageIDs`).
-    func selectAllPages() {
-        selectPages(listedPageIDs)
     }
 
     /// Makes `ids` the selection.
@@ -1794,7 +1789,7 @@ struct IncompleteProjectQuestion {
 nonisolated enum PageFlag: Sendable {
     /// The review mark.
     case reviewed
-    /// The two display adjustments of the Adjust menu.
+    /// The two display adjustments of the Image menu.
     case increaseContrast
     case increaseBlackPoint
 

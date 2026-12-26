@@ -4,12 +4,69 @@
     "Open ${target} in ${applicationName}" : {
       "extractionState" : "extracted_with_value",
       "localizations" : {
+        "ar" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "فتح ${target} في ${applicationName}",
+              "افتح ${target} في ${applicationName}",
+              "فتح مشروع في ${applicationName}"
+            ]
+          }
+        },
+        "ars" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "افتح ${target} في ${applicationName}",
+              "افتح مشروع في ${applicationName}"
+            ]
+          }
+        },
+        "cs" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Otevřít ${target} v aplikaci ${applicationName}",
+              "Otevřít projekt v aplikaci ${applicationName}"
+            ]
+          }
+        },
+        "da" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Åbn ${target} i ${applicationName}",
+              "Åbn et projekt i ${applicationName}"
+            ]
+          }
+        },
+        "de" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "${target} in ${applicationName} öffnen",
+              "Öffne ${target} in ${applicationName}",
+              "Öffne ein Projekt in ${applicationName}"
+            ]
+          }
+        },
         "en" : {
           "stringSet" : {
             "state" : "new",
             "values" : [
               "Open ${target} in ${applicationName}",
               "Open a project in ${applicationName}"
+            ]
+          }
+        },
+        "es" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Abrir ${target} en ${applicationName}",
+              "Abre ${target} en ${applicationName}",
+              "Abre un proyecto en ${applicationName}"
             ]
           }
         },
@@ -20,15 +77,428 @@
               "Abrir ${target} en ${applicationName}"
             ]
           }
+        },
+        "fi" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Avaa ${target} ${applicationName}-apissa",
+              "Avaa projekti ${applicationName}-apissa"
+            ]
+          }
+        },
+        "fr" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Ouvrir ${target} dans ${applicationName}",
+              "Ouvre ${target} dans ${applicationName}",
+              "Ouvre un projet dans ${applicationName}"
+            ]
+          }
+        },
+        "hi" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "${applicationName} में ${target} खोलें",
+              "${applicationName} में प्रोजेक्ट खोलें"
+            ]
+          }
+        },
+        "id" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Buka ${target} di ${applicationName}",
+              "Buka proyek di ${applicationName}"
+            ]
+          }
+        },
+        "it" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Apri ${target} in ${applicationName}",
+              "Apri un progetto in ${applicationName}"
+            ]
+          }
+        },
+        "ja" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "${applicationName}で${target}を開く",
+              "${applicationName}のプロジェクトを開く"
+            ]
+          }
+        },
+        "ko" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "${applicationName}에서 ${target} 열기",
+              "${applicationName}에서 프로젝트 열기"
+            ]
+          }
+        },
+        "mr" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "${applicationName} मध्ये ${target} उघडा",
+              "${applicationName} मध्ये प्रोजेक्ट उघडा"
+            ]
+          }
+        },
+        "ms" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Buka ${target} dalam ${applicationName}",
+              "Buka projek dalam ${applicationName}"
+            ]
+          }
+        },
+        "nb" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Åpne ${target} i ${applicationName}",
+              "Åpne et prosjekt i ${applicationName}"
+            ]
+          }
+        },
+        "nl" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Open ${target} in ${applicationName}",
+              "Open een project in ${applicationName}"
+            ]
+          }
+        },
+        "nn" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Opne ${target} i ${applicationName}",
+              "Opne eit prosjekt i ${applicationName}"
+            ]
+          }
+        },
+        "pl" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Otwórz ${target} w ${applicationName}",
+              "Otwórz projekt w ${applicationName}"
+            ]
+          }
+        },
+        "pt-BR" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Abrir ${target} no ${applicationName}",
+              "Abrir um projeto no ${applicationName}"
+            ]
+          }
+        },
+        "ro" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Deschide ${target} în ${applicationName}",
+              "Deschide un proiect în ${applicationName}"
+            ]
+          }
+        },
+        "ru" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Открыть ${target} в ${applicationName}",
+              "Открыть проект в ${applicationName}"
+            ]
+          }
+        },
+        "sv" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Öppna ${target} i ${applicationName}",
+              "Öppna ett projekt i ${applicationName}"
+            ]
+          }
+        },
+        "th" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "เปิด ${target} ใน ${applicationName}",
+              "เปิดโปรเจ็กต์ใน ${applicationName}"
+            ]
+          }
+        },
+        "tr" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "${applicationName} uygulamasında ${target} projesini aç",
+              "${applicationName} uygulamasında bir proje aç"
+            ]
+          }
+        },
+        "uk" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Відкрити ${target} у ${applicationName}",
+              "Відкрити проєкт у ${applicationName}"
+            ]
+          }
+        },
+        "vi" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Mở ${target} trong ${applicationName}",
+              "Mở một dự án trong ${applicationName}"
+            ]
+          }
+        },
+        "yue-Hans" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "喺${applicationName}打开${target}",
+              "喺${applicationName}打开项目"
+            ]
+          }
+        },
+        "yue-Hant" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "喺${applicationName}開啟${target}",
+              "喺${applicationName}打開${target}",
+              "喺${applicationName}開啟計劃項目"
+            ]
+          }
+        },
+        "zh-Hans" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "在${applicationName}中打开${target}",
+              "在${applicationName}中打开项目"
+            ]
+          }
+        },
+        "zh-Hant" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "在${applicationName}中打開${target}",
+              "在${applicationName}中打開計畫案"
+            ]
+          }
         }
       }
     },
     "Open a project in ${applicationName}" : {
       "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "فتح مشروع في ${applicationName}"
+          }
+        },
+        "ars" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "افتح مشروع في ${applicationName}"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Otevřít projekt v aplikaci ${applicationName}"
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Åbn et projekt i ${applicationName}"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Ein Projekt in ${applicationName} öffnen"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Abre un proyecto en ${applicationName}"
+          }
+        },
         "es-419" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Abrir un proyecto en ${applicationName}"
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Avaa projekti ${applicationName}-apissa"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Ouvrir un projet dans ${applicationName}"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "${applicationName} में प्रोजेक्ट खोलें"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Buka proyek di ${applicationName}"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Apri un progetto in ${applicationName}"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "${applicationName}のプロジェクトを開く"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "${applicationName}에서 프로젝트 열기"
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "${applicationName} मध्ये प्रोजेक्ट उघडा"
+          }
+        },
+        "ms" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Buka projek dalam ${applicationName}"
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Åpne et prosjekt i ${applicationName}"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Open een project in ${applicationName}"
+          }
+        },
+        "nn" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Opne eit prosjekt i ${applicationName}"
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Otwórz projekt w ${applicationName}"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Abrir um projeto no ${applicationName}"
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Deschide un proiect în ${applicationName}"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Открыть проект в ${applicationName}"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Öppna ett projekt i ${applicationName}"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "เปิดโปรเจ็กต์ใน ${applicationName}"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "${applicationName} uygulamasında bir proje aç"
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Відкрити проєкт у ${applicationName}"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Mở một dự án trong ${applicationName}"
+          }
+        },
+        "yue-Hans" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "喺${applicationName}打开项目"
+          }
+        },
+        "yue-Hant" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "喺${applicationName}開啟計劃項目"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "在${applicationName}中打开项目"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "在${applicationName}中打開計畫案"
           }
         }
       }
@@ -36,12 +506,69 @@
     "Search ${applicationName}" : {
       "extractionState" : "extracted_with_value",
       "localizations" : {
+        "ar" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "بحث في ${applicationName}",
+              "ابحث في ${applicationName}",
+              "ابحث في مشاريعي على ${applicationName}"
+            ]
+          }
+        },
+        "ars" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "ابحث في ${applicationName}",
+              "ابحث في مشاريعي في ${applicationName}"
+            ]
+          }
+        },
+        "cs" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Hledat v aplikaci ${applicationName}",
+              "Hledat v mých projektech v aplikaci ${applicationName}"
+            ]
+          }
+        },
+        "da" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Søg i ${applicationName}",
+              "Søg i mine ${applicationName}-projekter"
+            ]
+          }
+        },
+        "de" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "${applicationName} durchsuchen",
+              "Durchsuche ${applicationName}",
+              "Meine ${applicationName}-Projekte durchsuchen"
+            ]
+          }
+        },
         "en" : {
           "stringSet" : {
             "state" : "new",
             "values" : [
               "Search ${applicationName}",
               "Search my ${applicationName} projects"
+            ]
+          }
+        },
+        "es" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Buscar en ${applicationName}",
+              "Busca en ${applicationName}",
+              "Busca en mis proyectos de ${applicationName}"
             ]
           }
         },
@@ -52,25 +579,623 @@
               "Buscar en ${applicationName}"
             ]
           }
+        },
+        "fi" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Etsi ${applicationName}-apista",
+              "Etsi ${applicationName}-projekteistani"
+            ]
+          }
+        },
+        "fr" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Rechercher dans ${applicationName}",
+              "Recherche dans ${applicationName}",
+              "Recherche dans mes projets ${applicationName}"
+            ]
+          }
+        },
+        "hi" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "${applicationName} में खोजें",
+              "मेरे ${applicationName} प्रोजेक्ट में खोजें"
+            ]
+          }
+        },
+        "id" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Cari di ${applicationName}",
+              "Cari proyek ${applicationName} saya"
+            ]
+          }
+        },
+        "it" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Cerca in ${applicationName}",
+              "Cerca nei miei progetti di ${applicationName}"
+            ]
+          }
+        },
+        "ja" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "${applicationName}で検索",
+              "${applicationName}のプロジェクトを検索"
+            ]
+          }
+        },
+        "ko" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "${applicationName} 검색",
+              "내 ${applicationName} 프로젝트 검색"
+            ]
+          }
+        },
+        "mr" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "${applicationName} मध्ये शोधा",
+              "माझे ${applicationName} प्रोजेक्ट्स शोधा"
+            ]
+          }
+        },
+        "ms" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Cari dalam ${applicationName}",
+              "Cari projek ${applicationName} saya"
+            ]
+          }
+        },
+        "nb" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Søk i ${applicationName}",
+              "Søk i ${applicationName}-prosjektene mine"
+            ]
+          }
+        },
+        "nl" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Zoek in ${applicationName}",
+              "Zoek in mijn ${applicationName}-projecten"
+            ]
+          }
+        },
+        "nn" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Søk i ${applicationName}",
+              "Søk i ${applicationName}-prosjekta mine"
+            ]
+          }
+        },
+        "pl" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Szukaj w ${applicationName}",
+              "Przeszukaj moje projekty ${applicationName}"
+            ]
+          }
+        },
+        "pt-BR" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Buscar no ${applicationName}",
+              "Buscar nos meus projetos do ${applicationName}"
+            ]
+          }
+        },
+        "ro" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Caută în ${applicationName}",
+              "Caută în proiectele mele din ${applicationName}"
+            ]
+          }
+        },
+        "ru" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Искать в ${applicationName}",
+              "Искать в моих проектах ${applicationName}"
+            ]
+          }
+        },
+        "sv" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Sök i ${applicationName}",
+              "Sök bland mina projekt i ${applicationName}"
+            ]
+          }
+        },
+        "th" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "ค้นหาใน ${applicationName}",
+              "ค้นหาโปรเจ็กต์ของฉันใน ${applicationName}"
+            ]
+          }
+        },
+        "tr" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "${applicationName} uygulamasında ara",
+              "${applicationName} projelerimde ara"
+            ]
+          }
+        },
+        "uk" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Шукати в ${applicationName}",
+              "Шукати мої проєкти в ${applicationName}"
+            ]
+          }
+        },
+        "vi" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Tìm kiếm trong ${applicationName}",
+              "Tìm kiếm trong các dự án ${applicationName} của tôi"
+            ]
+          }
+        },
+        "yue-Hans" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "搜索${applicationName}",
+              "搜索我嘅${applicationName}项目"
+            ]
+          }
+        },
+        "yue-Hant" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "搜尋${applicationName}",
+              "搜尋我嘅${applicationName}計劃項目"
+            ]
+          }
+        },
+        "zh-Hans" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "搜索${applicationName}",
+              "搜索我的${applicationName}项目"
+            ]
+          }
+        },
+        "zh-Hant" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "搜尋${applicationName}",
+              "搜尋我的${applicationName}計畫案"
+            ]
+          }
         }
       }
     },
     "Search my ${applicationName} projects" : {
       "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "البحث في مشاريعي على ${applicationName}"
+          }
+        },
+        "ars" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "ابحث في مشاريعي في ${applicationName}"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Hledat v mých projektech v aplikaci ${applicationName}"
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Søg i mine ${applicationName}-projekter"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Meine ${applicationName}-Projekte durchsuchen"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Busca en mis proyectos de ${applicationName}"
+          }
+        },
         "es-419" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Buscar mis proyectos de ${applicationName}"
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Etsi ${applicationName}-projekteistani"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Rechercher dans mes projets ${applicationName}"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "मेरे ${applicationName} प्रोजेक्ट में खोजें"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Cari proyek ${applicationName} saya"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Cerca nei miei progetti di ${applicationName}"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "${applicationName}のプロジェクトを検索"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "내 ${applicationName} 프로젝트 검색"
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "माझे ${applicationName} प्रोजेक्ट्स शोधा"
+          }
+        },
+        "ms" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Cari projek ${applicationName} saya"
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Søk i ${applicationName}-prosjektene mine"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Zoek in mijn ${applicationName}-projecten"
+          }
+        },
+        "nn" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Søk i ${applicationName}-prosjekta mine"
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Przeszukaj moje projekty ${applicationName}"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Buscar nos meus projetos do ${applicationName}"
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Caută în proiectele mele din ${applicationName}"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Искать в моих проектах ${applicationName}"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Sök bland mina projekt i ${applicationName}"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "ค้นหาโปรเจ็กต์ของฉันใน ${applicationName}"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "${applicationName} projelerimde ara"
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Шукати мої проєкти в ${applicationName}"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Tìm kiếm trong các dự án ${applicationName} của tôi"
+          }
+        },
+        "yue-Hans" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "搜索我嘅${applicationName}项目"
+          }
+        },
+        "yue-Hant" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "搜尋我嘅${applicationName}計劃項目"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "搜索我的${applicationName}项目"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "搜尋我的${applicationName}計畫案"
           }
         }
       }
     },
     "Start a new ${applicationName} project" : {
       "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "بدء مشروع ${applicationName} جديد"
+          }
+        },
+        "ars" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "ابدأ مشروع ${applicationName} جديد"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Založit nový projekt ${applicationName}"
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Start et nyt ${applicationName}-projekt"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Neues ${applicationName}-Projekt starten"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Empieza un proyecto nuevo de ${applicationName}"
+          }
+        },
         "es-419" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Empezar un proyecto nuevo de ${applicationName}"
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Aloita uusi ${applicationName}-projekti"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Commencer un nouveau projet ${applicationName}"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "नया ${applicationName} प्रोजेक्ट शुरू करें"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Mulai proyek ${applicationName} baru"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Inizia un nuovo progetto di ${applicationName}"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "新しい${applicationName}プロジェクトを開始"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "새로운 ${applicationName} 프로젝트 시작"
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "नवीन ${applicationName} प्रोजेक्ट सुरू करा"
+          }
+        },
+        "ms" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Mulakan projek ${applicationName} baharu"
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Start et nytt ${applicationName}-prosjekt"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Start een nieuw ${applicationName}-project"
+          }
+        },
+        "nn" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Start eit nytt ${applicationName}-prosjekt"
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Rozpocznij nowy projekt ${applicationName}"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Iniciar um novo projeto do ${applicationName}"
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Începe un proiect nou ${applicationName}"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Начать новый проект ${applicationName}"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Starta ett nytt projekt i ${applicationName}"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "เริ่มโปรเจ็กต์ใหม่ของ ${applicationName}"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Yeni bir ${applicationName} projesi başlat"
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Почати новий проєкт ${applicationName}"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Bắt đầu một dự án ${applicationName} mới"
+          }
+        },
+        "yue-Hans" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "开始新嘅${applicationName}项目"
+          }
+        },
+        "yue-Hant" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "開始新嘅${applicationName}計劃項目"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "开始新的${applicationName}项目"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "開始新的${applicationName}計畫案"
           }
         }
       }
@@ -78,6 +1203,53 @@
     "Start a new project in ${applicationName}" : {
       "extractionState" : "extracted_with_value",
       "localizations" : {
+        "ar" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "بدء مشروع جديد في ${applicationName}",
+              "ابدأ مشروعًا جديدًا في ${applicationName}",
+              "بدء مشروع ${applicationName} جديد"
+            ]
+          }
+        },
+        "ars" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "ابدأ مشروع جديد في ${applicationName}",
+              "ابدأ مشروع ${applicationName} جديد"
+            ]
+          }
+        },
+        "cs" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Založit nový projekt v aplikaci ${applicationName}",
+              "Založit nový projekt ${applicationName}"
+            ]
+          }
+        },
+        "da" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Start et nyt projekt i ${applicationName}",
+              "Start et nyt ${applicationName}-projekt"
+            ]
+          }
+        },
+        "de" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Neues Projekt in ${applicationName} starten",
+              "Starte ein neues Projekt in ${applicationName}",
+              "Neues ${applicationName}-Projekt starten"
+            ]
+          }
+        },
         "en" : {
           "stringSet" : {
             "state" : "new",
@@ -87,11 +1259,247 @@
             ]
           }
         },
+        "es" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Empezar un proyecto nuevo en ${applicationName}",
+              "Empieza un proyecto nuevo en ${applicationName}",
+              "Empieza un proyecto nuevo de ${applicationName}"
+            ]
+          }
+        },
         "es-419" : {
           "stringSet" : {
             "state" : "machine_translated",
             "values" : [
               "Empezar un proyecto nuevo en ${applicationName}"
+            ]
+          }
+        },
+        "fi" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Aloita uusi projekti ${applicationName}-apissa",
+              "Aloita uusi ${applicationName}-projekti"
+            ]
+          }
+        },
+        "fr" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Commencer un nouveau projet dans ${applicationName}",
+              "Commence un nouveau projet dans ${applicationName}",
+              "Commence un nouveau projet ${applicationName}"
+            ]
+          }
+        },
+        "hi" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "${applicationName} में नया प्रोजेक्ट शुरू करें",
+              "नया ${applicationName} प्रोजेक्ट शुरू करें"
+            ]
+          }
+        },
+        "id" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Mulai proyek baru di ${applicationName}",
+              "Mulai proyek ${applicationName} baru"
+            ]
+          }
+        },
+        "it" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Inizia un nuovo progetto in ${applicationName}",
+              "Inizia un nuovo progetto di ${applicationName}"
+            ]
+          }
+        },
+        "ja" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "${applicationName}で新規プロジェクトを開始",
+              "新しい${applicationName}プロジェクトを開始"
+            ]
+          }
+        },
+        "ko" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "${applicationName}에서 새로운 프로젝트 시작",
+              "새로운 ${applicationName} 프로젝트 시작"
+            ]
+          }
+        },
+        "mr" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "${applicationName} मध्ये नवीन प्रोजेक्ट सुरू करा",
+              "नवीन ${applicationName} प्रोजेक्ट सुरू करा"
+            ]
+          }
+        },
+        "ms" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Mulakan projek baharu dalam ${applicationName}",
+              "Mulakan projek ${applicationName} baharu"
+            ]
+          }
+        },
+        "nb" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Start et nytt prosjekt i ${applicationName}",
+              "Start et nytt ${applicationName}-prosjekt"
+            ]
+          }
+        },
+        "nl" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Start een nieuw project in ${applicationName}",
+              "Start een nieuw ${applicationName}-project"
+            ]
+          }
+        },
+        "nn" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Start eit nytt prosjekt i ${applicationName}",
+              "Start eit nytt ${applicationName}-prosjekt"
+            ]
+          }
+        },
+        "pl" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Rozpocznij nowy projekt w ${applicationName}",
+              "Rozpocznij nowy projekt ${applicationName}"
+            ]
+          }
+        },
+        "pt-BR" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Iniciar um novo projeto no ${applicationName}",
+              "Iniciar um novo projeto do ${applicationName}"
+            ]
+          }
+        },
+        "ro" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Începe un proiect nou în ${applicationName}",
+              "Începe un proiect nou ${applicationName}"
+            ]
+          }
+        },
+        "ru" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Начать новый проект в ${applicationName}",
+              "Начать новый проект ${applicationName}"
+            ]
+          }
+        },
+        "sv" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Starta ett nytt projekt i ${applicationName}",
+              "Starta ett nytt ${applicationName}-projekt"
+            ]
+          }
+        },
+        "th" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "เริ่มโปรเจ็กต์ใหม่ใน ${applicationName}",
+              "เริ่มโปรเจ็กต์ใหม่ของ ${applicationName}"
+            ]
+          }
+        },
+        "tr" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "${applicationName} uygulamasında yeni bir proje başlat",
+              "Yeni bir ${applicationName} projesi başlat"
+            ]
+          }
+        },
+        "uk" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Почати новий проєкт у ${applicationName}",
+              "Почати новий проєкт ${applicationName}"
+            ]
+          }
+        },
+        "vi" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "Bắt đầu một dự án mới trong ${applicationName}",
+              "Bắt đầu một dự án ${applicationName} mới"
+            ]
+          }
+        },
+        "yue-Hans" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "喺${applicationName}开始新项目",
+              "开始新嘅${applicationName}项目"
+            ]
+          }
+        },
+        "yue-Hant" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "喺${applicationName}開始新計劃項目",
+              "開始新嘅${applicationName}計劃項目"
+            ]
+          }
+        },
+        "zh-Hans" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "在${applicationName}中开始新项目",
+              "开始新的${applicationName}项目"
+            ]
+          }
+        },
+        "zh-Hant" : {
+          "stringSet" : {
+            "state" : "machine_translated",
+            "values" : [
+              "在${applicationName}中開始新的計畫案",
+              "開始新的${applicationName}計畫案"
             ]
           }
         }

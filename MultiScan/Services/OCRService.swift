@@ -11,7 +11,7 @@
 //
 //  The stages are separate because the engine may not be known when the import starts ("always ask which model"): Vision gets going at once, and the model reads each page when the user has answered.
 //
-//  `recognize(_:configuration:transcriber:)` (both stages for one bitmap) is what the after-import paths use: `PageSeparationService` for each new half, `PageRecognitionService` to read a page again.
+//  `recognize(_:configuration:transcriber:)` (both stages for one bitmap) is what `PageRecognitionService` uses to read a page again. The halves of a scan that is separated after the import go through the two stages like imported pages (`readLayout(ofHalf:…)`).
 //
 //  Everything here is `@concurrent` or pure: nothing touches a model.
 //
@@ -64,7 +64,7 @@ nonisolated enum RecognitionProblem: String, CaseIterable, Sendable {
     /// Pages before this one failed, so the model wasn't asked.
     case skipped
     case imageUnavailable
-    /// MultiScan ended twice while it was reading this page (`ImportJournal.pageToGiveUp`).
+    /// MultiScan ended twice while processing this page (`ImportJournal.pageToGiveUp`).
     case interrupted
     case other
 
@@ -129,8 +129,8 @@ nonisolated enum RecognitionProblem: String, CaseIterable, Sendable {
         case .incomplete: String(localized: "the model’s text didn’t match the page", comment: "Scan submenu: why a page has Apple Vision's text and not the model's, in parentheses")
         case .unsupportedLanguage: String(localized: "the model doesn’t support this language", comment: "Scan submenu: why a page has Apple Vision's text and not the model's, in parentheses")
         case .skipped: String(localized: "the model was skipped after repeated failures", comment: "Scan submenu: why a page has Apple Vision's text and not the model's, in parentheses")
-        case .imageUnavailable: String(localized: "its image wasn’t available", comment: "Scan submenu: why a page couldn't be read, after a colon")
-        case .interrupted: String(localized: "MultiScan closed while reading it", comment: "Scan submenu: why a page couldn't be read, after a colon")
+        case .imageUnavailable: String(localized: "page image was unavailable", comment: "Scan submenu: why a page couldn't be read, after a colon")
+        case .interrupted: String(localized: "MultiScan quit while processing this page", comment: "Scan submenu: why a page couldn't be read, after a colon")
         case .other: String(localized: "an error occurred", comment: "Scan submenu: why a page couldn't be read, or has Apple Vision's text and not the model's")
         }
     }
@@ -265,9 +265,21 @@ nonisolated enum OCRService {
         return LayoutPass(regions: [whole])
     }
 
+    /// Stage 1 for one half of a scan that has been separated already: Vision's layout and transcript of that half, turned by `rotation` like the page. The layout says which way up it was read.
+    @concurrent
+    static func readLayout(ofHalf source: PageImageSource, rotation: Int, fileName: String) async throws -> LayoutPass {
+        guard let image = PlatformImage.recognitionImage(from: source, userRotation: rotation) else {
+            logger.error("Failed to load image: \(fileName, privacy: .private)")
+            throw OCRError.imageLoadError
+        }
+        var layout = try await VisionDocumentRecognizer.recognize(image)
+        layout.recognizedAtRotation = rotation == 0 ? nil : rotation
+        return LayoutPass(regions: [LayoutPass.Region(crop: nil, layoutData: layout.encoded(), transcript: layout.transcript, thumbnailData: nil, splitPosition: 0)])
+    }
+
     // MARK: - Import, stage 2: primary text
 
-    /// Stage 2 for one page, with a transformer engine: the page's region of the scan is decoded and handed to the model, for the text that becomes the page's own. Vision's layout is reused, not run again.
+    /// Stage 2 for one page, with a transformer engine: the page's region of the scan is decoded and handed to the model, for the text that becomes the page's own, the same way up as Vision read it. Vision's layout is reused, not run again.
     @concurrent
     static func primaryText(
         for source: PageImageSource,
@@ -277,11 +289,12 @@ nonisolated enum OCRService {
         transcriber: any PageTranscribing
     ) async throws -> RecognizedPage {
         let layout = VisionDocumentLayout.decode(layoutData)
-        guard let image = PlatformImage.recognitionImage(from: source, userRotation: 0) else {
+        let rotation = layout?.recognizedAtRotation ?? 0
+        guard let image = PlatformImage.recognitionImage(from: source, userRotation: rotation) else {
             logger.error("Failed to load image: \(fileName, privacy: .private)")
             throw OCRError.imageLoadError
         }
-        return try await recognize(image, layout: layout, fileName: fileName, configuration: configuration, transcriber: transcriber)
+        return try await recognize(image, layout: layout, rotation: rotation, fileName: fileName, configuration: configuration, transcriber: transcriber)
     }
 
     // MARK: - Thumbnails and stored copies

@@ -87,8 +87,6 @@ struct EngineChoiceSheet: View {
                     // A share-sheet import says which projects the model is for.
                     if let subject = request.subject {
                         Text(subject)
-                    } else if request.withoutText != nil {
-                        Text("“Don’t Recognize Text” imports the pages without text. Apple Vision still reads each page’s layout.", comment: "Model picker footer when an import was started with Option held")
                     }
                 }
 

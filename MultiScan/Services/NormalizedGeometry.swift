@@ -33,6 +33,11 @@ nonisolated enum NormalizedGeometry {
         }
     }
 
+    /// The same for a point.
+    static func rotated(_ point: CGPoint, clockwise degrees: Int) -> CGPoint {
+        rotated(CGRect(origin: point, size: .zero), clockwise: degrees).origin
+    }
+
     /// The inverse of `rotated(_:clockwise:)`: display space back to upright space.
     static func unrotated(_ rect: CGRect, clockwise degrees: Int) -> CGRect {
         rotated(rect, clockwise: 360 - (((degrees % 360) + 360) % 360))

@@ -361,7 +361,7 @@ struct PageNumberingTests {
         #expect(PageDisplayLabel.printed("vii", number: 7, total: 9).bare == "vii")
     }
 
-    // MARK: The Page Numbering sheet
+    // MARK: The Page Numbering pane
 
     /// A plan the sheet's controls can't express (Roman numerals only) is previewed as it is and saved as it is.
     @Test func theSheetPreviewsThePlanItWouldSave() {
@@ -370,15 +370,15 @@ struct PageNumberingTests {
 
         var draft = PageNumberingDraft(document: document)
         #expect((1...5).map { draft.plan.label(forProjectPage: $0) } == [nil, nil, "i", "ii", "iii"])
-        #expect(!draft.isChanged)
+        #expect(!draft.hasUnsavedChanges)
 
         // Touching a control is what replaces it, and the preview follows.
         draft.startPage = 3
-        #expect(draft.isChanged)
+        #expect(draft.hasUnsavedChanges)
         #expect(draft.plan.label(forProjectPage: 3) == "1")
         // Back where it was: the stored plan again.
         draft.startPage = 1
-        #expect(!draft.isChanged)
+        #expect(!draft.hasUnsavedChanges)
         #expect(draft.plan.label(forProjectPage: 3) == "i")
     }
 
@@ -417,11 +417,11 @@ struct PageNumberingTests {
 
         // Nothing changed: there is nothing to write.
         var draft = PageNumberingDraft(document: document)
-        #expect(!draft.isChanged)
+        #expect(!draft.hasUnsavedChanges)
 
         // Only the marks cleared: the ranges stay to the letter, and so does the mark that wasn't shown.
         draft.unnumberedPages = []
-        #expect(draft.isChanged)
+        #expect(draft.hasUnsavedChanges)
         let unmarked = try #require(draft.planToStore(replacing: stored))
         #expect(unmarked.ranges == stored.ranges)
         #expect(unmarked.unnumberedPageIDs == [missingPlate])
@@ -436,7 +436,7 @@ struct PageNumberingTests {
 
         // Switched off: all of it goes.
         draft.isEnabled = false
-        #expect(draft.isChanged)
+        #expect(draft.hasUnsavedChanges)
         #expect(draft.planToStore(replacing: stored) == nil)
     }
 

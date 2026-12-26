@@ -16,6 +16,9 @@ struct HomeView: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     #endif
+    #if os(macOS)
+    @Environment(\.openWindow) private var openWindow
+    #endif
     @Environment(\.scenePhase) private var scenePhase
     /// Sorted by the store, not per body evaluation. Changes to the list (create, delete, sync) arrive animated, so the grid's cards slide into place.
     @ProjectsInStore private var library
@@ -56,6 +59,12 @@ struct HomeView: View {
     @State private var confirmedCombination: (projects: [Document], name: String)?
     /// The projects the export panel is up for (several; one project's panel is its card's).
     @State private var exportRequest: ProjectGroup?
+    #if os(iOS)
+    /// The project whose options are up. (The Mac has a window for them.)
+    @State private var optionsRequest: ProjectGroup?
+    /// That sheet, to the router: it has to let go of a project that is about to be deleted, in another window perhaps (`AppRouter.closeWindows`).
+    @State private var optionsSheetID = UUID()
+    #endif
     /// The project Digest was opened for (View ▸ Read in Digest). Kept until the sheet has gone, so that it doesn't go blank while it closes.
     @State private var digestProject: Document?
     @State private var showDigest = false
@@ -120,6 +129,7 @@ struct HomeView: View {
             documents: documents,
             geometry: gridGeometry,
             actions: ProjectSelectionActions(
+                options: openOptions,
                 export: { projects in
                     guard !projects.isEmpty else { return }
                     exportRequest = ProjectGroup(projects)
@@ -137,15 +147,16 @@ struct HomeView: View {
     /// What the menu bar does on Home (`MultiScanCommands`).
     private var selectionCommands: HomeSelectionCommands {
         let context = selectionContext
-        // Digest is one project's text.
-        let digestCandidate = isShowingSearchResults || selection.count != 1 || isPresenting ? nil : context.selectedDocuments.first
+        // Project Options and Digest are about one project.
+        let onlyProject = isShowingSearchResults || selection.count != 1 || isPresenting ? nil : context.selectedDocuments.first
         return HomeSelectionCommands(
             selectedCount: isShowingSearchResults ? 0 : selection.count,
             projectCount: isShowingSearchResults ? 0 : documents.count,
             selectAll: { withAnimation { context.selectAll() } },
             deselectAll: { context.selection.clear() },
+            openOptions: onlyProject.map { project in { context.actions.options(project) } },
             export: { context.actions.export(context.selectedDocuments) },
-            readInDigest: digestCandidate.map { project in
+            readInDigest: onlyProject.map { project in
                 {
                     digestProject = project
                     showDigest = true
@@ -156,10 +167,28 @@ struct HomeView: View {
         )
     }
 
+    private func openOptions(of project: Document) {
+        guard project.isLive else { return }
+        #if os(macOS)
+        ProjectOptionsWindow.open(project, pane: nil, with: openWindow)
+        #else
+        optionsRequest = ProjectGroup([project])
+        router.optionsWindow(optionsSheetID, isAbout: project.uuid)
+        #endif
+    }
+
+    private var isShowingProjectOptions: Bool {
+        #if os(iOS)
+        optionsRequest != nil
+        #else
+        false
+        #endif
+    }
+
     /// Home has a sheet, a picker or a dialog up. (A card's own export panel and delete question are the card's, and not known here.)
     private var isPresenting: Bool {
         #if os(iOS)
-        if showingSettings { return true }
+        if showingSettings || isShowingProjectOptions { return true }
         #endif
         if !projectsToDelete.isEmpty || !projectsToOptimize.isEmpty { return true }
         return combineRequest != nil || exportRequest != nil || showDigest || showingFilePicker || showingPhotosPicker
@@ -214,6 +243,9 @@ struct HomeView: View {
             for request in [$combineRequest, $exportRequest] {
                 if let group = request.wrappedValue, !group.projects.contains(where: { ids.contains($0.persistentModelID) }) { request.wrappedValue = nil }
             }
+            #if os(iOS)
+            if let optionsRequest, !optionsRequest.projects.contains(where: { ids.contains($0.persistentModelID) }) { self.optionsRequest = nil }
+            #endif
             if let digestProject, !ids.contains(digestProject.persistentModelID) { showDigest = false }
         }
         .onChange(of: isShowingSearchResults) { _, searching in
@@ -229,6 +261,19 @@ struct HomeView: View {
         .sheet(item: $exportRequest) { group in
             ExportPanelView(projects: group.projects)
         }
+        #if os(iOS)
+        .onChange(of: router.closingProjects) { _, closing in
+            guard let project = optionsRequest?.projects.first, !project.isLive || project.uuid.map(closing.contains) == true else { return }
+            optionsRequest = nil
+        }
+        .onDisappear { router.optionsWindow(optionsSheetID, isAbout: nil) }
+        .sheet(item: $optionsRequest, onDismiss: { router.optionsWindow(optionsSheetID, isAbout: nil) }) { group in
+            // Another device can have deleted it: the sheet is empty then while it closes.
+            if let project = group.projects.first, project.isLive {
+                ProjectOptionsSheetView(document: project, pane: nil)
+            }
+        }
+        #endif
         .modifier(DigestPresentation(isPresented: $showDigest, isCompact: isCompact, onDismiss: { digestProject = nil }) { [digestProject] in
             if let digestProject { DigestView(document: digestProject) }
         })
@@ -249,7 +294,7 @@ struct HomeView: View {
         .photoPagesPicker(isPresented: $showingPhotosPicker, selection: $selectedPhotos)
         .fileImporter(
             isPresented: $showingFilePicker,
-            allowedContentTypes: [.image, .pdf, .folder],
+            allowedContentTypes: ProjectImportPipeline.fileTypes,
             allowsMultipleSelection: true
         ) { result in
             handleFileImport(result)
@@ -306,8 +351,8 @@ struct HomeView: View {
             let asksForModel = modelQuestionKey.take()
             Task { await pipeline.importProject(fromPhotos: items, asksForModel: asksForModel) }
         }
-        // "Which model should read this?" — when Settings says to ask.
-        .engineChoicePrompt()
+        // "Which model should read this?" — when Settings says to ask. (Project Options asks by itself.)
+        .engineChoicePrompt(isActive: !isShowingProjectOptions)
         // App-wide search: projects by name, pages by recognized text. The system `searchInApp` intent lands here with the field presented and populated.
         .searchable(
             text: $search.text,
@@ -709,8 +754,10 @@ struct HomeSelectionCommands {
     let projectCount: Int
     let selectAll: () -> Void
     let deselectAll: () -> Void
-    let export: () -> Void
     /// `nil` unless exactly one project is selected, and while Home has something else up.
+    let openOptions: (() -> Void)?
+    let export: () -> Void
+    /// `nil` in the same cases as `openOptions`.
     let readInDigest: (() -> Void)?
     let combine: () -> Void
     let delete: () -> Void

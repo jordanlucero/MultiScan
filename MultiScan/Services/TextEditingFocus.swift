@@ -8,7 +8,7 @@
 //
 //  Asked of AppKit and not published by the views as a focused value: every text field and the page editor end up as an editable text view that is the window's first responder, so this covers them all, and those still to come. On iPad a text gets its editing keys before the menu does.
 //
-//  Choosing pages or projects has to end the editing (`endEditing(in:)`). A click on a thumbnail by itself leaves the insertion point where it was, in the text beside the list, and ⌘⌫ then deleted a line of that text and not the pages that had just been selected. After a click the page list takes the keyboard as well (`PageListKeys`), but not when VoiceOver chose the page, nor from Select All Pages.
+//  Choosing pages or projects has to end the editing (`endEditing(in:)`). A click on a thumbnail by itself leaves the insertion point where it was, in the text beside the list, and ⌘⌫ then deleted a line of that text and not the pages that had just been selected. After a click the page list takes the keyboard as well (`PageListKeys`), but not when VoiceOver chose the page.
 //
 //  The page list having the keyboard is no editing: what has it then isn't a text view, and Delete Page… keeps its shortcut.
 //

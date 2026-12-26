@@ -203,7 +203,7 @@ struct PageListTests {
         #expect(plain != reviewed)
 
         let flagged = pages[0].spokenState(hasDraftCaptures: true)
-        #expect(flagged.contains(reviewed) && flagged.contains(String(localized: "Has draft illustrations")))
+        #expect(flagged.contains(reviewed) && flagged.contains(String(localized: "Has draft scans")))
         #expect(pages[0].spokenState(hasDraftCaptures: true, reading: .queued).contains(String(localized: "Being processed")))
         #expect(pages[0].spokenState(hasDraftCaptures: false, reading: .waiting).contains(String(localized: "Not Recognized Yet")))
     }

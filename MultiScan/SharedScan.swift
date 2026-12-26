@@ -10,6 +10,8 @@
 //  - it can run at import or any time afterwards (`PageSeparationService`);
 //  - a spread costs the same storage whether or not it is separated.
 //
+//  **A cut at a slant is the exception to "nothing is cropped"**: its halves aren't rectangles, so each page also gets a picture of its own with the other page's corner transparent (`Page.isCutOut`, ScanCut.swift). The scan stays here all the same, for View Original Scan and for rejoining the pages without a loss, and `cutLine` says where it was cut.
+//
 //  The first version stored two cropped copies instead. A wrong split couldn't be undone, separating after the import would have destroyed the original, and each half was a lossy re-encode.
 //
 //  A page that was never separated keeps its image in `Page.imageData` and has no `SharedScan`. `Page.imageSource` hides the difference from every reader (viewer, capture overlay, exports).
@@ -40,6 +42,12 @@ nonisolated final class SharedScan {
     /// File name of the imported scan, before the "(1 of 2)" suffix the pages show.
     var originalFileName: String?
 
+    /// Where the scan was cut, when that was at a slant: the two ends of the line on the upright scan. All 0 for an upright cut, which the pages' crops say everything about. Four scalars for the reason given at `Page.cropX`. Use `cutLine`.
+    var cutStartX: Double = 0
+    var cutStartY: Double = 0
+    var cutEndX: Double = 0
+    var cutEndY: Double = 0
+
     /// Owning project. Optional (CloudKit); the project cascades to its scans.
     var document: Document?
 
@@ -58,6 +66,15 @@ nonisolated final class SharedScan {
 
     var unwrappedPages: [Page] {
         pages ?? []
+    }
+
+    /// See `cutStartX`. `nil` for a scan that was cut upright.
+    var cutLine: ScanCutLine? {
+        get { ScanCutLine(values: [cutStartX, cutStartY, cutEndX, cutEndY]) }
+        set {
+            let values = newValue?.values ?? [0, 0, 0, 0]
+            (cutStartX, cutStartY, cutEndX, cutEndY) = (values[0], values[1], values[2], values[3])
+        }
     }
 }
 

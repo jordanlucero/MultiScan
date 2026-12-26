@@ -5,17 +5,23 @@
 //  Smart Separate *after* import, its inverse, and reading a page's text again.
 //
 //  ## Separating
-//  `candidate(for:)` decides whether a page shows two facing pages, using the Vision layout stored at import when it still describes what the user sees, and reading the image again otherwise (pages imported before layouts were stored, or turned by the user since). `separate(_:in:context:)` then makes it two pages:
-//  - the scan's bytes move from `Page.imageData` to a new `SharedScan`, once;
-//  - the existing page becomes the first page (it keeps its identity — uuid, chapter mark, numbering anchor, Spotlight entry) and a new page is inserted right after it; each records the region it shows (`Page.imageCrop`);
-//  - **each half is recognized again and its text replaced** — a spread's text interleaves two pages, there is no way to divide an edited transcript — which is why callers confirm first when a page was edited or reviewed;
-//  - artwork captures stay with the half they were cut from, their rectangles re-expressed in that half, and their inline references are appended to the new text so nothing is orphaned.
+//  `candidate(for:)` decides whether a page shows two facing pages, using the Vision layout stored at import when it still describes what the user sees, and reading the image again otherwise (pages imported before layouts were stored, or turned by the user since). `candidate(for:cut:)` takes the user's word for it, and the line they have drawn (`OriginalScanView`).
+//
+//  Then it is made two pages, in three steps. `ProjectImportPipeline.startSeparating` takes a project's scans through them, as a job in its queue:
+//  1. **`prepare`**, off the main actor: the thumbnails of the halves, and for a cut at a slant a picture of each with the other page's corner transparent (ScanCut.swift).
+//  2. **`separate`**, in one turn for several scans:
+//     - the scan's bytes move from `Page.imageData` to a new `SharedScan`, once;
+//     - the existing page becomes the first page (it keeps its identity — uuid, chapter mark, numbering anchor, Spotlight entry) and a new page is inserted right after it; each records the region it shows (`Page.imageCrop`);
+//     - artwork captures stay with the half they were cut from, their rectangles re-expressed in that half, and their inline references are appended to the new text so nothing is orphaned.
+//  3. **Each half is read** like a page that has just been imported, and until then it is waiting to be (`PageRecognitionState.pending`). **The text there was is replaced**: a spread's text interleaves two pages, there is no way to divide an edited transcript. That is why callers say so first when a page was edited or reviewed.
+//
+//  All scans are separated before the first half is read. The page list is as it is going to be after a few seconds, and what takes minutes or hours can be watched there; and a quit in the middle of the reading loses nothing, because the pages that are waiting are read at the next launch.
 //
 //  ## Rejoining
 //  `rejoin(_:navigationState:context:)` puts the scan back on one page. Nothing is recognized again: the pages' texts are joined in order, so every edit survives. The stored Vision layout is dropped (it described a half) and is regenerated the next time something needs it. **A rejoin can be undone**: it returns a record of the halves as they were (`PageStructureRecord`), and Undo puts both pages back exactly — their own texts, review marks, illustrations, and the scan they share.
 //
 //  ## When the changes can't be saved
-//  Both change a dozen things across several models and save at the end, and there is no way back from that save when it fails (`StoreSaving.swift` says what happens after `rollback()`: the second page's text was gone from the store). So whatever can be found out beforehand stops the operation while nothing has changed yet (`makeSureItCanBeSaved`): whether the store takes a save at all, and whether there is room for the scan, which is written again under another record. Undoing a rejoin or a deletion asks the same.
+//  Separating and rejoining change a dozen things across several models and save at the end, and there is no way back from that save when it fails (`StoreSaving.swift` says what happens after `rollback()`: the second page's text was gone from the store). So whatever can be found out beforehand stops the operation while nothing has changed yet (`makeSureItCanBeSaved`): whether the store takes a save at all, and whether there is room for the scan, which is written again under another record. Undoing a rejoin or a deletion asks the same.
 //  Should the last save fail all the same, the operation counts as done: it is complete in memory, navigation, the editor and Undo all have to follow it, and the next save that works writes it. `StoreSaveStatus` says that it isn't saved yet. (What a separation or an undo inserted is then in the store twice, which is one more reason for asking beforehand.)
 //
 //  ## Coordinates
@@ -28,24 +34,47 @@ import Foundation
 import SwiftData
 import CoreGraphics
 
-/// A page that Smart Separate would split, and where.
+/// A page that is to be split, and where.
 nonisolated struct SeparationCandidate: Sendable, Identifiable {
     let pageID: PersistentIdentifier
     let pageNumber: Int
+    /// How the page was turned when this was found out: what the regions are measured on.
+    let rotation: Int
     /// The two regions, in the order the pages are read (the right one first in a book read from right to left, see `PageSplitter`) — normalized, upper-left origin, in the image **as displayed** (after the page's rotation).
     let first: NormalizedBox
     let second: NormalizedBox
-    /// The page's text was edited, or the page was marked reviewed: separating replaces that work.
-    let wasEditedOrReviewed: Bool
+    /// The line between them, when it is slanted: the regions are the rectangles around the two halves then, and overlap.
+    var cut: ScanCutLine?
 
     var id: PersistentIdentifier { pageID }
+}
+
+/// A scan with everything that separating it needs, made off the main actor.
+nonisolated struct PreparedSeparation: Sendable {
+    struct Half: Sendable {
+        /// The region of the upright scan (what `Page.imageCrop` stores).
+        let region: CGRect
+        /// The half by itself, when the scan is cut at a slant (`Page.isCutOut`).
+        let picture: Data?
+        let thumbnailData: Data?
+    }
+
+    let pageID: PersistentIdentifier
+    let scanData: Data
+    /// The first page's, then the second's.
+    let halves: [Half]
+    /// On the upright scan. `nil` for an upright cut.
+    let cut: ScanCutLine?
+
+    /// The size of each picture that is written.
+    var pictureSizes: [Int] { [scanData.count] + halves.compactMap { $0.picture?.count } }
 }
 
 nonisolated enum PageSeparationError: LocalizedError, Equatable {
     case pageUnavailable
     case imageUnavailable
     case regionTooSmall
-    /// Pages are being imported into the project: the import owns its page numbers until it finishes.
+    /// Pages are being imported into the project, or scans of it separated: the pipeline owns its page numbers until that has finished.
     case projectImporting
     /// The page was separated, rejoined or turned while its image was being read: what was read is no longer what it shows.
     case pageChanged
@@ -56,12 +85,12 @@ nonisolated enum PageSeparationError: LocalizedError, Equatable {
 
     var errorDescription: String? {
         switch self {
-        case .projectImporting: String(localized: "This can’t be done while pages are being imported into the project. Try again when the import has finished.")
+        case .projectImporting: String(localized: "This can’t be done while MultiScan is processing pages of this project. Please try again when finished.")
         case .pageUnavailable: String(localized: "The page is no longer part of this project.")
         case .imageUnavailable: String(localized: "This page’s image isn’t available.")
         case .regionTooSmall: String(localized: "One of the two pages would be too small to use.")
-        case .pageChanged: String(localized: "The page was changed while it was being read. Try again.")
-        case .notEnoughSpace: String(localized: "There isn’t enough storage space left for this. Make some room and try again.")
+        case .pageChanged: String(localized: "The page was changed while it was being read. Please try again.")
+        case .notEnoughSpace: String(localized: "There isn’t enough storage space left for this. Please free storage and try again.")
         case .notSaved(let reason): String(localized: "The project can’t be saved right now. \(reason)", comment: "The placeholder is the system's description of the error, a full sentence")
         }
     }
@@ -126,23 +155,24 @@ enum PageSeparationService {
         return SeparationCandidate(
             pageID: page.persistentModelID,
             pageNumber: page.pageNumber,
+            rotation: rotation,
             first: first,
-            second: second,
-            wasEditedOrReviewed: page.hasBeenEditedOrReviewed
+            second: second
         )
     }
 
-    /// A plain split down the middle, for when the user knows a scan is a spread but the text geometry doesn't show a gutter (a page of illustrations, text running into the fold).
-    static func middleSplit(for page: Page) -> SeparationCandidate? {
-        guard canSeparate(page) else { return nil }
-        let left = NormalizedBox(x: 0, y: 0, width: 0.5, height: 1), right = NormalizedBox(x: 0.5, y: 0, width: 0.5, height: 1)
+    /// The split along a line that someone has drawn, for a scan whose text geometry doesn't show a gutter (a page of illustrations, text running into the fold), or shows one that isn't straight. `nil` for a page that can't be separated.
+    static func candidate(for page: Page, cut: ScanCut) -> SeparationCandidate? {
+        guard page.isLive, canSeparate(page) else { return nil }
+        let (left, right) = cut.regions
         let startsOnTheRight = PageSplitter.readsRightToLeft([page.plainText])
         return SeparationCandidate(
             pageID: page.persistentModelID,
             pageNumber: page.pageNumber,
-            first: startsOnTheRight ? right : left,
-            second: startsOnTheRight ? left : right,
-            wasEditedOrReviewed: page.hasBeenEditedOrReviewed
+            rotation: page.rotation,
+            first: NormalizedBox(startsOnTheRight ? right : left),
+            second: NormalizedBox(startsOnTheRight ? left : right),
+            cut: cut.isSlanted ? cut.line : nil
         )
     }
 
@@ -161,109 +191,131 @@ enum PageSeparationService {
 
     // MARK: - Separating
 
-    /// One recognized half, ready to become a page.
-    private nonisolated struct Half: Sendable {
-        /// Region of the upright scan (what `Page.imageCrop` stores).
-        let uprightRegion: CGRect
-        /// The same region on the image as displayed (what captures are expressed in).
-        let displayRegion: CGRect
-        let recognized: RecognizedPage
-        let thumbnailData: Data?
+    /// The first step: everything that takes a while and changes nothing. `nil` when the page has gone, or has been separated meanwhile.
+    /// - Throws: when the scan can't be read, or one of the halves would be too small to use.
+    static func prepare(_ candidate: SeparationCandidate, in document: Document) async throws -> PreparedSeparation? {
+        guard document.isLive, let page = document.unwrappedPages.first(where: { $0.persistentModelID == candidate.pageID }), page.existsInStore, canSeparate(page) else { return nil }
+        guard let data = await page.loadImageSource()?.data else {
+            guard page.existsInStore else { return nil }
+            throw PageSeparationError.imageUnavailable
+        }
+        return try await prepare(candidate, scanData: data)
     }
 
-    /// Splits the candidate's page in two. Returns the new second page.
-    /// - Important: replaces the page's text with a fresh reading of each half. Confirm with the user first when `candidate.wasEditedOrReviewed`.
-    /// - Parameters:
-    ///   - configuration: the engine that reads the halves.
-    ///   - transcriber: the model client to read them with. A caller separating many pages passes **one** for all of them — a client per page means a circuit breaker per page, which never sees three failures in a row, and a server that has stopped answering then costs two full timeouts for every page.
-    @discardableResult
-    static func separate(
-        _ candidate: SeparationCandidate,
-        in document: Document,
-        context: ModelContext,
-        configuration: OCREngineConfiguration = OCREngineSettings.shared.configuration,
-        transcriber: (any PageTranscribing)? = nil
-    ) async throws -> Page {
-        // Checked here and not only in the menus, because a menu item is disabled only as of the moment it is drawn. The structure of a project that is importing belongs to the import (it numbers pages from a count it keeps across suspensions, and a page it is reading must stay the page it sent off).
-        guard !ProjectImportPipeline.shared.isImporting(document) else { throw PageSeparationError.projectImporting }
-        guard let page = document.unwrappedPages.first(where: { $0.persistentModelID == candidate.pageID }), canSeparate(page) else {
-            throw PageSeparationError.pageUnavailable
+    @concurrent
+    private nonisolated static func prepare(_ candidate: SeparationCandidate, scanData: Data) async throws -> PreparedSeparation {
+        let cut = candidate.cut?.unrotated(clockwise: candidate.rotation)
+        func region(_ box: NormalizedBox) -> CGRect {
+            NormalizedGeometry.clampedToUnit(NormalizedGeometry.unrotated(box.cgRect, clockwise: candidate.rotation))
         }
-        guard let source = await page.loadImageSource() else { throw PageSeparationError.imageUnavailable }
-        guard page.isLive else { throw PageSeparationError.pageUnavailable }
-        // Before the reading, which can take minutes, and again after it.
-        try makeSureItCanBeSaved(document, writing: source.data.count, in: context)
-
-        let rotation = page.rotation
-        let baseFileName = page.originalFileName ?? page.title
-        let halves = try await recognizeHalves(
-            source: source,
-            rotation: rotation,
-            displayRegions: [candidate.first.cgRect, candidate.second.cgRect],
-            fileName: baseFileName,
-            configuration: configuration,
-            transcriber: transcriber ?? ModelTranscriber.make(for: configuration)
-        )
-
-        // The page — or its whole project — may have gone away while its halves were being read, and an import may have started. Checked here, in the same turn as the changes below.
-        guard document.existsInStore, page.existsInStore, canSeparate(page), halves.count == 2 else {
-            throw PageSeparationError.pageUnavailable
+        let regions = [region(candidate.first), region(candidate.second)]
+        let halves: [PreparedSeparation.Half] = try autoreleasepool {
+            if let cut {
+                return try regions.map { region in
+                    guard let half = PlatformImage.cutOut(cut.outline(containing: CGPoint(x: region.midX, y: region.midY)), region: region, of: scanData) else { throw PageSeparationError.regionTooSmall }
+                    return .init(region: region, picture: ImportScratch.spilled(half.data), thumbnailData: thumbnail(of: half.image))
+                }
+            }
+            guard let upright = PlatformImage.decoded(scanData, maximumPixels: PlatformImage.recognitionPixels)?.image else { throw PageSeparationError.imageUnavailable }
+            return try regions.map { region in
+                guard let half = PlatformImage.cropped(upright, to: region) else { throw PageSeparationError.regionTooSmall }
+                return .init(region: region, picture: nil, thumbnailData: thumbnail(of: half))
+            }
         }
-        // The halves were cut from the page as it was turned then.
-        guard page.rotation == rotation else { throw PageSeparationError.pageChanged }
-        guard !ProjectImportPipeline.shared.isImporting(document) else { throw PageSeparationError.projectImporting }
-        try makeSureItCanBeSaved(document, writing: source.data.count, in: context)
+        // Several of these wait for each other, and a scan can have a hundred megabytes.
+        return PreparedSeparation(pageID: candidate.pageID, scanData: ImportScratch.spilled(scanData), halves: halves, cut: cut)
+    }
 
-        // For the storage figure: what this page accounted for before, against the two pages and the scan afterwards. Counting it reads the image on the page object, which may have been waiting here for minutes.
-        page.refetch()
-        // And the pages after it move up a number, which writes their rows.
+    private nonisolated static func thumbnail(of half: CGImage) -> Data? {
+        PlatformImage.thumbnailData(of: half, maxPixelSize: OCRService.thumbnailMaxPixelSize, as: .heic, quality: 0.7)
+    }
+
+    /// A scan that was separated.
+    struct SeparatedPages {
+        let first: Page
+        let second: Page
+        /// By how much the project has grown.
+        let bytesAdded: Int64
+    }
+
+    /// The second step, in one turn: makes two pages of each scan, both waiting to be read. The pages behind them are moved and the export cache is written once, however many scans there are. A scan whose page is gone, or not a whole scan any more, is passed over.
+    ///
+    /// The caller has asked whether it can be saved (`makeSureItCanBeSaved`), saves, and brings the project's page count and storage figure up to date.
+    static func separate(_ scans: [PreparedSeparation], in document: Document, context: ModelContext) -> [SeparatedPages] {
+        // The pages behind move up, which writes their rows. Those of the scans are looked up with them.
         document.refetchWithPages()
-        let storageBefore = document.cachedStorageBytes
-        let pageBytesBefore = page.storageBytes
-        let cacheBytesBefore = Int64(document.textExportCache?.count ?? 0)
+        let pages = document.sortedPages
+        let prepared = Dictionary(scans.map { ($0.pageID, $0) }, uniquingKeysWith: { first, _ in first })
+        let pageNumbers = PageNumberKeeper(document)
+
+        // Every page moves up by the number of scans in front of it that become two.
+        var added = 0
+        var newNumbers: [Int: Int] = [:]
+        var separating: [(page: Page, scan: PreparedSeparation)] = []
+        for page in pages {
+            let number = page.pageNumber
+            if added > 0 {
+                newNumbers[number] = number + added
+                page.pageNumber = number + added
+            }
+            if let scan = prepared[page.persistentModelID], page.isLive, canSeparate(page) {
+                separating.append((page, scan))
+                added += 1
+            }
+        }
+        guard !separating.isEmpty else { return [] }
+
+        let separated = separating.map { makeTwo(of: $0.page, $0.scan, in: document, context: context) }
+        pageNumbers?.settle(except: separated.flatMap { [$0.first, $0.second] })
+        // The scans' entries go, because their pages haven't been read; the others move along.
+        TextExportCacheService.replaceEntries(for: separated.map(\.first), renumbering: newNumbers, in: document)
+        document.lastModified = Date()
+        return separated
+    }
+
+    private static func makeTwo(of page: Page, _ prepared: PreparedSeparation, in document: Document, context: ModelContext) -> SeparatedPages {
+        let fileName = page.originalFileName ?? page.title
+        // Without the scan: it only moves, and reading it here would leave it in memory with the page (PageImageLoading.swift).
+        var bytesAdded = -[page.thumbnailData, page.richTextData, page.visionLayoutData, page.boundingBoxesData].reduce(Int64(0)) { $0 + Int64($1?.count ?? 0) }
 
         // The scan's bytes move to a record both pages share.
-        let scan = SharedScan(imageData: source.data, originalFileName: page.originalFileName, document: document)
+        let scan = SharedScan(imageData: prepared.scanData, originalFileName: page.originalFileName, document: document)
+        scan.cutLine = prepared.cut
         context.insert(scan)
         document.sharedScans?.append(scan)
-        page.imageData = nil
 
-        let pageNumbers = PageNumberKeeper(document)
-        // Make room right after the page, then create its facing page.
-        let firstNumber = page.pageNumber
-        for other in document.unwrappedPages where other.pageNumber > firstNumber {
-            other.pageNumber += 1
-        }
-        let second = Page(pageNumber: firstNumber + 1, text: "", imageData: nil)
+        let second = Page(pending: page.pageNumber + 1, imageData: nil, originalFileName: nil)
         second.document = document
         document.pages?.append(second)
-        document.totalPages += 1
 
-        divide(page, with: second, displayRegions: halves.map(\.displayRegion))
-        pageNumbers?.settle(except: [page, second])
+        // As the page is turned now: that can have changed since the halves were found.
+        let rotation = page.rotation
+        divide(page, with: second, displayRegions: prepared.halves.map { NormalizedGeometry.rotated($0.region, clockwise: rotation) }, cut: prepared.cut?.rotated(clockwise: rotation))
 
         for (index, target) in [page, second].enumerated() {
-            let half = halves[index]
+            let half = prepared.halves[index]
+            target.imageData = half.picture
             target.sharedScan = scan
-            target.imageCrop = half.uprightRegion
+            target.imageCrop = half.region
             target.splitPosition = index + 1
             target.thumbnailData = half.thumbnailData
-            target.originalFileName = OCRService.separatedFileName(baseFileName, position: index + 1)
-            target.isDone = false
-            let text = PageRecognitionService.apply(half.recognized, to: target, keeping: target.unwrappedCaptures)
-            target.recognitionState = text.length == 0 ? .empty : .recognized
-            target.markTextAsRead()
+            target.originalFileName = OCRService.separatedFileName(fileName, position: index + 1)
+            bytesAdded += Int64(half.picture?.count ?? 0) + Int64(half.thumbnailData?.count ?? 0)
         }
 
-        // Export cache: the first page's entry is replaced, later entries shift, the second page's entry is added — in one step. (As two — replace, then insert — a project with no cache to decode had it rebuilt by the first, already complete, and the second then shifted it again and added the second page twice.)
-        TextExportCacheService.recordSeparation(of: page, into: second, in: document)
-
-        document.lastModified = Date()
-        let cacheGrowth = Int64(document.textExportCache?.count ?? 0) - cacheBytesBefore
-        document.cachedStorageBytes = max(0, storageBefore - pageBytesBefore + page.storageBytes + second.storageBytes + Int64(scan.imageData?.count ?? 0) + cacheGrowth)
-        // Done even if this fails, see "When the changes can't be saved" at the top.
-        context.saveOrReport()
-        return second
+        // The first page is as the second one: a page that hasn't been read.
+        page.richTextData = nil
+        page.plainText = ""
+        page.boundingBoxesData = nil
+        page.visionLayoutData = nil
+        page.visionTranscript = nil
+        page.ocrEngine = nil
+        page.isDone = false
+        page.recognitionState = .pending
+        page.lastModified = Date()
+        page.plainTextUpdatedAt = page.lastModified
+        page.markTextAsRead()
+        return SeparatedPages(first: page, second: second, bytesAdded: bytesAdded)
     }
 
     /// Stops an operation on the pages of `document` while nothing has changed yet: when there is no room for the `imageBytes` it is going to write (the `largest` of them in one piece, or all if not said), or the store can't be written to. See the top of the file.
@@ -277,40 +329,6 @@ enum PageSeparationService {
         if let containing = regions.firstIndex(where: { $0.contains(point) }) { return containing }
         func distance(_ region: CGRect) -> CGFloat { hypot(region.midX - point.x, region.midY - point.y) }
         return regions.indices.min { distance(regions[$0]) < distance(regions[$1]) } ?? 0
-    }
-
-    @concurrent
-    private nonisolated static func recognizeHalves(
-        source: PageImageSource,
-        rotation: Int,
-        displayRegions: [CGRect],
-        fileName: String,
-        configuration: OCREngineConfiguration,
-        transcriber: (any PageTranscribing)?
-    ) async throws -> [Half] {
-        // The upright scan (plus the page's own crop, if it ever has one); halves are cut from it so their thumbnails match what the viewer will show.
-        guard let upright = PlatformImage.recognitionImage(from: source, userRotation: 0) else {
-            throw PageSeparationError.imageUnavailable
-        }
-        var halves: [Half] = []
-        for displayRegion in displayRegions {
-            try Task.checkCancellation()
-            let uprightRegion = NormalizedGeometry.clampedToUnit(NormalizedGeometry.unrotated(displayRegion, clockwise: rotation))
-            guard let cut = PlatformImage.cropped(upright, to: uprightRegion),
-                  let displayed = PlatformImage.rotated(cut, clockwise: rotation) else {
-                throw PageSeparationError.regionTooSmall
-            }
-            let recognized = try await OCRService.recognize(displayed, rotation: rotation, fileName: fileName, configuration: configuration, transcriber: transcriber)
-            halves.append(Half(
-                uprightRegion: uprightRegion,
-                displayRegion: displayRegion,
-                recognized: recognized,
-                thumbnailData: PlatformImage.thumbnailData(of: cut, maxPixelSize: OCRService.thumbnailMaxPixelSize, as: .heic, quality: 0.7)
-            ))
-        }
-        // Cancelled during the last half: `separate` must not go on and split the page.
-        try Task.checkCancellation()
-        return halves
     }
 
     // MARK: - Rejoining
@@ -329,7 +347,7 @@ enum PageSeparationService {
         guard let scan = page.sharedScan, let document = page.document else { throw PageSeparationError.pageUnavailable }
         // Removing the other half is a structural change, which a project that is importing refuses — and a rejoin that went ahead anyway left that half in place without its scan.
         guard !ProjectImportPipeline.shared.isImporting(document) else { throw PageSeparationError.projectImporting }
-        guard let imageData = await page.loadImageSource()?.data else { throw PageSeparationError.imageUnavailable }
+        guard let imageData = await page.loadWholeScan() else { throw PageSeparationError.imageUnavailable }
 
         // The last wait. Everything after it reads the models as they are then and changes them in one turn.
         let thumbnailData = await thumbnail(of: imageData)
@@ -492,7 +510,7 @@ enum PageRecognitionService {
 
     /// Reads `page` again with the configured engine (Vision always runs too, refreshing the stored layout) and replaces its text. The page is read the way it is displayed: its region of the scan, turned by its rotation.
     /// - Parameter willReplaceText: called right before the new text is written, in the same main-actor turn — for the editor to save what was typed while the page was being read, so that it is part of what is returned (and comes back with an undo).
-    /// - Parameter transcriber: the model client to read with. A caller reading several pages passes **one** for all of them, for the reason given at `PageSeparationService.separate`: the circuit breaker lives in the client.
+    /// - Parameter transcriber: the model client to read with. A caller reading several pages passes **one** for all of them: the circuit breaker lives in the client. With one for each page it never sees three failures in a row, and a server that has stopped answering costs a full timeout for every page.
     /// - Parameter isPartOfBatch: the caller reads several pages and brings the export cache up to date once for all of them (`TextExportCacheService.reconcile`): writing one page into it decodes and encodes the text of the whole project. The caller saves, too.
     /// - Returns: the page's text and reading state as they were until now.
     /// - Throws: `TextKeptError` when the model couldn't read the page and there is a text to keep. A page without any gets Apple Vision's then, and `Page.ocrEngine` says why (`RecognitionProblem.init(fallbackProvenance:)`).

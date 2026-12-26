@@ -25,16 +25,39 @@ nonisolated extension Page {
         // Never saved, so no other context can see it. (A saved page's image is always found in the store. Its *crop* may be ahead of what is saved, while the picture is the same one: it moves between page and scan, and is re-encoded, but not changed.)
         guard persistentModelID.storeIdentifier != nil else { return imageSource }
         let crop = imageCrop
-        guard let data = await Self.imageData(ofPage: persistentModelID, in: container) else { return nil }
-        return PageImageSource(data: data, crop: crop)
+        guard let (data, isCutOut) = await Self.imageData(ofPage: persistentModelID, in: container) else { return nil }
+        return PageImageSource(data: data, crop: isCutOut ? nil : crop)
+    }
+
+    /// The whole scan a page shows, also where the page is one half of it with a picture of its own (`isCutOut`). `nil` when the scan isn't on this device yet: that half is not the scan. Read like `loadImageSource()`.
+    func loadWholeScan() async -> Data? {
+        guard isLive, let container = modelContext?.container else { return nil }
+        guard persistentModelID.storeIdentifier != nil else { return wholeScanData }
+        return await Self.wholeScan(ofPage: persistentModelID, in: container)
+    }
+
+    /// - Returns: also whether the picture is the page's half by itself. Said by the row it came from, and not by the page at hand: with a separation that isn't saved yet the store still has the whole scan, and the crop is needed.
+    @concurrent
+    private static func imageData(ofPage id: PersistentIdentifier, in container: ModelContainer) async -> (data: Data, isCutOut: Bool)? {
+        let context = ModelContext(container)
+        guard let page = storedPage(id, in: context), let data = page.sourceImageData else { return nil }
+        return (data, page.isCutOut)
     }
 
     @concurrent
-    private static func imageData(ofPage id: PersistentIdentifier, in container: ModelContainer) async -> Data? {
+    private static func wholeScan(ofPage id: PersistentIdentifier, in container: ModelContainer) async -> Data? {
         let context = ModelContext(container)
+        return storedPage(id, in: context)?.wholeScanData
+    }
+
+    private var wholeScanData: Data? {
+        sharedScan?.imageData ?? (isCutOut ? nil : imageData)
+    }
+
+    private static func storedPage(_ id: PersistentIdentifier, in context: ModelContext) -> Page? {
         var descriptor = FetchDescriptor<Page>(predicate: #Predicate { $0.persistentModelID == id })
         descriptor.fetchLimit = 1
-        return (try? context.fetch(descriptor))?.first?.sourceImageData
+        return (try? context.fetch(descriptor))?.first
     }
 }
 

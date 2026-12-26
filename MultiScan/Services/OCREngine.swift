@@ -564,6 +564,11 @@ extension OCREngineConfiguration {
         }
     }
 
+    /// The model as `Page.ocrEngine` names it. Without the server's address or the model's folder, so that another device can find its own copy of the model by it (`Document.rereadingModel`).
+    var modelIdentifier: String {
+        kind.provenanceIdentifier(modelName: kind == .coreAI ? coreAIModelURL?.lastPathComponent : serverModelID)
+    }
+
     /// What to call the engine while it is working ("Using Apple Vision", "Using qwen3-vl").
     var engineDisplayName: String {
         // Reading layouts is all Apple Vision does for an import without text.

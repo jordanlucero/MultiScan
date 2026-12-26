@@ -190,8 +190,6 @@ struct PageSelectionBar: View {
 
     var body: some View {
         let pages = navigationState.selectedPages
-        let listed = navigationState.listedPageIDs
-        let allSelected = !listed.isEmpty && navigationState.selection.ids.isSuperset(of: listed)
 
         HStack(spacing: 8) {
             Group {
@@ -211,27 +209,18 @@ struct PageSelectionBar: View {
 
             Menu {
                 Section {
-                    if allSelected {
-                        Button { navigationState.deselectAllPages() } label: {
-                            Label("Deselect All", systemImage: "circle")
-                        }
-                    } else {
-                        Button { navigationState.selectAllPages() } label: {
-                            Label("Select All", systemImage: "checkmark.circle")
-                        }
-                        .disabled(listed.isEmpty)
+                    Button { navigationState.deselectAllPages() } label: {
+                        Label("Deselect All", systemImage: "circle")
                     }
                 }
-                if !pages.isEmpty {
-                    PageSelectionMenuItems(
-                        pages: pages,
-                        document: document,
-                        navigationState: navigationState,
-                        actions: actions,
-                        requests: requests,
-                        showsCount: false
-                    )
-                }
+                PageSelectionMenuItems(
+                    pages: pages,
+                    document: document,
+                    navigationState: navigationState,
+                    actions: actions,
+                    requests: requests,
+                    showsCount: false
+                )
             } label: {
                 Image(systemName: "ellipsis.circle")
                     .font(.title3)
@@ -240,6 +229,7 @@ struct PageSelectionBar: View {
                     .contentShape(Rectangle())
             }
             .accessibilityLabel("Selection Actions")
+            .disabled(pages.isEmpty)
         }
         .padding(.leading, 14)
         .padding(.trailing, 6)

@@ -39,7 +39,7 @@ nonisolated final class Page {
     /// Original filename for display purposes
     var originalFileName: String?
 
-    /// Full image data stored externally for efficiency
+    /// Full image data stored externally for efficiency. `nil` on a page that shows a region of a `SharedScan`, unless the scan was cut at a slant (`isCutOut`).
     @Attribute(.externalStorage)
     var imageData: Data?
 
@@ -268,7 +268,14 @@ nonisolated final class Page {
     /// Bytes + crop, ready to hand to `PlatformImage.processedCGImage(from:)` off the main actor.
     var imageSource: PageImageSource? {
         guard let data = sourceImageData else { return nil }
-        return PageImageSource(data: data, crop: imageCrop)
+        return PageImageSource(data: data, crop: isCutOut ? nil : imageCrop)
+    }
+
+    /// Whether `imageData` is this half of a scan by itself: it was cut at a slant, and the other page's corner is transparent (ScanCut.swift). `imageCrop` still says where on the scan the half is, and is not applied to this picture once more.
+    ///
+    /// Reads the image. Who only wants to show the page asks for `loadImageSource()`.
+    var isCutOut: Bool {
+        splitPosition != 0 && imageData != nil
     }
 
     /// The other page(s) cut from the same scan.
@@ -378,6 +385,12 @@ nonisolated final class Document {
     /// Pages go by the numbers detected on them (`Page.printedNumber`, `PageNumberDetector`) and not by the ranges in `printedNumberingData`, which stay stored for when this is switched off again.
     var usesDetectedPageNumbers: Bool = false
 
+    /// The project came from a bundle file (`ProjectBundle.swift`). Its text was read by a model that this device may not have, so Recognize Text Again asks which one to use instead of taking the one in Settings, once for the project (`rereadingModel`). Pages added to a project from a bundle don't make it one.
+    var isFromBundle: Bool = false
+
+    /// What was answered then: the model as `Page.ocrEngine` names one (`OCREngineConfiguration.modelIdentifier`). `nil` until it has been asked. Synced with the project, by decision; a device that doesn't have the model asks again, and its answer takes the place of this one. See `ProjectImportPipeline.chooseEngine`.
+    var rereadingModel: String?
+
     /// Original scans shared by pages that Smart Separate split apart (`SharedScan.swift`). Cascade: deleting the project deletes them.
     @Relationship(deleteRule: .cascade, inverse: \SharedScan.document)
     var sharedScans: [SharedScan]? = []
@@ -478,6 +491,11 @@ nonisolated final class Document {
     /// The N of "Page 3 of N": the size of the project, which can be ahead of the pages that are here. An import puts its pages in a few at a time, and a project syncing down arrives page by page. Counting only what has arrived made the header read "Page 3 of 192" in a 300-page import.
     fileprivate var labeledPageCount: Int {
         max(totalPages, unwrappedPages.count)
+    }
+
+    /// Whether reading a page of this project again asks which model to use, whatever Settings says.
+    var asksForRereadingModel: Bool {
+        isFromBundle && rereadingModel == nil
     }
 
     /// Pages that are still waiting to be read.

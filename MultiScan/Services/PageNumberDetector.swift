@@ -5,14 +5,14 @@
 //  Calls a project's pages by the numbers printed on them, without anyone saying where the counting starts. This is Smart Cleanup's analysis put to another use: `DocumentStructure` finds the page numbers in the pages' text in order to take them out, and here they become what the pages are called.
 //
 //  ## Two ways of numbering, side by side
-//  A project's printed numbers come either from **ranges** that someone set ("Roman numerals from page 1, numbers from page 9", see PageNumbering.swift) or from **detection**. `Document.usesDetectedPageNumbers` says which. Neither touches what the other has stored, so a project can be switched to ranges and back in the Page Numbering sheet.
+//  A project's printed numbers come either from **ranges** that someone set ("Roman numerals from page 1, numbers from page 9", see PageNumbering.swift) or from **detection**. `Document.usesDetectedPageNumbers` says which. Neither touches what the other has stored, so a project can be switched to ranges and back in Project Options ▸ Page Numbering.
 //
 //  A range is a statement about all pages behind it. A detected number is one about a single page: it is stored on the page (`Page.printedNumber`), moves with it, and stays right where a scan is missing or was made twice. Pages that show no number get one from the pages around them, or go by their place in the import (PrintedNumber.swift has the rules).
 //
 //  ## When
 //  - **After the import of a new project**, if "Detect page numbers" is on in Settings, and if the numbers are convincing (`isConvincing`): from then on every page without a number is called "Import Page 7 of 180", which would be a poor trade for the four numbers found in a photo album.
 //  - **In a project that uses detection already**: when pages were added, read again or separated. The setting has no say in that.
-//  - **When someone turns it on** in the Page Numbering sheet. Then whatever is found is taken.
+//  - **When someone turns it on** in Project Options ▸ Page Numbering. Then whatever is found is taken.
 //  Never in a project someone has given ranges, and never for older projects by itself.
 //
 //  **While an import runs** the numbers seen so far are shown beside the pages as they are read (`preview`, `ImportActivity.seenPageNumbers`). They are shown and nothing else: half a book says less than a whole one, and what is stored is only decided after the last page.

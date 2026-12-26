@@ -4,12 +4,14 @@
 //
 //  Print-panel-style export view with preview and options.
 //
-//  Cache-based export, and **one way out: Share…**. The share sheet gives each destination what suits it — text to Messages and Notes, a file named after the project to Files, AirDrop, and Mail — and carries Copy and saving to a file itself (see `ExportShareSheet.swift`). There are no separate Copy and Save As… buttons.
+//  Cache-based export of the text, and **one way out for it: Share…**. The share sheet gives each destination what suits it — text to Messages and Notes, a file named after the project to Files, AirDrop, and Mail — and carries Copy and saving to a file itself (see `ExportShareSheet.swift`). There are no separate Copy and Save As… buttons.
 //  The panel also surfaces draft-capture reminders so the user sees what still needs a better scan before the text leaves the app, and says so when pages that haven't been read yet go along without text.
+//
+//  Beside Share… is an ellipsis with what isn't about text: the project as a file for another copy of MultiScan (`BundleExportMenu`). It goes by the Pages and Projects controls, and by none of the options.
 //
 //  **Several projects at once.** Opened for a selection of projects on Home (`init(projects:)`), the panel has a **Projects** control at the top of the options: a file for each project, or all of them in one file — in an order that is set right there, each under its name as a heading. Either way every project is exported with the same options. With a file each, the preview shows one of them at a time (the menu in its header says which); Share… hands over all of them.
 //
-//  **Some pages or all of them.** Opened for a selection of pages ("Export Selected Pages…") the panel exports those — and says so, in a **Pages** control at the top of the options that switches between the selected pages and the whole project. That control is the way back for whoever didn't mean to leave the rest out: nothing has left the app yet, and the preview shows exactly what will. It is also there, set to the whole project, when Export Project Text… is chosen while pages happen to be selected. With no selection it isn't shown.
+//  **Some pages or all of them.** Opened for a selection of pages ("Export Selected Pages…") the panel exports those — and says so, in a **Pages** control at the top of the options that switches between the selected pages and the whole project. That control is the way back for whoever didn't mean to leave the rest out: nothing has left the app yet, and the preview shows exactly what will. It is also there, set to the whole project, when Export Project… is chosen while pages happen to be selected. With no selection it isn't shown.
 //
 
 import SwiftUI
@@ -119,6 +121,10 @@ struct ExportPanelView: View {
         results.map(\.richText)
     }
 
+    private var bundleMenu: BundleExportMenu {
+        BundleExportMenu(projects: projects.filter(\.isLive), pageIDs: isSeveralProjects ? nil : exportedPageIDs, isPanelLoading: isLoading)
+    }
+
     var body: some View {
         panelContent
             .onAppear { schedulePreviewUpdate(immediate: true) }
@@ -168,6 +174,11 @@ struct ExportPanelView: View {
                     }
                     .accessibilityLabel("Cancel")
                 }
+                ToolbarItem(placement: .topBarTrailing) {
+                    bundleMenu
+                }
+                // Share… keeps a shape, and its color, of its own.
+                ToolbarSpacer(.fixed, placement: .topBarTrailing)
                 ToolbarItem(placement: .primaryAction) {
                     ExportShareButton(richTexts: richTexts) {
                         Image(systemName: "square.and.arrow.up")
@@ -200,7 +211,8 @@ struct ExportPanelView: View {
                 scopeChoice: scopeChoice,
                 projectChoice: projectChoice,
                 richTexts: richTexts,
-                isLoading: isLoading
+                isLoading: isLoading,
+                bundleMenu: bundleMenu
             )
             .frame(width: 300)
         }
@@ -421,6 +433,7 @@ struct ExportOptionsPane: View {
     #if os(macOS)
     let richTexts: [RichText]
     let isLoading: Bool
+    let bundleMenu: BundleExportMenu
     #endif
 
     var body: some View {
@@ -454,7 +467,7 @@ struct ExportOptionsPane: View {
 
             Spacer(minLength: 0)
 
-            ExportActionButtons(richTexts: richTexts, isLoading: isLoading)
+            ExportActionButtons(richTexts: richTexts, isLoading: isLoading, bundleMenu: bundleMenu)
         }
         .padding()
         #endif
@@ -647,11 +660,12 @@ struct ExportOptionControls: View {
 }
 
 #if os(macOS)
-/// Cancel and Share….
+/// Cancel, the ellipsis and Share….
 struct ExportActionButtons: View {
     let richTexts: [RichText]
     /// `richTexts` is the text from before the last change; the new one isn't there yet.
     let isLoading: Bool
+    let bundleMenu: BundleExportMenu
 
     @Environment(\.dismiss) private var dismiss
 
@@ -664,7 +678,9 @@ struct ExportActionButtons: View {
 
             Spacer()
 
-            // The one way out: the share sheet offers the apps, Save As…, and Copy.
+            bundleMenu
+
+            // The one way out for the text: the share sheet offers the apps, Save As…, and Copy.
             ExportShareButton(richTexts: richTexts) {
                 Text("Share…")
             }

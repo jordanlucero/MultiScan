@@ -317,26 +317,6 @@ enum TextExportCacheService {
         saveCache(cache, to: document)
     }
 
-    /// A scan was separated into two pages: `first` kept its page number with new text, and `second` was inserted right after it. Call it once both pages carry their new text and numbers (later pages already moved up by one).
-    ///
-    /// One step on purpose. When there is no cache to decode (a project from before the cache, or one whose cache is an older version), it is rebuilt from the pages as they are — which is already the finished result.
-    static func recordSeparation(of first: Page, into second: Page, in document: Document) {
-        guard var cache = loadCache(from: document) else {
-            rebuildCache(for: document)
-            return
-        }
-
-        for index in cache.pages.indices where cache.pages[index].pageNumber >= second.pageNumber {
-            cache.pages[index] = cache.pages[index].renumbered(to: cache.pages[index].pageNumber + 1)
-        }
-        cache.pages.removeAll { $0.pageNumber == first.pageNumber }
-        cache.pages.append(PageCacheEntry(from: first))
-        cache.pages.append(PageCacheEntry(from: second))
-        cache.pages.sort { $0.pageNumber < $1.pageNumber }
-
-        saveCache(cache, to: document)
-    }
-
     /// Removes several pages' entries and closes the gaps they leave, in one write — deleting a selection of pages. `pageNumbers` are the pages' numbers *before* the deletion.
     static func removeEntries(pageNumbers: Set<Int>, from document: Document) {
         guard !pageNumbers.isEmpty, var cache = loadCache(from: document) else { return }

@@ -4,7 +4,9 @@
 //
 //  Smart Separate's storage model and its after-import paths: normalized geometry, the crop-aware image pipeline, separating a two-page scan into two pages that share it, rejoining them, and reading a page again.
 //
-//  The separation tests run the real pipeline (Vision included) on a synthetic open-book image, so they exercise what the app does rather than a mock of it.
+//  The separation tests run the real pipeline (Vision included) on a synthetic open-book image, so they exercise what the app does rather than a mock of it. It saves on the app's main context, so their projects are in there and not in a container of the test's own.
+//
+//  How a project looks while its scans are being separated, and what stopping does, is in `ScanSeparationJobTests.swift`; cutting at a slant in `ScanCutTests.swift`.
 //
 
 import Foundation
@@ -155,9 +157,10 @@ struct PageSeparationTests {
 
     @Test(.timeLimit(.minutes(10)))
     func separatingASpreadMakesTwoPagesThatShareTheScan() async throws {
-        let context = container.mainContext
+        let context = AppModelContainer.shared.mainContext
         let data = Fixtures.jpegData(Fixtures.spreadImage())
         let document = Fixtures.makeScannedProject(imageData: data, text: "old text", extraPages: ["after"], in: context)
+        defer { Fixtures.delete(document) }
         let page = Fixtures.sortedPages(of: document)[0]
         page.sectionTitle = "Opening"
         document.printedNumbering = ResolvedPrintedNumbering.simple(startPage: 1, startValue: 41, frontMatter: .none)
@@ -172,7 +175,9 @@ struct PageSeparationTests {
         #expect(candidate.first.maxX <= candidate.second.minX + 0.0001)
 
         document.recalculateStorageSize()
-        let second = try await PageSeparationService.separate(candidate, in: document, context: context)
+        let result = try await Fixtures.separate([candidate], in: document)
+        #expect(result == .init(scanCount: 1, separatedCount: 1))
+        let second = try #require(Fixtures.sortedPages(of: document).dropFirst().first)
 
         // The storage figure was kept by the pages that changed, and is what a full recount (which reads every image) would say.
         #expect(document.cachedStorageBytes == Self.recountedStorage(of: document))
@@ -303,16 +308,13 @@ struct PageSeparationTests {
     }
 
     @Test(.timeLimit(.minutes(10)))
-    func aSinglePageIsNotACandidateButCanBeSplitByHandAndReadAgain() async throws {
+    func aSinglePageIsNotACandidateButCanBeReadAgain() async throws {
         let context = container.mainContext
         let image = Fixtures.scanImage(width: 1300, height: 1650, columns: [(0.1, 0.8, "ONLYPAGE HEADING")])
         let document = Fixtures.makeScannedProject(imageData: Fixtures.jpegData(image), text: "stale", in: context)
         let page = Fixtures.sortedPages(of: document)[0]
 
         #expect(try await PageSeparationService.candidate(for: page) == nil)
-        let manual = try #require(PageSeparationService.middleSplit(for: page))
-        #expect(manual.first.maxX == 0.5 && manual.second.minX == 0.5)
-
         // Reading the page again replaces stale text and refreshes the stored layout and provenance.
         // Apple Vision explicitly: the default argument is this Mac's Debug OCR Engine setting, which a test must not depend on.
         try await PageRecognitionService.recognizeAgain(page, configuration: .default)
@@ -448,13 +450,6 @@ struct PageSeparationTests {
 
     // MARK: Looking for two-page scans
 
-    private func searchToEnd(_ model: SmartSeparateModel) async {
-        for _ in 0..<3000 {
-            guard case .scanning = model.phase else { return }
-            try? await Task.sleep(for: .milliseconds(5))
-        }
-    }
-
     @Test func aScanThatCannotBeLookedAtIsNotCalledASinglePage() async throws {
         let context = container.mainContext
         let document = Fixtures.makeProject(texts: ["still downloading", "damaged"], in: context)
@@ -466,41 +461,44 @@ struct PageSeparationTests {
         }
 
         let model = SmartSeparateModel()
-        model.begin(.project, in: document)
-        await searchToEnd(model)
+        await model.search(in: document)
         #expect(model.phase == .nothingFound)
         #expect(model.uncheckedCount == 2 && model.checkedCount == 0)
     }
 
-    @Test func aSheetThatIsSwipedAwayEndsTheSearch() {
-        let document = Fixtures.makeProject(texts: ["one", "two"], in: container.mainContext)
-        let model = SmartSeparateModel()
-        model.begin(.project, in: document)
-        // Up again for another search: that one goes on.
-        model.sheetDidClose()
+    /// Going to another pane cancels the search, and coming back begins another one while the first may still be with Vision.
+    @Test func aSearchThatWasCalledOffLeavesTheNextOneAlone() async throws {
+        let document = makeSpreads()
+        let pages = Fixtures.sortedPages(of: document)
+        let (gate, open) = AsyncStream<Never>.makeStream()
+        var looks = 0
+        let model = SmartSeparateModel { page in
+            looks += 1
+            // The first page of the first search takes its time.
+            if looks == 1 { for await _ in gate {} }
+            return try await PageSeparationService.candidate(for: page)
+        }
+        let first = Task { await model.search(in: document) }
+        while looks == 0 { await Task.yield() }
         #expect(model.phase == .scanning(done: 0, total: 2))
+        first.cancel()
 
-        model.isPresented = false
-        model.sheetDidClose()
-        #expect(model.phase == .idle)
+        pages[1].splitPosition = 1
+        await model.search(in: document)
+        #expect(model.phase == .found && model.candidates.map(\.pageID) == [pages[0].persistentModelID])
+        open.finish()
+        await first.value
+        #expect(model.phase == .found && model.candidates.count == 1)
     }
 
-    @Test(.timeLimit(.minutes(10)))
-    func aSearchThatWasCalledOffLeavesTheNextOneAlone() async throws {
-        let context = container.mainContext
-        let document = Fixtures.makeScannedProject(imageData: Self.blankScan, extraPages: ["no image"], in: context)
-        let pages = Fixtures.sortedPages(of: document)
+    /// Asked when it is shown, not when the scans were found: the project can be edited in its own window meanwhile.
+    @Test func editsMadeAfterTheSearchAreCounted() async {
+        let document = makeSpreads()
         let model = SmartSeparateModel()
-        model.begin(.page(pages[0].persistentModelID), in: document)
-        // Until the first page is with Vision.
-        for _ in 0..<20 { await Task.yield() }
-        model.cancel()
-        model.begin(.page(pages[1].persistentModelID), in: document)
-        await searchToEnd(model)
-        #expect(model.phase == .nothingFound)
-        // Long enough for the one that was called off to end: the same page read twice more, one after the other.
-        for _ in 0..<2 { _ = try await PageSeparationService.candidate(for: pages[0]) }
-        #expect(model.phase == .nothingFound)
+        await model.search(in: document)
+        #expect(model.candidates.count == 2 && model.editedCount(in: document) == 0)
+        Fixtures.sortedPages(of: document)[0].isDone = true
+        #expect(model.editedCount(in: document) == 1)
     }
 
     /// A project of two scans of facing pages whose layouts are stored, as after an import.
@@ -521,10 +519,6 @@ struct PageSeparationTests {
         return document
     }
 
-    private func separateToEnd(_ model: SmartSeparateModel) async {
-        while model.isSeparating, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(5)) }
-    }
-
     /// The layout that was stored is enough, unless the page was turned since.
     @Test func aStoredLayoutIsUsedWhileItDescribesThePage() async throws {
         let document = makeSpreads()
@@ -537,48 +531,13 @@ struct PageSeparationTests {
         await #expect(throws: PageSeparationError.imageUnavailable) { try await PageSeparationService.candidate(for: page) }
     }
 
-    @Test func aSeparationThatIsStoppedClosesTheSheet() async {
-        let document = makeSpreads()
-        let model = SmartSeparateModel()
-        model.begin(.project, in: document)
-        await searchToEnd(model)
-        #expect(model.phase == .found && model.candidates.count == 2)
-
-        model.confirm()
-        model.stop()
-        // Up until what is under way has ended.
-        #expect(model.isStopping && model.isPresented)
-        await separateToEnd(model)
-        #expect(model.phase == .idle && !model.isPresented && !model.isStopping)
-        #expect(document.unwrappedPages.count == 2)
-
-        // And nothing is left that would refuse the next search.
-        model.begin(.project, in: document)
-        #expect(model.phase == .scanning(done: 0, total: 2))
-        model.cancel()
-    }
-
-    /// Stopped in the very moment a scan is done: that one stays separated, and the run doesn't go on.
-    @Test(.timeLimit(.minutes(10)))
-    func aSeparationStoppedAsAScanIsDoneEndsThere() async {
-        let document = makeSpreads()
-        let model = SmartSeparateModel()
-        model.onPageSeparated = { [weak model] _ in model?.stop() }
-        model.begin(.project, in: document)
-        await searchToEnd(model)
-        model.confirm()
-        await separateToEnd(model)
-        #expect(model.phase == .idle && !model.isPresented)
-        #expect(document.unwrappedPages.count == 3)
-        #expect(document.unwrappedPages.count { $0.splitPosition == 0 } == 1)
-    }
-
     // MARK: Illustrations
 
     @Test(.timeLimit(.minutes(10)))
     func anIllustrationAboveTheTextKeepsItsPlaceThroughSeparatingAndRejoining() async throws {
-        let context = container.mainContext
+        let context = AppModelContainer.shared.mainContext
         let document = Fixtures.makeScannedProject(imageData: Fixtures.jpegData(Fixtures.spreadImage()), in: context)
+        defer { Fixtures.delete(document) }
         let page = Fixtures.sortedPages(of: document)[0]
         // Above the right-hand column, where neither page has any text.
         let place = CGRect(x: 0.6, y: 0.005, width: 0.3, height: 0.05)
@@ -587,7 +546,8 @@ struct PageSeparationTests {
         page.captures?.append(capture)
 
         let candidate = try #require(try await PageSeparationService.candidate(for: page))
-        let second = try await PageSeparationService.separate(candidate, in: document, context: context, configuration: .default)
+        _ = try await Fixtures.separate([candidate], in: document)
+        let second = try #require(Fixtures.sortedPages(of: document).last)
         #expect(capture.page === second)
         #expect(capture.normalizedRect.height > 0.04)
 

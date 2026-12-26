@@ -23,6 +23,8 @@ import UIKit.UIGestureRecognizerSubclass
 
 /// What Home does for the selected projects. Each takes the projects in the order the grid shows them.
 struct ProjectSelectionActions {
+    /// Opens Project Options, which are one project's.
+    var options: (Document) -> Void = { _ in }
     var export: ([Document]) -> Void = { _ in }
     var combine: ([Document]) -> Void = { _ in }
     var optimize: ([Document]) -> Void = { _ in }
@@ -165,7 +167,7 @@ struct ProjectGridFocusLanding: ViewModifier {
 
 // MARK: - The selection's menu
 
-/// What can be done with the selected projects together. Top to bottom: export, combine (two or more), storage and Optimize Images, delete.
+/// What can be done with the selected projects together. Top to bottom: Project Options (of a single one), export, combine (two or more), storage and Optimize Images, delete.
 struct ProjectSelectionMenuItems: View {
     /// The selected projects, in the grid's order.
     let documents: [Document]
@@ -182,12 +184,18 @@ struct ProjectSelectionMenuItems: View {
         let isImporting = documents.contains(where: pipeline.isImporting)
         let storage = ByteCountFormatter.string(fromByteCount: documents.reduce(0) { $0 + $1.cachedStorageBytes }, countStyle: .file)
 
+        if count == 1, let document = documents.first {
+            Section {
+                Button("Project Options…", systemImage: "document.badge.gearshape") { actions.options(document) }
+            }
+        }
+
         Section {
             Button { actions.export(documents) } label: {
                 if count == 1 {
-                    Label("Export Project Text…", systemImage: "square.and.arrow.up")
+                    Label("Export Project…", systemImage: "square.and.arrow.up")
                 } else {
-                    Label("Export Text of \(count) Projects…", systemImage: "square.and.arrow.up")
+                    Label("Export \(count) Projects…", systemImage: "square.and.arrow.up")
                 }
             }
             .disabled(isImporting)
@@ -238,12 +246,15 @@ struct ProjectSelectionAccessibilityActions: View {
         let count = documents.count
         let isImporting = documents.contains(where: pipeline.isImporting)
 
+        if count == 1, let document = documents.first {
+            Button("Project Options…") { actions.options(document) }
+        }
         if !isImporting {
             Button { actions.export(documents) } label: {
                 if count == 1 {
-                    Text("Export Project Text…")
+                    Text("Export Project…")
                 } else {
-                    Text("Export Text of \(count) Projects…")
+                    Text("Export \(count) Projects…")
                 }
             }
         }

@@ -39,7 +39,7 @@ final class SharedImportCoordinator {
 
             // A batch still claimed at launch means the previous run died importing it. Never retry it — that would crash every launch.
             if SharedImportInbox.discardInterruptedBatches() > 0 {
-                errorMessage = String(localized: "MultiScan couldn’t finish importing the items you shared.")
+                errorMessage = String(localized: "MultiScan could not complete a recent import. Please try again.")
             }
 
             var token: Int32 = 0

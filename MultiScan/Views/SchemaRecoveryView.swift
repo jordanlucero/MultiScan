@@ -60,7 +60,7 @@ struct SchemaRecoveryView: View {
             }
 
             if resetFailed {
-                Text("MultiScan couldn’t delete all of the data on this device. Try again, or close and reopen MultiScan first.")
+                Text("MultiScan couldn’t delete all of the data on this device. Please close and reopen MultiScan and try again.")
                     .foregroundStyle(.red)
                     .multilineTextAlignment(.center)
             }

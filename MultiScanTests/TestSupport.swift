@@ -136,6 +136,21 @@ enum Fixtures {
         return document
     }
 
+    // MARK: Separating scans
+
+    /// Separates scans as Project Options does, in a queue of the test's own, and waits until the new pages have been read by Apple Vision. For a project in the app's main context, which is where the pipeline saves.
+    static func separate(_ candidates: [SeparationCandidate], in document: Document, with pipeline: ProjectImportPipeline = ProjectImportPipeline()) async throws -> ProjectImportPipeline.SeparationResult {
+        let separation = try #require(pipeline.startSeparating(candidates, in: document, engine: EngineChoice(configuration: .default)))
+        return await separation.value
+    }
+
+    /// Takes a project out of the app's main context again.
+    static func delete(_ document: Document) {
+        guard document.isLive, let context = document.modelContext else { return }
+        context.delete(document)
+        try? context.save()
+    }
+
     /// How many suites `defaults(_:)` has given out under each name in this run.
     private static var suiteCounts: [String: Int] = [:]
 

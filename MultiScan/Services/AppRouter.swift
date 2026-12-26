@@ -54,6 +54,8 @@ final class AppRouter {
 
     /// Which project each window is showing, by a token the window makes up (`ContentView`). Not observed: nothing draws from it.
     @ObservationIgnored private var shownProjects: [UUID: UUID] = [:]
+    /// The same for Project Options: the Mac's windows, in the order they came, and the sheet over Home on iPhone and iPad. Apart from the others, because such a window has to let go of a project that is deleted and is otherwise none that shows it: it can't go to a page, and nobody who asked for the project wants to be sent there.
+    @ObservationIgnored private var optionsWindows: [(window: UUID, project: UUID)] = []
 
     /// The open request a window has already taken on (`claim(_:by:isInBackground:)`).
     @ObservationIgnored private var claimedRequest: UUID?
@@ -141,7 +143,7 @@ final class AppRouter {
 
     /// The window that shows what the app has to ask or say and that no window asked for: "which model?", the warning about other devices, shared items whose import was cut off when the app last closed. All windows know of these, and each used to show them.
     ///
-    /// It is the window the user is in. While a dialog is up it stays where it is, also when the user goes to another window, unless its own window is no longer on screen.
+    /// It is the window the user is in. On the Mac it is a Project Options window while no other window is on screen: Smart Separate goes on there, and "which model?" had nobody to answer it. While a dialog is up it stays where it is, also when the user goes to another window, unless its own window is no longer on screen.
     private(set) var dialogWindow: UUID?
 
     /// The windows that have been in front and haven't gone to the background since, the last one in front at the end.
@@ -167,9 +169,13 @@ final class AppRouter {
 
     /// Chooses `dialogWindow` anew where it may change. Called when windows come and go, and when a dialog has been answered: the user may have gone to another window while it was up.
     func placeDialogs() {
-        if isDialogUp(), let dialogWindow, windowsOnScreen.contains(dialogWindow) { return }
+        var candidates = windowsOnScreen
+        #if os(macOS)
+        if candidates.isEmpty { candidates = optionsWindows.map(\.window) }
+        #endif
+        if isDialogUp(), let dialogWindow, candidates.contains(dialogWindow) { return }
         // With every window in the background it stays, so that a dialog is still there when the user comes back.
-        guard let window = windowsOnScreen.last, window != dialogWindow else { return }
+        guard let window = candidates.last, window != dialogWindow else { return }
         dialogWindow = window
     }
 
@@ -203,16 +209,28 @@ final class AppRouter {
         shownProjects.values.contains(project)
     }
 
+    /// Project Options report whose they are (`nil` = they are going away).
+    func optionsWindow(_ window: UUID, isAbout project: UUID?) {
+        optionsWindows.removeAll { $0.window == window }
+        if let project { optionsWindows.append((window, project)) }
+        placeDialogs()
+    }
+
+    /// Whether any window has to let go of the project before it is deleted.
+    private func isHeld(_ project: UUID) -> Bool {
+        isShowing(project) || optionsWindows.contains { $0.project == project }
+    }
+
     /// Sends every window showing one of `projects` back to Home and gives the views a moment to let go of the models. **Call this before deleting a project, then delete it** — returns at once when no window is showing any of them, which is the usual case.
     ///
     /// It waits for the windows to *say* they have let go (`window(_:isShowing:)`), not for a fixed time: a scene in the background, or a sheet still on its way out, can take longer than any fixed moment, and the caller deletes the project as soon as this returns.
     func closeWindows(showing projects: [UUID]) async {
-        let shown = Set(projects.filter(isShowing))
+        let shown = Set(projects.filter(isHeld))
         guard !shown.isEmpty else { return }
         closingProjects.formUnion(shown)
 
         var looks = 0
-        while shown.contains(where: isShowing), looks < Self.maximumLooks {
+        while shown.contains(where: isHeld), looks < Self.maximumLooks {
             try? await Task.sleep(for: .milliseconds(25))
             looks += 1
         }

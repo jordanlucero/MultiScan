@@ -102,6 +102,7 @@ struct DocumentCard: View {
                     isProcessing: isProcessing,
                     isVisible: menuButtonVisible,
                     isFocused: $isMenuButtonFocused,
+                    onOptions: home.map { home in { home.actions.options(document) } },
                     onRename: startEditing,
                     onExport: { showingExportPanel = true },
                     onOptimize: { showingOptimizeConfirmation = true },
@@ -244,7 +245,8 @@ struct DocumentCard: View {
 
     private var accessibilityHint: Text {
         if isSelecting { return Text("Selects this project") }
-        return isProcessing ? Text("Importing. Activate to open the pages that are ready.") : Text("Activate to open project")
+        // (A project whose scans are being separated has had its pages for long.)
+        return activity?.work == .importing ? Text("Importing. Activate to open the pages that are ready.") : Text("Activate to open project")
     }
 
     private func startEditing() {
@@ -274,17 +276,25 @@ private let focusDelay: TimeInterval = 0.1
 struct DocumentCardActions: View {
     let document: Document
     let isProcessing: Bool
+    /// Opens Project Options. `nil` where the card stands alone.
+    let onOptions: (() -> Void)?
     let onRename: () -> Void
     let onExport: () -> Void
     let onOptimize: () -> Void
     let onDelete: () -> Void
 
     var body: some View {
+        if let onOptions {
+            Button("Project Options…", systemImage: "document.badge.gearshape", action: onOptions)
+
+            Divider()
+        }
+
         Button("Rename…", systemImage: "pencil") {
             onRename()
         }
 
-        Button("Export Project Text…", systemImage: "square.and.arrow.up") {
+        Button("Export Project…", systemImage: "square.and.arrow.up") {
             onExport()
         }
         .disabled(isProcessing)
@@ -338,6 +348,7 @@ struct DocumentCardContextMenu: View {
             DocumentCardActions(
                 document: document,
                 isProcessing: isProcessing,
+                onOptions: home.map { home in { home.actions.options(document) } },
                 onRename: onRename,
                 onExport: onExport,
                 onOptimize: onOptimize,
@@ -354,19 +365,12 @@ struct DocumentCardContextMenu: View {
                     }
                 }
             }
-            #else
-            // What Space and a ⌘-click do, where it can be found.
-            if let home {
-                Section {
-                    DocumentCardSelectButton(document: document, home: home)
-                }
-            }
             #endif
         }
     }
 }
 
-/// "Select" or "Deselect": adds the project to the selection or takes it out. (On iOS that turns Select mode on.)
+/// "Select" or "Deselect" among the card's accessibility actions: adds the project to the selection or takes it out. (On iOS that turns Select mode on.)
 struct DocumentCardSelectButton: View {
     let document: Document
     let home: HomeSelectionContext
@@ -387,7 +391,7 @@ struct DocumentCardSelectButton: View {
 
 // MARK: - Accessibility
 
-/// The card's commands as VoiceOver and Switch Control list them: what the context menu offers, without what isn't a command (a menu's dividers and "Using 3 MB"). What can't be done now is left out.
+/// The card's commands as VoiceOver and Switch Control list them: what the context menu offers, without what isn't a command (a menu's dividers and "Using 3 MB"), and Select, which on the Mac otherwise takes a click or a key. What can't be done now is left out.
 ///
 /// A view of its own for the same reason as `DocumentCardContextMenu`: the card doesn't read the selection.
 struct DocumentCardAccessibilityActions: View {
@@ -403,9 +407,12 @@ struct DocumentCardAccessibilityActions: View {
         if let home, home.showsSelectionMenu(for: document) {
             ProjectSelectionAccessibilityActions(documents: home.selectedDocuments, actions: home.actions)
         } else {
+            if let home {
+                Button("Project Options…") { home.actions.options(document) }
+            }
             Button("Rename…", action: onRename)
             if !isProcessing {
-                Button("Export Project Text…", action: onExport)
+                Button("Export Project…", action: onExport)
                 if !ImageOptimizer.shared.isOptimizing(document) {
                     Button("Optimize Images…", action: onOptimize)
                 }
@@ -459,6 +466,9 @@ private struct DocumentCardAccessibilityValue: ViewModifier {
     private var value: Text {
         if let activity {
             let progress = Int(activity.fraction * 100).formatted(.percent)
+            guard activity.work == .importing else {
+                return Text("Separating scans, \(progress)", comment: "VoiceOver value of a project card while Smart Separate is at work in the project; the placeholder is the share of pages read, e.g. 45%")
+            }
             return Text("Importing, \(progress)", comment: "VoiceOver value of a project card while the project is being imported; the placeholder is the share of pages read, e.g. 45%")
         }
         return DocumentCardWork.current(for: document, isImporting: false)?.label ?? Text(verbatim: "")
@@ -582,6 +592,7 @@ struct DocumentCardMenuButton: View {
     let isProcessing: Bool
     let isVisible: Bool
     @FocusState.Binding var isFocused: Bool
+    let onOptions: (() -> Void)?
     let onRename: () -> Void
     let onExport: () -> Void
     let onOptimize: () -> Void
@@ -592,6 +603,7 @@ struct DocumentCardMenuButton: View {
             DocumentCardActions(
                 document: document,
                 isProcessing: isProcessing,
+                onOptions: onOptions,
                 onRename: onRename,
                 onExport: onExport,
                 onOptimize: onOptimize,
@@ -625,8 +637,6 @@ struct DocumentCardName: View {
     @Binding var isEditing: Bool
     @FocusState.Binding var isFieldFocused: Bool
     let onBeginEditing: () -> Void
-
-    @Environment(\.modelContext) private var modelContext
 
     #if os(iOS)
     /// See `HomeRenameTracker`. `nil` where nobody provides one (previews) — the field then behaves as it always did.
@@ -736,17 +746,24 @@ struct DocumentCardName: View {
     }
 
     private func commitRename() {
-        let trimmed = editedName.trimmingCharacters(in: .whitespacesAndNewlines)
-        // An unchanged name is not a rename: ending the field by tapping away (or Return) without typing anything must not bump `lastModified`, which moves the project up Home's order and sends a change through iCloud.
-        if !trimmed.isEmpty, trimmed != document.name {
-            // The save writes the whole row: an emoji given on another device a moment ago would be taken back.
-            document.refetch()
-            document.name = trimmed
-            document.lastModified = Date()
-            modelContext.saveOrReport()
-            MultiScanShortcuts.updateAppShortcutParameters()
-        }
+        document.rename(to: editedName)
         isEditing = false
+    }
+}
+
+extension Document {
+    /// Gives the project another name, and saves. Without the spaces around it; an empty one is none.
+    ///
+    /// An unchanged name is not a rename: ending the field by tapping away (or Return) without typing anything must not bump `lastModified`, which moves the project up Home's order and sends a change through iCloud.
+    @MainActor func rename(to newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isLive, !trimmed.isEmpty, trimmed != name else { return }
+        // The save writes the whole row: an emoji given on another device a moment ago would be taken back.
+        refetch()
+        name = trimmed
+        lastModified = Date()
+        modelContext?.saveOrReport()
+        MultiScanShortcuts.updateAppShortcutParameters()
     }
 }
 

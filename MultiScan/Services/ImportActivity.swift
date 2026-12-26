@@ -7,6 +7,8 @@
 //  - `EngineChoice` — which engine reads the pages of one user action, possibly not known yet (the user is asked as soon as the import is queued). Asked with Option held, the same answer says whether this import uses Smart Separate, and may be "Don’t Recognize Text".
 //  - `ImportJournal` — the imports this device started and hasn't finished, so they can be resumed, and those still waiting for their turn, so that they aren't lost without a word.
 //
+//  **Smart Separate in a finished project is one, too** (`Work.separating`, `ProjectImportPipeline.startSeparating`): the project shows it like an import, with the same spinners and the same status view, and its pages are the pipeline's until it is done. Such an activity is published the moment it is asked for, before its turn in the queue has come, because the scans are taken from then on (`holds(_:)`).
+//
 //  `ProjectImportPipeline` is the only writer of an activity; views read it. It is a class of its own, rather than fields on the pipeline, so that a page being read invalidates the views of *that* project and nothing else.
 //
 
@@ -20,7 +22,18 @@ import AppKit
 /// What an import is doing in one project. Published by `ProjectImportPipeline.activity(for:)` from the moment a job starts on the project until its last page has been read.
 @Observable
 final class ImportActivity {
+    enum Work: Sendable {
+        /// Pages go into the project and are read.
+        case importing
+        /// Scans of two pages that are in the project already are separated, and the new pages read.
+        case separating
+    }
+
     enum Phase: Sendable {
+        /// Scans are to be separated, and another import has to end first.
+        case waiting
+        /// Scans are being separated. Their pages are read when that is done with all of them.
+        case separating
         /// The job's pages are being put into the project (thumbnails made, images stored).
         case adding
         /// The pages are being read.
@@ -39,19 +52,27 @@ final class ImportActivity {
 
     let documentID: PersistentIdentifier
 
+    let work: Work
+
     /// A new project (as opposed to pages added to an existing one). The review view opens a new project on its Import Status view.
     let isNewProject: Bool
 
     var phase: Phase
 
-    /// The pages still to be read, the current one included.
+    /// The pages still to be read, the current one included. While scans are separated, also the scans whose turn hasn't come.
     var queuedPageIDs: Set<PersistentIdentifier>
 
     /// The page being read, if one is.
     var currentPageID: PersistentIdentifier?
 
-    /// Which of the import's pages that is, from 1 on: what Import Status counts. It goes with `totalCount`, and not with the page's place in the project.
+    /// Which of the import's pages that is, from 1 on: what Import Status counts. It goes with `totalCount`, and not with the page's place in the project. While scans are separated, which of `scanCount` it is.
     var currentPlace = 0
+
+    /// How many scans are to be separated.
+    var scanCount = 0
+
+    /// The scans that have been separated, by the identity their first page has kept. The review view has its undo history forget them.
+    var separatedPageIDs: [PersistentIdentifier] = []
 
     /// The numbers seen on the pages so far, by `Page.uuid`, where the project will go by them (`PageNumberDetector`); `nil` where it won't. **Only to look at** (`name(of:otherwise:in:)`): a number is told by how the pages count, so the next page can still change it, and nothing of this is stored. The project gets its numbers when the last page has been read.
     var seenPageNumbers: [UUID: String]?
@@ -63,23 +84,25 @@ final class ImportActivity {
     var completedCount: Int
     var totalCount: Int
 
-    /// The engine at work: Apple Vision until it is known that a model writes the text (Vision reads the layout either way).
-    var engineName: String
+    /// The engine at work: Apple Vision until it is known that a model writes the text (Vision reads the layout either way). `nil` where nothing is read: the pages of a project bundle come with their text.
+    var engineName: String?
 
     /// Goes up whenever the import changes which pages the project has — a batch inserted, a scan separated in two. The review view refreshes its page order from it.
     var structureVersion = 0
 
     init(
         documentID: PersistentIdentifier,
+        work: Work = .importing,
         isNewProject: Bool,
         phase: Phase = .adding,
         queuedPageIDs: Set<PersistentIdentifier> = [],
         currentPageID: PersistentIdentifier? = nil,
         completedCount: Int = 0,
         totalCount: Int = 0,
-        engineName: String = String(localized: OCREngineKind.vision.label)
+        engineName: String? = String(localized: OCREngineKind.vision.label)
     ) {
         self.documentID = documentID
+        self.work = work
         self.isNewProject = isNewProject
         self.phase = phase
         self.queuedPageIDs = queuedPageIDs
@@ -95,11 +118,16 @@ final class ImportActivity {
         return min(1, Double(completedCount) / Double(totalCount))
     }
 
+    /// Whether the page with this identity is a scan that is about to be separated, or a half that hasn't been read. Such a page can't be edited: its text is about to be replaced. The scan still has its text until then, and keeps it if it isn't separated after all, so its `recognitionState` doesn't say.
+    func holds(_ id: PersistentIdentifier) -> Bool {
+        work == .separating && queuedPageIDs.contains(id)
+    }
+
     /// Where `page` stands, or `nil` once it has been read. A page that is waiting with no import under way is `.waiting`.
     static func status(of page: Page, in activity: ImportActivity?) -> PageStatus? {
-        guard page.recognitionState == .pending else { return nil }
-        guard let activity else { return .waiting }
         let id = page.persistentModelID
+        guard page.recognitionState == .pending || activity?.holds(id) == true else { return nil }
+        guard let activity else { return .waiting }
         if activity.currentPageID == id { return .reading }
         return activity.queuedPageIDs.contains(id) ? .queued : .waiting
     }
@@ -227,6 +255,8 @@ enum ImportJournal {
         var skipsText: Bool?
         var optimize: Bool
         var isNewProject: Bool
+        /// The pages come from a project bundle, with their text (absent = no). Nothing is left to be read when such an import was interrupted, and the file can simply be imported again (`ProjectImportPipeline.settleInterruptedBundle`).
+        var isBundle: Bool?
         /// The date-placeholder name of a project the on-device model may still title.
         var placeholderName: String?
         /// How many launches have started on this import again since a page was last read (absent = none). One in which it only waited for its turn doesn't count. See `ProjectImportPipeline.maximumAutomaticResumes`.

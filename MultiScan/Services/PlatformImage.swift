@@ -155,6 +155,8 @@ nonisolated enum PlatformImage {
     /// The bitmap the recognizers read for a page: standard dynamic range, EXIF-upright, cut to the page's region of the scan, and turned by the user's rotation — i.e. the page as displayed, minus the display adjustments.
     static func recognitionImage(from source: PageImageSource, userRotation: Int) -> CGImage? {
         guard var image = decoded(source.data, maximumPixels: recognitionPixels)?.image else { return nil }
+        // Transparent pixels have no color, and count as black: a wedge of it beside the text.
+        if hasTransparency(image) { image = onWhite(image) ?? image }
         if let crop = source.crop, let region = cropped(image, to: crop) {
             image = region
         }
@@ -298,13 +300,78 @@ nonisolated enum PlatformImage {
         return image.cropping(to: rect)
     }
 
+    /// Whether `image` can have transparent pixels. (One that was rendered here says yes as well.)
+    private static func hasTransparency(_ image: CGImage) -> Bool {
+        switch image.alphaInfo {
+        case .none, .noneSkipFirst, .noneSkipLast: false
+        default: true
+        }
+    }
+
+    /// `image` on a white sheet, for whoever has no use for transparent pixels: the recognizers, and JPEG.
+    private static func onWhite(_ image: CGImage) -> CGImage? {
+        let picture = CIImage(cgImage: image)
+        return rendered(picture.composited(over: CIImage(color: .white).cropped(to: picture.extent)), from: picture.extent, like: image)
+    }
+
+    /// One half of a scan that was cut at a slant, as a picture of its own: the part inside `outline`, and the rest of the rectangle around it transparent.
+    ///
+    /// HEIC, which keeps transparency beside lossy compression (JPEG has none), in the best quality there is. The colors and the depth are the scan's, and an HDR scan stays HDR. That was tried with 8 bits, 10 bits and HDR on macOS 27.4, Optimize Images on the result included.
+    /// - Parameters:
+    ///   - outline: the corners of the half on the EXIF-upright picture (normalized, upper-left origin).
+    ///   - region: the rectangle around it.
+    /// - Returns: the encoded picture, and the bitmap it was made from. `nil` when the picture can't be read, or the half is too small to be one.
+    static func cutOut(_ outline: [CGPoint], region: CGRect, of data: Data) -> (data: Data, image: CGImage)? {
+        autoreleasepool {
+            guard let picture = decoded(data, maximumPixels: displayPixels, decodingHDR: true, turnedUpright: false) else { return nil }
+            let upright = CIImage(cgImage: picture.image).oriented(picture.orientation)
+            let extent = upright.extent
+            // Core Image's origin is lower-left, the outline's is upper-left.
+            func place(_ point: CGPoint) -> CGPoint { CGPoint(x: extent.minX + point.x * extent.width, y: extent.minY + (1 - point.y) * extent.height) }
+            let corners = [place(CGPoint(x: region.minX, y: region.maxY)), place(CGPoint(x: region.maxX, y: region.minY))]
+            let bounds = CGRect(x: corners[0].x, y: corners[0].y, width: corners[1].x - corners[0].x, height: corners[1].y - corners[0].y).integral.intersection(extent)
+            guard bounds.width > 8, bounds.height > 8,
+                  let context = CGContext(
+                    data: nil, width: Int(bounds.width), height: Int(bounds.height), bitsPerComponent: 8, bytesPerRow: 0,
+                    space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue
+                  ) else { return nil }
+            context.setFillColor(gray: 1, alpha: 1)
+            context.addLines(between: outline.map { point in
+                let place = place(point)
+                return CGPoint(x: place.x - bounds.minX, y: place.y - bounds.minY)
+            })
+            context.fillPath()
+            guard let shape = context.makeImage() else { return nil }
+
+            let half = upright.applyingFilter("CIBlendWithMask", parameters: [
+                kCIInputBackgroundImageKey: CIImage.empty(),
+                kCIInputMaskImageKey: CIImage(cgImage: shape).transformed(by: CGAffineTransform(translationX: bounds.minX, y: bounds.minY))
+            ])
+            let isHDR = picture.image.contentHeadroom > 1
+            // HDR has to be in a space that says how bright white is: from a linear one the encoder makes a standard picture.
+            let own = picture.image.colorSpace.flatMap { $0.model == .rgb && $0.supportsOutput ? $0 : nil }
+            guard let colorSpace = isHDR ? CGColorSpace(name: CGColorSpace.displayP3_PQ) : own ?? CGColorSpace(name: CGColorSpace.sRGB),
+                  let image = ciContext.createCGImage(half, from: bounds, format: isHDR || picture.image.bitsPerComponent > 8 ? .RGBAh : .RGBA8, colorSpace: colorSpace, deferred: false),
+                  let encoded = encode(image, as: .heic, quality: 1) else { return nil }
+            return (encoded, image)
+        }
+    }
+
     /// `image` turned clockwise by a page's user rotation (0, 90, 180, 270).
     static func rotated(_ image: CGImage, clockwise degrees: Int) -> CGImage? {
         oriented(image, orientation(rotation: degrees))
     }
 
-    /// A copy of `image` with page regions marked on it, for showing where a scan was separated: everything outside `highlighted` is dimmed, and every region is outlined (the highlighted one in `accent`, the rest in white). Regions are normalized (0…1, upper-left origin) on `image` as given. An 8-bit sRGB rendering — a reference picture, not the viewer's image pipeline.
+    /// The same for rectangles.
     static func markingRegions(_ regions: [CGRect], highlighted: CGRect?, accent: CGColor, on image: CGImage) -> CGImage? {
+        func corners(_ region: CGRect) -> [CGPoint] {
+            [CGPoint(x: region.minX, y: region.minY), CGPoint(x: region.maxX, y: region.minY), CGPoint(x: region.maxX, y: region.maxY), CGPoint(x: region.minX, y: region.maxY)]
+        }
+        return markingRegions(regions.map(corners), highlighted: highlighted.map(corners), accent: accent, on: image)
+    }
+
+    /// A copy of `image` with page regions marked on it, for showing where a scan was separated: everything outside `highlighted` is dimmed, and every region is outlined (the highlighted one in `accent`, the rest in white). A region is given by its corners, normalized (0…1, upper-left origin) on `image` as given. An 8-bit sRGB rendering — a reference picture, not the viewer's image pipeline.
+    static func markingRegions(_ regions: [[CGPoint]], highlighted: [CGPoint]?, accent: CGColor, on image: CGImage) -> CGImage? {
         let width = image.width
         let height = image.height
         guard width > 0, height > 0,
@@ -317,19 +384,17 @@ nonisolated enum PlatformImage {
         context.draw(image, in: bounds)
 
         // Core Graphics' origin is lower-left; the regions' is upper-left.
-        func pixelRect(_ region: CGRect) -> CGRect {
-            CGRect(
-                x: region.minX * CGFloat(width),
-                y: (1 - region.maxY) * CGFloat(height),
-                width: region.width * CGFloat(width),
-                height: region.height * CGFloat(height)
-            )
+        func path(_ region: [CGPoint]) -> CGPath {
+            let path = CGMutablePath()
+            path.addLines(between: region.map { CGPoint(x: $0.x * CGFloat(width), y: (1 - $0.y) * CGFloat(height)) })
+            path.closeSubpath()
+            return path
         }
 
         if let highlighted {
             context.saveGState()
             context.addRect(bounds)
-            context.addRect(pixelRect(highlighted))
+            context.addPath(path(highlighted))
             context.clip(using: .evenOdd)
             context.setFillColor(CGColor(gray: 0, alpha: 0.45))
             context.fill(bounds)
@@ -337,15 +402,20 @@ nonisolated enum PlatformImage {
         }
 
         let lineWidth = max(CGFloat(max(width, height)) / 400, 2)
-        context.setLineWidth(lineWidth)
-        for region in regions where region != highlighted {
-            context.setStrokeColor(CGColor(gray: 1, alpha: 0.9))
-            context.stroke(pixelRect(region).insetBy(dx: lineWidth / 2, dy: lineWidth / 2))
+        /// The line lies inside the region: twice as wide, with the outer half cut away.
+        func stroke(_ region: [CGPoint], _ color: CGColor) {
+            let path = path(region)
+            context.saveGState()
+            context.addPath(path)
+            context.clip()
+            context.addPath(path)
+            context.setLineWidth(lineWidth * 2)
+            context.setStrokeColor(color)
+            context.strokePath()
+            context.restoreGState()
         }
-        if let highlighted {
-            context.setStrokeColor(accent)
-            context.stroke(pixelRect(highlighted).insetBy(dx: lineWidth / 2, dy: lineWidth / 2))
-        }
+        for region in regions where region != highlighted { stroke(region, CGColor(gray: 1, alpha: 0.9)) }
+        if let highlighted { stroke(highlighted, accent) }
         return context.makeImage()
     }
 
@@ -363,6 +433,8 @@ nonisolated enum PlatformImage {
 
     /// Encodes a CGImage as `type` (HEIC or JPEG) at the given lossy quality.
     static func encode(_ image: CGImage, as type: UTType, quality: CGFloat) -> Data? {
+        // JPEG would show transparent pixels black.
+        let image = type == .jpeg && hasTransparency(image) ? onWhite(image) ?? image : image
         let output = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(output, type.identifier as CFString, 1, nil) else {
             return nil

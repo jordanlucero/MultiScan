@@ -8,7 +8,7 @@
 //  | The current page… | Middle of the panel | Header | Formatting toolbar (macOS) |
 //  |---|---|---|---|
 //  | has been read | the editor | page label + copy | yes |
-//  | is waiting to be read (`.pending`) | spinner + "Processing…" / "In queue" (`PageTextStatusView`) | page label | no |
+//  | is waiting to be read (`.pending`), or is a scan that is about to be separated (`ImportActivity.holds`) | spinner + "Processing…" / "In queue" (`PageTextStatusView`) | page label | no |
 //  | has no text (`.empty`) | "No Text", why, and Add… (`EmptyPageTextView`) | page label | no |
 //  | — none: Import Status is showing | "Choose a page" | none | no |
 //
@@ -62,7 +62,8 @@ struct RichTextSidebar: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let page = currentPage {
-                let state = page.recognitionState
+                let isTaken = activity?.holds(page.persistentModelID) == true
+                let state = isTaken ? .pending : page.recognitionState
                 // The editor (and with it the formatting toolbar and copying) is for pages that have been read.
                 let showsEditor = state == .recognized && textController != nil
 

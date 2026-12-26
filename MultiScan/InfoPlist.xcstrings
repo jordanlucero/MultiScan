@@ -5,9 +5,201 @@
       "comment" : "Bundle display name",
       "extractionState" : "extracted_with_value",
       "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "ars" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "new",
+            "value" : "MultiScan"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "ms" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "nn" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "yue-Hans" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "yue-Hant" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
             "value" : "MultiScan"
           }
         }
@@ -17,30 +209,1189 @@
       "comment" : "Bundle name",
       "extractionState" : "extracted_with_value",
       "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "ars" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "new",
+            "value" : "MultiScan"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "ms" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "nn" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "yue-Hans" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "yue-Hant" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
             "value" : "MultiScan"
           }
         }
       }
     },
     "MultiScan Artwork Capture Reference" : {
-
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "مرجع رسم ملتقط في MultiScan"
+          }
+        },
+        "ars" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "مرجع رسم ملتقط في MultiScan"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Odkaz na zachycenou ilustraci MultiScan"
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Reference til indfanget illustration i MultiScan"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan-Abbildungsverweis"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Referencia de ilustración capturada de MultiScan"
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Referencia de ilustración capturada de MultiScan"
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan-kuvituskaappauksen viite"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Référence d’illustration capturée MultiScan"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan कैप्चर किए गए चित्र का संदर्भ"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Referensi Pengambilan Ilustrasi MultiScan"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Riferimento illustrazione acquisita di MultiScan"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan図版キャプチャ参照"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan 그림 캡처 참조"
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan चित्र कॅप्चर संदर्भ"
+          }
+        },
+        "ms" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Rujukan Tangkapan Ilustrasi MultiScan"
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan-referanse til hentet illustrasjon"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan-verwijzing naar vastgelegde illustratie"
+          }
+        },
+        "nn" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan-illustrasjonsreferanse"
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Odwołanie do przechwyconej ilustracji MultiScan"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Referência de Captura de Ilustração do MultiScan"
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Referință la captură de ilustrație MultiScan"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Ссылка на захваченную иллюстрацию MultiScan"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan-referens till fångad illustration"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "ข้อมูลอ้างอิงภาพประกอบที่จับไว้ของ MultiScan"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan Görsel Yakalama Referansı"
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Посилання на захоплену ілюстрацію MultiScan"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Tham chiếu hình minh họa đã chụp của MultiScan"
+          }
+        },
+        "yue-Hans" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan图片截取引用"
+          }
+        },
+        "yue-Hant" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan圖片擷取參照"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan插图截取引用"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan圖片擷取參照"
+          }
+        }
+      }
     },
     "MultiScan Inline Table" : {
-
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "جدول مضمّن في MultiScan"
+          }
+        },
+        "ars" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "جدول مضمّن في MultiScan"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Vložená tabulka MultiScan"
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Integreret MultiScan-tabel"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan-Tabelle im Text"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Tabla integrada de MultiScan"
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Tabla integrada de MultiScan"
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScanin tekstinsisäinen taulukko"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Tableau intégré MultiScan"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan इनलाइन टेबल"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Tabel Sebaris MultiScan"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Tabella in linea di MultiScan"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScanインライン表"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan 인라인 표"
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan इनलाइन तक्ता"
+          }
+        },
+        "ms" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Jadual Sebaris MultiScan"
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Innebygd MultiScan-tabell"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan-tabel in tekst"
+          }
+        },
+        "nn" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan-tabell i tekst"
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Tabela w tekście MultiScan"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Tabela Integrada do MultiScan"
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Tabel integrat MultiScan"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Встроенная таблица MultiScan"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan-tabell i text"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "ตารางในบรรทัดของ MultiScan"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan Satır İçi Tablosu"
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Вбудована таблиця MultiScan"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Bảng trong dòng của MultiScan"
+          }
+        },
+        "yue-Hans" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan内嵌表格"
+          }
+        },
+        "yue-Hant" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan內嵌表格"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan内联表格"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan內嵌表格"
+          }
+        }
+      }
     },
     "MultiScan Page Reference" : {
-
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "مرجع صفحة في MultiScan"
+          }
+        },
+        "ars" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "مرجع صفحة في MultiScan"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Odkaz na stránku MultiScan"
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan-sidereference"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan-Seitenverweis"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Referencia de página de MultiScan"
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Referencia de página de MultiScan"
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan-sivuviite"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Référence de page MultiScan"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan पृष्ठ संदर्भ"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Referensi Halaman MultiScan"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Riferimento pagina di MultiScan"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScanページ参照"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan 페이지 참조"
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan पृष्ठ संदर्भ"
+          }
+        },
+        "ms" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Rujukan Halaman MultiScan"
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan-sidereferanse"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan-paginaverwijzing"
+          }
+        },
+        "nn" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan-sidereferanse"
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Odwołanie do strony MultiScan"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Referência de Página do MultiScan"
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Referință la pagină MultiScan"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Ссылка на страницу MultiScan"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan-sidreferens"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "ข้อมูลอ้างอิงหน้าของ MultiScan"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan Sayfa Referansı"
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Посилання на сторінку MultiScan"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Tham chiếu trang của MultiScan"
+          }
+        },
+        "yue-Hans" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan页面引用"
+          }
+        },
+        "yue-Hant" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan頁面參照"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan页面引用"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan頁面參照"
+          }
+        }
+      }
+    },
+    "MultiScan Project" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "مشروع MultiScan"
+          }
+        },
+        "ars" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "مشروع MultiScan"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Projekt MultiScan"
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan-projekt"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan-Projekt"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Proyecto de MultiScan"
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Proyecto de MultiScan"
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan-projekti"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Projet MultiScan"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan प्रोजेक्ट"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Proyek MultiScan"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Progetto MultiScan"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScanプロジェクト"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan 프로젝트"
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan प्रोजेक्ट"
+          }
+        },
+        "ms" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Projek MultiScan"
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan-prosjekt"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan-project"
+          }
+        },
+        "nn" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan-prosjekt"
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Projekt MultiScan"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Projeto do MultiScan"
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Proiect MultiScan"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Проект MultiScan"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan-projekt"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "โปรเจ็กต์ MultiScan"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan Projesi"
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Проєкт MultiScan"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Dự án MultiScan"
+          }
+        },
+        "yue-Hans" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan项目"
+          }
+        },
+        "yue-Hant" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan計劃項目"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan项目"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan計畫案"
+          }
+        }
+      }
     },
     "NSHumanReadableCopyright" : {
       "comment" : "Copyright (human-readable)",
       "extractionState" : "extracted_with_value",
       "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Copyright © 2026 JServices Inc."
+          }
+        },
+        "ars" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Copyright © 2026 JServices Inc."
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Copyright © 2026 JServices Inc."
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Copyright © 2026 JServices Inc."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Copyright © 2026 JServices Inc."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "new",
+            "value" : "Copyright © 2026 JServices Inc."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Copyright © 2026 JServices Inc."
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Copyright © 2026 JServices Inc."
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Copyright © 2026 JServices Inc."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Copyright © 2026 JServices Inc."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Copyright © 2026 JServices Inc."
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Copyright © 2026 JServices Inc."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Copyright © 2026 JServices Inc."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Copyright © 2026 JServices Inc."
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Copyright © 2026 JServices Inc."
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Copyright © 2026 JServices Inc."
+          }
+        },
+        "ms" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Copyright © 2026 JServices Inc."
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Copyright © 2026 JServices Inc."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Copyright © 2026 JServices Inc."
+          }
+        },
+        "nn" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Copyright © 2026 JServices Inc."
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Copyright © 2026 JServices Inc."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Copyright © 2026 JServices Inc."
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Copyright © 2026 JServices Inc."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Copyright © 2026 JServices Inc."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Copyright © 2026 JServices Inc."
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Copyright © 2026 JServices Inc."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Copyright © 2026 JServices Inc."
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Copyright © 2026 JServices Inc."
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Copyright © 2026 JServices Inc."
+          }
+        },
+        "yue-Hans" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Copyright © 2026 JServices Inc."
+          }
+        },
+        "yue-Hant" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Copyright © 2026 JServices Inc."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "Copyright © 2026 JServices Inc."
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
             "value" : "Copyright © 2026 JServices Inc."
           }
         }
@@ -50,16 +1401,202 @@
       "comment" : "Shown by the system when the app first looks for a model server on the local network. The key has to stay in Info.plist too, with the same English text.",
       "extractionState" : "manual",
       "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "يتصل MultiScan بخادم نماذج على شبكتك المحلية عندما تختار خادم نماذج كمحرك OCR."
+          }
+        },
+        "ars" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "يتصل MultiScan بخادم نماذج على شبكتك المحلية إذا اخترت واحد كمحرك OCR."
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan se připojí k serveru modelů v místní síti, když ho vyberete jako modul OCR."
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan opretter forbindelse til en modelserver på dit lokale netværk, når du vælger en som OCR-motor."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan stellt eine Verbindung zu einem Modellserver in deinem lokalen Netzwerk her, wenn du einen als OCR-Engine auswählst."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "MultiScan connects to a model server on your local network when you choose one as the OCR engine."
           }
         },
+        "es" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan se conecta a un servidor de modelos de tu red local cuando eliges uno como motor de OCR."
+          }
+        },
         "es-419" : {
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "MultiScan se conecta a un servidor de modelos en su red local cuando usted elige uno como motor de OCR."
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan muodostaa yhteyden lähiverkossasi olevaan mallipalvelimeen, kun valitset sellaisen OCR-moottoriksi."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan se connecte à un serveur de modèles sur votre réseau local lorsque vous en choisissez un comme moteur OCR."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "जब आप OCR इंजन के रूप में अपने स्थानीय नेटवर्क का कोई मॉडल सर्वर चुनते हैं, तो MultiScan उससे कनेक्ट होता है।"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan terhubung ke server model di jaringan lokal Anda saat Anda memilihnya sebagai mesin OCR."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan si connette a un server di modelli sulla tua rete locale quando ne scegli uno come motore OCR."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "OCRエンジンとしてモデルサーバを選択すると、MultiScanはローカルネットワーク上のモデルサーバに接続します。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "OCR 엔진으로 모델 서버를 선택하면 MultiScan이 로컬 네트워크에 있는 해당 서버에 연결합니다."
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "तुम्ही OCR इंजीन म्हणून तुमच्या स्थानिक नेटवर्कवरील मॉडेल सर्व्हर निवडता, तेव्हा MultiScan त्याच्याशी कनेक्ट होते."
+          }
+        },
+        "ms" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan bersambung ke pelayan model pada rangkaian setempat anda apabila anda memilihnya sebagai enjin OCR."
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan kobler til en modelltjener på det lokale nettverket når du velger en som OCR-motor."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan maakt verbinding met een modelserver in je lokale netwerk wanneer je die als OCR-engine kiest."
+          }
+        },
+        "nn" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan koplar seg til ein modelltenar på det lokale nettverket når du vel ein slik som OCR-motor."
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan łączy się z serwerem modeli w sieci lokalnej, gdy wybierzesz go jako mechanizm OCR."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "O MultiScan se conecta a um servidor de modelos na sua rede local quando você escolhe um como mecanismo de OCR."
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan se conectează la un server de modele din rețeaua dvs. locală atunci când îl alegeți ca motor OCR."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan подключается к серверу моделей в локальной сети, если Вы выбрали его в качестве системы OCR."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan ansluter till en modellserver på ditt lokala nätverk när du väljer en sådan som OCR-motor."
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan จะเชื่อมต่อกับเซิร์ฟเวอร์โมเดลบนเครือข่ายในพื้นที่ของคุณเมื่อคุณเลือกเซิร์ฟเวอร์เป็นกลไก OCR"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "OCR motoru olarak bir model sunucusu seçtiğinizde MultiScan, yerel ağınızdaki o sunucuya bağlanır."
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan підключається до сервера моделей у вашій локальній мережі, якщо вибрати його як рушій OCR."
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "MultiScan kết nối với một máy chủ mô hình trên mạng cục bộ của bạn khi bạn chọn máy chủ đó làm công cụ OCR."
+          }
+        },
+        "yue-Hans" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "当你选取本地网络上面嘅模型服务器作为OCR引擎时，MultiScan会连接到嗰部服务器。"
+          }
+        },
+        "yue-Hant" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "當你選擇模型伺服器做OCR引擎時，MultiScan會連接本地網絡上嘅模型伺服器。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "当你选取本地网络上的模型服务器作为OCR引擎时，MultiScan会连接到该服务器。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "當你選擇模型伺服器作為OCR引擎時，MultiScan會連接區域網路上的模型伺服器。"
           }
         }
       }

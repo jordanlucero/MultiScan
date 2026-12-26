@@ -7,7 +7,7 @@
 //  These are deliberately *pieces* rather than one monolithic menu — each call site keeps its own grouping (Section vs Divider) and ordering, but the item bodies and their labels/symbols live in exactly one place.
 //
 //  ## The page context menu
-//  Top to bottom: the **page-number submenu** (its label is what the page is called — "Page 7 of 180", or "Page vii" once the project has printed numbering; inside, the page's place in the import, the quick numbering edits, and the way into the numbering sheet), Share Page Text…, Select (iOS) or Add to Selection (Mac), the chapter items, the **Scan** submenu (file name, what recognized the text, separate / rejoin / view the original, read again), the **Adjust** submenu (rotation, contrast, black point), move up/down, insert (iOS), delete.
+//  Top to bottom: the **page-number submenu** (its label is what the page is called — "Page 7 of 180", or "Page vii" once the project has printed numbering; inside, the page's place in the import, the quick numbering edits, and the way into Project Options ▸ Page Numbering), Share Page Text…, Select (iOS) or Add to Selection (Mac), the chapter items, the **Scan** submenu (file name, what recognized the text, separate / rejoin / view the original, read again), the **Image** submenu (rotation, contrast, black point), move up/down, insert (iOS), delete.
 //
 //  ## One page or several
 //  Every piece here takes the **pages** it acts on: one page from a page's own menu, the selection when several pages are selected (`NavigationState.actionPages` is what the toolbar and the menu bar pass). A page's context menu becomes the selection's menu (`PageSelectionMenuItems`) when the page it was opened on is one of several selected pages — as in the Finder, a menu opened on an unselected page is about that page alone.
@@ -30,9 +30,8 @@ enum PageAction {
     /// Insert pages before or after a page. The context menu offers these on iOS only — macOS appends through the File menu.
     case insertFromPhotos(PageInsertion)
     case insertFromFiles(PageInsertion)
-    /// Smart Separate after import: looks at one page / at the whole project.
+    /// Opens the scan with a line on it that says where it is separated.
     case separate(Page)
-    case separateProject
     /// Puts separated scans back on one page each: every scan that one of these pages shows part of.
     case rejoin([Page])
     /// Shows the whole scan a separated page was cut from.
@@ -42,8 +41,8 @@ enum PageAction {
     case restoreVisionText([Page])
     /// Opens the export panel on these pages only (the panel can still be switched to the whole project).
     case exportPages([Page])
-    /// Opens the project's Page Numbering sheet.
-    case openPageNumbering
+    /// Opens Project Options, on a certain pane if one is meant.
+    case openProjectOptions(ProjectOptionsPane?)
 }
 
 /// Who carries those out. One value instead of a growing list of callback parameters on every list, cell, and menu — and the same value reaches the menu bar through `FocusedValues.pageActions`.
@@ -140,7 +139,7 @@ struct PageAdjustmentToggles: View {
     }
 }
 
-/// "Capture Artwork…" — starts capturing artwork on the page (`ArtworkCaptureOverlay.swift`). Shown wherever a page is in context (Edit menu, the review toolbar — on iOS its overflow menu).
+/// "Capture Artwork…" — starts capturing artwork on the page (`ArtworkCaptureOverlay.swift`). Shown wherever a page is in context (Scan menu, the review toolbar — on iOS its overflow menu).
 struct CaptureArtworkButton: View {
     let page: Page?
     let action: () -> Void
@@ -168,7 +167,7 @@ struct LineGuideToggle: View {
     }
 }
 
-/// Smart Separate for the pages a menu is about. For one page: Separate into Two Pages… (a whole scan) or Rejoin Separated Pages… (a page that was separated), and View Original Scan… — the whole image a separated page was cut from. For several: Rejoin Separated Pages…, when any of them is separated (separating many scans at once is File ▸ Smart Separate Pages…, which looks at each first). The menu bar shows these as Edit ▸ Smart Separate; the page context menu and the iOS overflow menu list them inline.
+/// Smart Separate for the pages a menu is about. For one page: Separate into Two Pages… (a whole scan) or Rejoin Separated Pages… (a page that was separated), and View Original Scan… — the whole image a separated page was cut from. For several: Rejoin Separated Pages…, when any of them is separated (separating many scans at once is File ▸ Project Options… ▸ Smart Separate, which looks at each first). The menu bar shows these as Scan ▸ Smart Separate; the page context menu and the iOS overflow menu list them inline.
 struct SmartSeparateMenuItems: View {
     let pages: [Page]
     let actions: PageActions
@@ -208,16 +207,17 @@ struct SmartSeparateMenuItems: View {
 
 /// Reading pages' text again: Recognize Text Again and, when a model wrote the current text (of any of the pages), Restore Apple Vision Text….
 ///
-/// Recognize Text Again acts at once (the replaced text comes back with Undo), so its title has no ellipsis — except while choosing it leads to the "which model?" question (Settings ▸ OCR Engine ▸ Always ask which model to use, and no answer being remembered).
+/// Recognize Text Again acts at once (the replaced text comes back with Undo), so its title has no ellipsis — except while choosing it leads to the "which model?" question (Settings ▸ OCR Engine ▸ Always ask which model to use, and no answer being remembered; a project from a bundle for which no model has been chosen yet).
 struct PageRecognitionMenuItems: View {
     let pages: [Page]
     let actions: PageActions
 
     var body: some View {
         let isImporting = pages.first?.isInImportingProject ?? false
+        let asksForModel = OCREngineSettings.shared.asksForModelNow || pages.first?.document?.asksForRereadingModel == true
 
         Button { actions.perform(.recognizeAgain(pages)) } label: {
-            Label(OCREngineSettings.shared.asksForModelNow ? "Recognize Text Again…" : "Recognize Text Again", systemImage: "text.viewfinder")
+            Label(asksForModel ? "Recognize Text Again…" : "Recognize Text Again", systemImage: "text.viewfinder")
         }
         .disabled(pages.isEmpty || isImporting || actions.isPerformingOperation)
 
@@ -263,8 +263,8 @@ struct PageScanMenu: View {
     }
 }
 
-/// The **Adjust** submenu: how the pages' pictures are shown — rotation, contrast, black point. Display only; nothing here changes a stored image.
-struct PageAdjustMenu: View {
+/// The **Image** submenu, named like the menu bar's Image menu: how the pages' pictures are shown — rotation, contrast, black point. Display only; nothing here changes a stored image.
+struct PageImageMenu: View {
     let pages: [Page]
     let navigationState: NavigationState
 
@@ -277,7 +277,7 @@ struct PageAdjustMenu: View {
                 PageAdjustmentToggles(pages: pages, navigationState: navigationState)
             }
         } label: {
-            Label("Adjust", systemImage: "slider.horizontal.3")
+            Label("Image", systemImage: "slider.horizontal.3")
         }
     }
 }
@@ -286,14 +286,14 @@ struct PageAdjustMenu: View {
 
 /// The page-number submenu. Its label is what the page is called — "Page 7 of 180" in a project without printed numbering, the printed number once there is one ("Page vii"), "Import Page 7 of 180" for a page the numbering leaves out.
 ///
-/// Inside: the page's place in the import (when the label shows something else), the quick edits — start counting here in digits or Roman numerals, say what is printed on this page, mark the page as having no number (the last two alone where numbers are detected) — and the way into the full Page Numbering sheet.
+/// Inside: the page's place in the import (when the label shows something else), the quick edits — start counting here in digits or Roman numerals, say what is printed on this page, mark the page as having no number (the last two alone where numbers are detected) — and the way to all of the project's numbering, in Project Options.
 struct PageNumberMenu: View {
     let page: Page
     let document: Document
     /// Asks for the number printed on this page (an alert with a text field, owned by the host).
     let onSetPrintedNumber: () -> Void
-    /// Opens the Page Numbering sheet. The item is left out where the host's menu already has Page Numbering… elsewhere (the iOS overflow menu's Project section).
-    var onOpenNumbering: (() -> Void)?
+    /// Opens Project Options ▸ Page Numbering.
+    let onOpenNumbering: () -> Void
 
     var body: some View {
         let label = page.displayLabel
@@ -334,13 +334,9 @@ struct PageNumberMenu: View {
                 }
             }
 
-            if let onOpenNumbering {
-                Section {
-                    Button(action: onOpenNumbering) {
-                        Label("Page Numbering…", systemImage: "list.number")
-                    }
-                    // The sheet works on the project's pages as they are; an import is still putting them in.
-                    .disabled(page.isInImportingProject)
+            Section {
+                Button(action: onOpenNumbering) {
+                    Label("Page Numbering…", systemImage: "list.number")
                 }
             }
         } label: {
@@ -376,18 +372,18 @@ private struct PrintedPageNumberEditor: ViewModifier {
         } message: { page in
             // By its place in the import, whatever it is called now: that may be the very number that is wrong.
             if page.document?.usesDetectedPageNumbers == true {
-                Text("Enter the number printed on page \(PageDisplayLabel.numeral(page.pageNumber)) of the import. Numbers found on other pages don’t change.", comment: "Message of the Printed Page Number alert in a project whose page numbers were detected; the placeholder is the page's place in the import")
+                Text("Enter the number or numeral printed on import page \(PageDisplayLabel.numeral(page.pageNumber)). MultiScan will not change numbers found on other pages.", comment: "Message of the Printed Page Number alert in a project whose page numbers were detected; the placeholder is the page's place in the import")
             } else {
-                Text("Enter the number printed on page \(PageDisplayLabel.numeral(page.pageNumber)) of the import. The pages after it count on from there. Use Roman numerals (xii) for front matter.", comment: "Message of the Printed Page Number alert; the placeholder is the page's place in the import")
+                Text("Enter the number or numeral printed on import page \(PageDisplayLabel.numeral(page.pageNumber)).", comment: "Message of the Printed Page Number alert; the placeholder is the page's place in the import")
             }
         }
         .alert("Page Number Not Set", isPresented: $requests.isPrintedNumberRefused) {
             Button("OK") {}
         } message: {
             if requests.isRefusedNumberDetected {
-                Text("Enter a page number, such as 41, xii, or A-3.")
+                Text("Enter a page number or numeral.")
             } else {
-                Text("Enter a number (41) or a Roman numeral (xii). MultiScan can’t count on from other forms, such as A-3 or 12a.")
+                Text("Enter a number (42) or a numeral (xii). MultiScan will not count on from other forms, such as A-3 or 12a.")
             }
         }
     }
@@ -575,7 +571,7 @@ struct PageContextMenuItems: View {
                 page: page,
                 document: document,
                 onSetPrintedNumber: { requests.setPrintedNumber(of: page) },
-                onOpenNumbering: { actions.perform(.openPageNumbering) }
+                onOpenNumbering: { actions.perform(.openProjectOptions(.pageNumbering)) }
             )
         }
 
@@ -612,7 +608,7 @@ struct PageContextMenuItems: View {
 
         Section {
             PageScanMenu(pages: [page], actions: actions)
-            PageAdjustMenu(pages: [page], navigationState: navigationState)
+            PageImageMenu(pages: [page], navigationState: navigationState)
         }
 
         // Reordering (undoable, through NavigationState)
@@ -667,7 +663,7 @@ struct PageContextMenuItems: View {
 
 /// What can be done with the selected pages together: the context menu of a selected page (the Mac, and iOS in Select mode) and the menu of the selection bar (`PageSelectionBar`, where one selected page is a selection too).
 ///
-/// Top to bottom: export only these pages, the review mark, the **Scan** submenu (rejoin, read again, Apple Vision's text), the **Adjust** submenu, move up/down, delete. What is about one page — its printed number, a chapter starting on it, separating it, inserting pages beside it — isn't here.
+/// Top to bottom: export only these pages, the review mark, the **Scan** submenu (rejoin, read again, Apple Vision's text), the **Image** submenu, move up/down, delete. What is about one page — its printed number, a chapter starting on it, separating it, inserting pages beside it — isn't here.
 struct PageSelectionMenuItems: View {
     /// The selected pages, in page order.
     let pages: [Page]
@@ -703,7 +699,7 @@ struct PageSelectionMenuItems: View {
 
         Section {
             PageScanMenu(pages: pages, actions: actions)
-            PageAdjustMenu(pages: pages, navigationState: navigationState)
+            PageImageMenu(pages: pages, navigationState: navigationState)
         }
 
         // Reordering (undoable, through NavigationState): each selected page moves one place.
@@ -797,7 +793,7 @@ struct ExportProjectTextButton: View {
 
     var body: some View {
         Button(action: action) {
-            Label(showsEllipsis ? "Export Project Text…" : "Export Project Text", systemImage: "square.and.arrow.up.on.square")
+            Label(showsEllipsis ? "Export Project…" : "Export Project", systemImage: "square.and.arrow.up.on.square")
         }
     }
 }
@@ -849,7 +845,7 @@ struct PageStatisticsLabel: View {
                 Section("\(document.name) — project page \(page.pageNumber)") {
                     PageNumberMenu(page: page, document: document, onSetPrintedNumber: {}, onOpenNumbering: {})
                     PageScanMenu(pages: [page], actions: actions)
-                    PageAdjustMenu(pages: [page], navigationState: navigationState)
+                    PageImageMenu(pages: [page], navigationState: navigationState)
                     // The whole menu, as the sidebar and the page grid attach it.
                     Text("Right-click for the page’s whole menu")
                         .foregroundStyle(.secondary)

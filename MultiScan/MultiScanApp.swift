@@ -32,14 +32,13 @@ extension FocusedValues {
     @Entry var showDeletePageConfirmation: Binding<Bool>?
     @Entry var showArtworkCapture: Binding<Bool>?
     @Entry var showDigest: Binding<Bool>?
-    @Entry var showPageNumbering: Binding<Bool>?
     #if DEBUG
     @Entry var showFootnotes: Binding<Bool>?
     #endif
     /// iOS only: the Progress popover. (On the Mac progress has a window of its own, which the command opens directly.)
     @Entry var showProgress: Binding<Bool>?
 
-    /// What the focused review view can do for a page: Smart Separate (page or project), rejoin, read the text again (Edit and File menus).
+    /// What the focused review view can do for a page: separate, rejoin, read the text again (Scan menu), and open Project Options (File menu).
     @Entry var pageActions: PageActions?
 
     /// Home's selection of projects and what the menu bar can do with it (select all, export, read in Digest, combine, delete). Set while Home is the window in front; `nil` in a project.
@@ -140,6 +139,17 @@ struct MultiScanApp: App {
                 .frame(width: 650, height: 400)
         }
         .windowResizability(.contentSize)
+        .commandsRemoved()
+
+        // File ▸ Project Options…: a window for each project, by its `uuid`. See ProjectOptionsView.swift. Never opened by itself, neither at launch nor among the windows that come back.
+        WindowGroup("Project Options", id: ProjectOptionsWindow.id, for: UUID.self) { $projectID in
+            ProjectOptionsWindowView(projectID: projectID)
+                .frame(width: 680, height: 480)
+        }
+        .modelContainer(AppModelContainer.shared)
+        .windowResizability(.contentSize)
+        .defaultLaunchBehavior(.suppressed)
+        .restorationBehavior(.disabled)
         .commandsRemoved()
 
         // Review progress for whichever project is in front, in a small floating window: View ▸ Show Progress, or drag the Progress popover off the toolbar. See ProgressWindow.swift.

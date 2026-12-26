@@ -145,6 +145,30 @@ struct AppRouterTests {
         #expect(router.claim(try #require(router.openRequest), by: front, isInBackground: false))
     }
 
+    #if os(macOS)
+    /// Smart Separate goes on in Project Options when the project's window is closed, and can have something to ask.
+    @Test func dialogsAreInProjectOptionsWhileThereIsNoOtherWindow() {
+        let router = AppRouter()
+        var isDialogUp = false
+        router.isDialogUp = { isDialogUp }
+        let (main, first, second) = (UUID(), UUID(), UUID())
+        router.windowCameForward(main)
+        router.optionsWindow(first, isAbout: UUID())
+        #expect(router.dialogWindow == main)
+        router.windowWentBack(main)
+        #expect(router.dialogWindow == first)
+
+        // It stays where it is, until a window comes that is there for it.
+        isDialogUp = true
+        router.optionsWindow(second, isAbout: UUID())
+        #expect(router.dialogWindow == first)
+        router.optionsWindow(first, isAbout: nil)
+        #expect(router.dialogWindow == second)
+        router.windowCameForward(main)
+        #expect(router.dialogWindow == main)
+    }
+    #endif
+
     /// A notice comes up once, so it has to be where the user is. A project's window shows none: then any window on Home does.
     @Test func anImportNoticeIsShownWhereTheUserIs() {
         let router = AppRouter()

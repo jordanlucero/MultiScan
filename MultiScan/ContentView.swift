@@ -99,9 +99,13 @@ struct ContentView: View {
             if phase == .active { sharedImports.drain() }
             if phase == .background { router.windowWentBack(windowID) }
         }
-        // The share extension opens `jservicesmultiscan://shared-import` to bring the app forward.
+        // The share extension opens `jservicesmultiscan://shared-import` to bring the app forward. A project bundle opened in the Finder or in Files, or received with AirDrop, comes this way too: it is imported as if it had been picked on Home.
         .onOpenURL { url in
-            if url.scheme == SharedImportInbox.openAppURL.scheme { sharedImports.drain() }
+            if url.isFileURL {
+                ProjectImportPipeline.shared.importOpenedFiles([url])
+            } else if url.scheme == SharedImportInbox.openAppURL.scheme {
+                sharedImports.drain()
+            }
         }
         // Route that URL to an existing window instead of letting WindowGroup open a new one, which it does on iPad as well.
         .handlesExternalEvents(preferring: ["*"], allowing: ["*"])

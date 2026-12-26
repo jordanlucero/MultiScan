@@ -107,14 +107,16 @@ nonisolated enum TextExporter {
     /// Everything about a project that an export needs, read on the actor that owns it: its pages, and what the export is called. Of the options only `includeCaptures` makes a difference to it, so whoever exports again with others can keep it (`ExportPanelView`).
     static func input(for document: Document, options: ExportOptions, only pageIDs: Set<PersistentIdentifier>? = nil) -> ProjectInput {
         let snapshots = snapshots(for: document, options: options, only: pageIDs)
-        var name = document.name
-        if pageIDs != nil, !snapshots.isEmpty {
-            let listed = document.pageLabels().rangeDescription(ofPages: snapshots.map(\.pageNumber))
-            name = snapshots.count == 1
-                ? String(localized: "\(document.name) — page \(listed)", comment: "Name of an export of one page: the project's name and the page's number")
-                : String(localized: "\(document.name) — pages \(listed)", comment: "Name of an export of some pages: the project's name and the pages' numbers, e.g. “Field Notes — pages 3–7”")
-        }
+        let name = pageIDs == nil || snapshots.isEmpty ? document.name : Self.name(of: document, pages: snapshots.map(\.pageNumber))
         return ProjectInput(name: name, snapshots: snapshots)
+    }
+
+    /// What an export of some of a project's pages is called.
+    static func name(of document: Document, pages numbers: [Int]) -> String {
+        let listed = document.pageLabels().rangeDescription(ofPages: numbers)
+        return numbers.count == 1
+            ? String(localized: "\(document.name) — page \(listed)", comment: "Name of an export of one page: the project's name and the page's number")
+            : String(localized: "\(document.name) — pages \(listed)", comment: "Name of an export of some pages: the project's name and the pages' numbers, e.g. “Field Notes — pages 3–7”")
     }
 
     // MARK: - Several projects
@@ -423,7 +425,7 @@ nonisolated enum TextExporter {
                     piece.append(NSAttributedString(string: RichText.illustrationNote, attributes: noteAttributes))
                 }
                 if options.includeDraftReminders, capture?.isDraft == true {
-                    piece.append(NSAttributedString(string: " " + String(localized: "[Draft — rescan this illustration]", comment: "Inline marker next to a draft capture in exported text"), attributes: noteAttributes))
+                    piece.append(NSAttributedString(string: " " + String(localized: "[Draft scan]", comment: "Inline marker next to a draft capture in exported text"), attributes: noteAttributes))
                 }
                 replacements.append((range, piece))
             case .table(let table):

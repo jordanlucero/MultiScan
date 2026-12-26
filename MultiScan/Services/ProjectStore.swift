@@ -586,7 +586,7 @@ nonisolated enum LibraryWriteError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .cannotBeWritten(let reason): String(localized: "Your projects can’t be changed right now. \(reason)", comment: "The placeholder is the system's description of the error, a full sentence")
-        case .notEnoughSpace: String(localized: "There isn’t enough storage space left for this. Make some room and try again.")
+        case .notEnoughSpace: String(localized: "There isn’t enough storage space left for this. Please free storage and try again.")
         case .notSavedYet(let reason): String(localized: "The change couldn’t be saved yet. MultiScan will try again. \(reason)", comment: "The placeholder is the system's description of the error, a full sentence")
         }
     }

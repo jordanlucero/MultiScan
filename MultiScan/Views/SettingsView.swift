@@ -51,7 +51,7 @@ struct ImportAndStorageSettingsView: View {
             Section {
                 Toggle("Detect page numbers", isOn: $detectPageNumbers)
             } footer: {
-                Text("MultiScan can use the page numbers printed on scanned pages, including Roman numerals.")
+                Text("MultiScan can automatically use page numbers and numerals printed on scanned pages.")
             }
 
             Section {

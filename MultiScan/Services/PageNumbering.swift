@@ -26,7 +26,7 @@
 //  `PageDisplayLabel` is the one answer to "what is this page called": its printed number when the project has numbering ("Page vii"), its place in the project when it has none ("Page 7"), and "Import Page 7 of 180" for a page the numbering leaves out. The sidebar, the page grid, the text panel's header, the page menus, and export separators all show it, through `Document.pageLabels()`, and the page search looks for it. Several pages are named together by `PageLabels.rangeDescription(ofPages:)`. Page numbers are written without a thousands separator (`PageDisplayLabel.numeral(_:)`): it is a name, not an amount, and no book prints "page 1,234".
 //
 //  ## Quick edits
-//  `PageNumbering.startNumbering(at:…)`, `setPrintedLabel(_:for:…)`, and `setUnnumbered(_:page:…)` back the page-number submenu of the page context menu: "this page is printed 1", "this page is printed 41", "this page has no number" — without opening the numbering sheet.
+//  `PageNumbering.startNumbering(at:…)`, `setPrintedLabel(_:for:…)`, and `setUnnumbered(_:page:…)` back the page-number submenu of the page context menu: "this page is printed 1", "this page is printed 41", "this page has no number" — without opening Project Options.
 //
 //  Where numbers are detected, the last two are about that page alone. Its number counts as read there, so that the pages without one beside it are worked out from it, and the numbers found on other pages stay. There is no `startNumbering` then: counting on from a page is what ranges are for, and the menu leaves it out.
 //
@@ -592,7 +592,7 @@ nonisolated enum PageNumbering {
     /// What the pages of a project that goes by detected numbers are called, by project page number: the numbers on the pages, and those that they give to the pages between them (PrintedNumber.swift). Pages without one are absent.
     /// - Parameters:
     ///   - pages: in page order.
-    ///   - changes: numbers that aren't on the pages yet, by `Page.uuid`: what the Page Numbering sheet shows before it saves.
+    ///   - changes: numbers that aren't on the pages yet, by `Page.uuid`: what Project Options ▸ Page Numbering shows before it saves.
     static func detectedLabels(of pages: [some NumberedPage], with changes: [UUID: String] = [:]) -> [Int: String] {
         var marks: [PrintedNumber.Mark] = []
         marks.reserveCapacity(pages.count)

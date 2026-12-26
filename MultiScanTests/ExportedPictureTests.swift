@@ -80,7 +80,7 @@ struct ExportedPictureTests {
 
     @Test func theDraftMarkerStaysBesideTheNote() async throws {
         let result = await TextExporter.buildResult(from: [try snapshot(["", ""], isDraft: true)], options: options(drafts: true))
-        #expect(result.plainText.hasPrefix(note + " " + String(localized: "[Draft — rescan this illustration]")))
+        #expect(result.plainText.hasPrefix(note + " " + String(localized: "[Draft scan]")))
     }
 
     /// On the Mac the tables are attachments again for a moment while the plain text is made, and must not become notes.
